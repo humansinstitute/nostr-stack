@@ -4045,3 +4045,45 @@ export interface NamespaceAppPermission {
   revoked_by_npub: string | null;
   created_at: string;
 }
+
+/** Actor-authorized, channel-independent private rows in a registered app namespace. */
+export interface AppRowsV1Context {
+  workspace: string;
+  app: string;
+  collection: string;
+  actor: string;
+  routingApp?: string;
+}
+export interface AppRowsV1Request {
+  version: 1;
+  [field: string]: any;
+}
+export interface AppRowsV1Mutation {
+  version: 1;
+  operation_id: string;
+  owner_npub: string;
+  operations: Array<{
+    kind: 'put' | 'delete';
+    row_id: string;
+    expected_revision: string;
+    data?: unknown;
+    metadata?: Record<string, unknown>;
+  }>;
+}
+export interface AppRowsV1Grant {
+  owner_npub: string;
+  grantee_npub: string;
+  can_read: boolean;
+  can_write: boolean;
+  revision: string;
+}
+export interface AppRowsV1Row {
+  row_id: string;
+  owner_npub: string;
+  data: unknown;
+  metadata: Record<string, unknown>;
+  revision: string;
+  deleted: boolean;
+  created_by_npub: string;
+  updated_by_npub: string;
+}

@@ -1,3 +1,4 @@
+import { appRowsV1Router } from './routes/app-rows-v1';
 import { nappletRouter } from './routes/napplets';
 import { registeredAppStorageRouter } from './routes/registered-app-storage';
 import { installationRouter, installationHtml } from './routes/installation';
@@ -121,7 +122,9 @@ export function createApp(options: CreateAppOptions = {}) {
 
   // Shared exhaustion boundary applies to all UUID PG/Drive/WApp mutations. Reads, export and payments remain accessible.
   const hostedWriteBoundary: import('hono').MiddlewareHandler = async (c, next) => {
-    if (!['GET','HEAD','OPTIONS'].includes(c.req.method)) {
+    const appRowsRead = c.req.method === 'POST'
+      && /^\/api\/v4\/flightdeck-pg\/workspaces\/[^/]+\/apps\/[^/]+\/rows-v1\/[^/]+\/(status|read|query|grants)$/.test(c.req.path);
+    if (!['GET','HEAD','OPTIONS'].includes(c.req.method) && !appRowsRead) {
       if (!/^[0-9a-f-]{36}$/i.test(c.req.param('workspaceId')!)) return c.json({error:'Invalid workspace UUID'},400);
       const auth = await requireNip98AuthResolved(c);
       if (auth instanceof Response) return auth;
@@ -146,6 +149,7 @@ export function createApp(options: CreateAppOptions = {}) {
   app.route('/api/v4/flightdeck-pg', driveRouter);
   app.route('/api/v4/flightdeck-pg', agentNotificationsRouter);
   app.route('/api/v4/flightdeck-pg', nappletRouter);
+  app.route('/api/v4/flightdeck-pg', appRowsV1Router);
   app.route('/api/v4/flightdeck-pg', flightDeckPgRouter);
   app.route('/api/v4/flightdeck-pg', wappActivityFlightDeckRouter);
   app.route('/api/v4/flightdeck-pg', wappManagementRouter);

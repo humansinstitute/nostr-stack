@@ -74,6 +74,14 @@ function serializeRow(row: WorkspaceAppRow): WorkspaceAppRowResponse {
   };
 }
 
+/** Versioned collections cannot be read or changed through blind legacy row APIs. */
+async function assertLegacyAppRowCollection(sql: DbClient, owner: string, app: string, collection: string) {
+  const [available] = await sql`SELECT to_regclass('public.workspace_app_row_policies') AS present`;
+  if (!available.present) return;
+  const [policy] = await sql`SELECT 1 FROM workspace_app_row_policies WHERE workspace_owner_npub=${owner} AND app_npub=${app} AND collection=${collection}`;
+  if (policy) throw new AppDbError('versioned_rows_required',409,'Use actor-authorized rows-v1 for this collection');
+}
+
 function normalizeCollection(collection: string): string {
   const normalized = String(collection || '').trim();
   if (!VALID_NAME.test(normalized)) {
@@ -921,6 +929,7 @@ export async function createWorkspaceAppRow(
 ): Promise<WorkspaceAppRowResponse> {
   const sql = getDb();
   const collection = normalizeCollection(collectionInput);
+  await assertLegacyAppRowCollection(sql, workspaceOwnerNpub, appNpub, collection);
   const rowId = input.row_id ? normalizeRowId(input.row_id) : randomUUID();
   const ownerNpub = String(input.owner_npub || userNpub).trim();
   if (ownerNpub !== userNpub) {
@@ -991,6 +1000,7 @@ export async function listWorkspaceAppRows(
 ): Promise<WorkspaceAppRowResponse[]> {
   const sql = getDb();
   const collection = normalizeCollection(collectionInput);
+  await assertLegacyAppRowCollection(sql, workspaceOwnerNpub, appNpub, collection);
   const limit = Math.min(Math.max(Number.isFinite(options.limit) ? Math.trunc(Number(options.limit)) : 100, 1), 500);
   const offset = Math.max(Number.isFinite(options.offset) ? Math.trunc(Number(options.offset)) : 0, 0);
   const ownerNpub = String(options.owner_npub || '').trim();
@@ -1006,6 +1016,7 @@ export async function listWorkspaceAppRows(
     WHERE r.workspace_owner_npub = ${workspaceOwnerNpub}
       AND r.app_npub = ${appNpub}
       AND r.collection = ${collection}
+      AND NOT EXISTS (SELECT 1 FROM workspace_app_row_policies vp WHERE vp.workspace_owner_npub=r.workspace_owner_npub AND vp.app_npub=r.app_npub AND vp.collection=r.collection)
       AND (${!app.privateRowsOnly} OR r.visibility = 'private')
       AND (${ownerNpub || null}::text IS NULL OR r.owner_npub = ${ownerNpub || null})
       AND (${visibility || null}::text IS NULL OR r.visibility = ${visibility || null})
@@ -1028,6 +1039,7 @@ export async function getWorkspaceAppRow(
 ): Promise<WorkspaceAppRowResponse | null> {
   const sql = getDb();
   const collection = normalizeCollection(collectionInput);
+  await assertLegacyAppRowCollection(sql, workspaceOwnerNpub, appNpub, collection);
   const rowId = normalizeRowId(rowIdInput);
 
   const app = await requireRegisteredApp(sql, workspaceOwnerNpub, appNpub);
@@ -1040,6 +1052,7 @@ export async function getWorkspaceAppRow(
       AND r.app_npub = ${appNpub}
       AND r.collection = ${collection}
       AND r.row_id = ${rowId}
+      AND NOT EXISTS (SELECT 1 FROM workspace_app_row_policies vp WHERE vp.workspace_owner_npub=r.workspace_owner_npub AND vp.app_npub=r.app_npub AND vp.collection=r.collection)
       AND (${!app.privateRowsOnly} OR r.visibility = 'private')
       AND ${visibleRowCondition(sql, userNpub)}
     LIMIT 1
@@ -1058,6 +1071,7 @@ export async function updateWorkspaceAppRow(
 ): Promise<WorkspaceAppRowResponse | null> {
   const sql = getDb();
   const collection = normalizeCollection(collectionInput);
+  await assertLegacyAppRowCollection(sql, workspaceOwnerNpub, appNpub, collection);
   const rowId = normalizeRowId(rowIdInput);
 
   const app = await requireRegisteredApp(sql, workspaceOwnerNpub, appNpub);
@@ -1109,6 +1123,7 @@ export async function deleteWorkspaceAppRow(
 ): Promise<boolean> {
   const sql = getDb();
   const collection = normalizeCollection(collectionInput);
+  await assertLegacyAppRowCollection(sql, workspaceOwnerNpub, appNpub, collection);
   const rowId = normalizeRowId(rowIdInput);
 
   await requireRegisteredApp(sql, workspaceOwnerNpub, appNpub);
