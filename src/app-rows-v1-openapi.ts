@@ -88,7 +88,7 @@ const actions: any = {
     },
     required: ['operation_id', 'owner_npub', 'operations'],
     description:
-      'Atomic per-owner collection batch and durable receipt. Revision zero inserts; updates/deletes CAS; tombstones prevent ABA. Exact ID/body/actor retry returns same result only after current authorization. Payload 1MB; results 4MB.',
+      'Atomic per-owner collection batch and durable receipt. Revision zero inserts; updates/deletes CAS; tombstones prevent ABA. Exact ID/body/actor retry returns same result only after current authorization. Row IDs require owner publichex + dot + logical ID. Payload 1MB; results 4MB.',
   },
 };
 export const appRowsV1Paths = Object.fromEntries(
@@ -99,7 +99,7 @@ export const appRowsV1Paths = Object.fromEntries(
         summary: `Versioned private app rows: ${action}`,
         description: a.description,
         tags: ['App rows v1'],
-        security: [{ Nip98Auth: [] }],
+        security: [{ nip98: [] }],
         parameters: [
           ...['workspaceId', 'appNpub', 'collection'].map((name) => ({
             in: 'path',

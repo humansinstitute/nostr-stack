@@ -177,6 +177,14 @@ describe.skipIf(!url)('actor-authorized versioned app rows', () => {
     await admin.unsafe(`DROP DATABASE "${fixture}" WITH (FORCE)`);
     await admin.end();
   });
+  test('published OpenAPI refers to the actual NIP-98 security scheme', async () => {
+    const response = await createApp().request('http://localhost/openapi.json');
+    const spec: any = await response.json();
+    const path =
+      '/api/v4/flightdeck-pg/workspaces/{workspaceId}/apps/{appNpub}/rows-v1/{collection}/mutate';
+    expect(spec.paths[path].post.security).toEqual([{ nip98: [] }]);
+    expect(spec.components.securitySchemes.nip98).toBeDefined();
+  });
   test('independent app in existing workspace, policy discovery and exact signed URL/body', async () => {
     const r = await signed('status', {});
     expect(r.status).toBe(200);
