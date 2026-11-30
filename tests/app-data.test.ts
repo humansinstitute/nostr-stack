@@ -193,6 +193,20 @@ test('billing exhaustion blocks v5 mutations while queries and sync remain avail
   expect((await request('inventory','sync',{})).status).toBe(200);
  }finally{await sql`DELETE FROM hosting_workspace_accounts WHERE workspace_id=${w.id}`;}
 });
+test('snapshot rejects oversized totals and per-actor quota before storing recovery payload',async()=>{
+ const m:any=manifest('inventory',4);m.tables.numbers={profile:'MR',columns:{id:{type:'text',max_len:128},amount:{type:'bigint'}},indexes:[['amount']],policy:{mode:'owner_only'}};
+ const columns:any={id:{type:'text',max_len:128}};for(let i=0;i<7;i++)columns['text_'+i]={type:'text',max_len:32768};
+ m.tables.big_rows={profile:'MR',columns,indexes:[],policy:{mode:'owner_only'}};
+ expect((await request('inventory','manifest',{expected_manifest_version:3,manifest:m},'owner','PUT')).status).toBe(200);
+ expect((await request('inventory','manifest/approve',{manifest_version:4})).status).toBe(200);
+ const data=Object.fromEntries(Array.from({length:7},(_,i)=>['text_'+i,'x'.repeat(32768)]));
+ for(let i=0;i<36;i++)expect((await request('inventory','tables/big_rows/rows/big'+i,{client_mutation_id:randomUUID(),expected_row_version:'0',data})).status).toBe(200);
+ const [before]=await sql`SELECT count(*)::int AS n FROM nstack_app.snapshots WHERE workspace_id=${w.id}`;
+ const refused=await request('inventory','sync',{});expect(refused).toMatchObject({status:413,code:'snapshot_limit'});
+ const [after]=await sql`SELECT count(*)::int AS n FROM nstack_app.snapshots WHERE workspace_id=${w.id}`;expect(after.n).toBe(before.n);
+ const ids=[];for(let i=0;i<16;i++){const [s]=await sql`SELECT nstack_app.save_snapshot(${w.id},${npub('notes')},${actors.member.id},'[]'::jsonb) AS id`;ids.push(s.id);}
+ try{expect(await request('notes','sync',{},'member')).toMatchObject({status:429,code:'snapshot_quota'});}finally{await sql`DELETE FROM nstack_app.snapshots WHERE id=ANY(${ids}::uuid[])`;}
+});
 test('revoked replay redacts payload and revocation recovery resets caches; rollback leaves receipt/journal untouched',async()=>{
  const body=mutation({title:'Before revoke',status:'done'});
  expect((await request('notes','tables/records/rows/revoke',body,'agent')).status).toBe(200);
