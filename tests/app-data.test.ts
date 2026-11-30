@@ -588,7 +588,7 @@ describe('application permission aliases and actor-keyed rows',()=>{
  });
 });
 describe('real-volume snapshot recovery',()=>{
- const label='volume',VIEW=4121,PINS=380,ORDERS=250;
+ const label='volume',VIEW=4121,PINS=380,ORDERS=250,AGENT_VIEW=300;
  const env=(name:string,value?:string)=>{if(value===undefined)delete process.env[name];else process.env[name]=value;};
  const ROWS='NSTACK_APP_DATA_SNAPSHOT_MAX_ROWS',BYTES='NSTACK_APP_DATA_SNAPSHOT_MAX_BYTES';
  const imageFetches=async()=>{
@@ -600,30 +600,36 @@ describe('real-volume snapshot recovery',()=>{
   return {rows,pages,last:page};
  };
  const key=(r:any)=>r.logical_table+':'+r.id;
+ // Rows the actor may read, computed from SQL truth rather than through the API under test.
+ const visibleTo=async(actor:string)=>(await sql.unsafe(`SELECT logical_table||':'||id AS k FROM flightdeck_pg_record_current WHERE workspace_id=$1 AND app_npub=$2 AND (logical_table='pins' OR row->>'created_by_actor_id'=$3) ORDER BY 1`,[w.id,npub(label),actors[actor].id])).map((r:any)=>r.k);
+ const ownKeys=(rows:any[],actor:string)=>{for(const r of rows)if(r.logical_table!=='pins'){
+  expect(r.row.created_by_actor_id).toBe(actors[actor].id);expect(r.canonical_key).toEqual({id:r.row.id,actor_id:actors[actor].id});expect(r.id).toBe(actors[actor].id+'/'+r.row.id);}};
  beforeAll(async()=>{
   await sql`INSERT INTO workspace_apps(workspace_owner_npub,app_npub,app_name,created_by_npub) VALUES(${npub('owner')},${npub(label)},${label},${npub('owner')})`;
   // Earlier suites revoke or cascade-delete the agent's channel grants; give it the read access this suite exercises.
   for(const p of ['file.read','file.write','channel.read'])await sql`INSERT INTO flightdeck_pg_permission_grants(workspace_id,principal_type,principal_actor_id,resource_type,resource_channel_id,permission,created_by_actor_id) VALUES(${w.id},'actor',${actors.agent.id},'channel',${channel.id},${p},${actors.owner.id})`;
   expect((await request(label,'registration',{})).status).toBe(200);
   const m={version:1,app_slug:label,verbs:{[label+'.read']:'file.read',[label+'.write']:'file.write'},tables:{
-   view_states:{profile:'MR',columns:{id:{type:'text',max_len:128},state:{type:'text',max_len:512}},indexes:[],policy:{mode:'owner_only'}},
-   orders:{profile:'MR',columns:{id:{type:'text',max_len:128},position:{type:'int'}},indexes:[],policy:{mode:'owner_only'}},
+   view_states:{profile:'MR',key_scope:'actor',columns:{id:{type:'text',max_len:128},state:{type:'text',max_len:512}},indexes:[],policy:{mode:'owner_only'}},
+   orders:{profile:'MR',key_scope:'actor',columns:{id:{type:'text',max_len:128},position:{type:'int'}},indexes:[],policy:{mode:'owner_only'}},
    pins:{profile:'MR',columns:{id:{type:'text',max_len:128},label:{type:'text',max_len:128}},indexes:[],policy:{mode:'container',read:label+'.read',insert:label+'.write'}}}};
   expect((await request(label,'manifest',{expected_manifest_version:0,manifest:m},'owner','PUT')).status).toBe(200);
   expect((await request(label,'manifest/approve',{manifest_version:1})).status).toBe(200);
   const ownerSql=postgres(process.env.NSTACK_APP_DATA_PROVISIONER_URL!,{max:1,onnotice:()=>{}});
   try {
    const migration=randomUUID(),target=(table:string)=>({workspace_id:w.id,app_npub:npub(label),logical_table:table,migration_id:migration});
-   const image=(id:string,extra:any)=>({id,created_at:'2024-01-02T03:04:05.123456Z',created_by_actor_id:actors.owner.id,updated_at:'2024-02-03T04:05:06.654321Z',updated_by_actor_id:actors.owner.id,row_version:'3',...extra});
+   const image=(id:string,extra:any,who='owner')=>({id,created_at:'2024-01-02T03:04:05.123456Z',created_by_actor_id:actors[who].id,updated_at:'2024-02-03T04:05:06.654321Z',updated_by_actor_id:actors[who].id,row_version:'3',...extra});
    const load=async(table:string,images:any[])=>{for(let i=0;i<images.length;i+=500)await ownerSql.begin((tx:any)=>importRows(tx,target(table),images.slice(i,i+500)));};
    await load('view_states',Array.from({length:VIEW},(_,i)=>image('vs-'+String(i).padStart(5,'0'),{state:'viewed '+i+' '+'x'.repeat(64)})));
+   // Plain ids deliberately collide across actors: actor-keyed identity is (actor,id), never id alone.
+   await load('view_states',Array.from({length:AGENT_VIEW},(_,i)=>image('vs-'+String(i).padStart(5,'0'),{state:'agent view '+i},'agent')));
    await load('orders',Array.from({length:ORDERS},(_,i)=>image('ord-'+String(i).padStart(4,'0'),{position:i})));
    await load('pins',Array.from({length:PINS},(_,i)=>image('pin-'+String(i).padStart(4,'0'),{label:'Pin '+i,container_id:channel.id})));
   } finally {await ownerSql.end();}
  },120000);
  afterAll(()=>{env(ROWS);env(BYTES);});
 
- test('default ceiling still refuses a 4,771-row app before any row image is read, with honest limits in the body',async()=>{
+ test('default ceiling still refuses a 5,051-row actor-keyed app before any row image is read, with honest limits in the body',async()=>{
   env(ROWS);env(BYTES);if(external)return;
   const before=await imageFetches(),[snaps]=await sql`SELECT count(*)::int AS n FROM nstack_app.snapshots WHERE workspace_id=${w.id} AND app_npub=${npub(label)}`;
   const refused=await request(label,'sync',{limit:200});
@@ -658,7 +664,7 @@ describe('real-volume snapshot recovery',()=>{
   if(external)return;
   env(ROWS,'10000');
   try{
-   const expected=(await sql.unsafe(`SELECT logical_table||':'||id AS k FROM flightdeck_pg_record_current WHERE workspace_id=$1 AND app_npub=$2 ORDER BY 1`,[w.id,npub(label)])).map((r:any)=>r.k);
+   const expected=await visibleTo('owner');
    expect(expected.length).toBe(VIEW+PINS+ORDERS);
    const first=await request(label,'sync',{limit:200});expect(first.status,JSON.stringify(first)).toBe(200);expect(first.phase).toBe('snapshot');
    const [stored]=await sql`SELECT jsonb_array_length(rows)::int AS n,octet_length(rows::text)::int AS bytes FROM nstack_app.snapshots WHERE workspace_id=${w.id} AND app_npub=${npub(label)} AND actor_id=${actors.owner.id} ORDER BY expires_at DESC LIMIT 1`;
@@ -674,29 +680,35 @@ describe('real-volume snapshot recovery',()=>{
    });
    expect(drained.pages).toBeGreaterThanOrEqual(24);
    const seen=drained.rows.map(key);
-   expect(new Set(seen).size).toBe(seen.length);          // no duplicates
+   expect(new Set(seen).size).toBe(seen.length);          // no duplicates, including colliding plain ids across actors
+   ownKeys(drained.rows,'owner');expect(seen.some(k=>k.includes(actors.agent.id))).toBe(false);
    expect([...seen].sort()).toEqual(expected);            // no omissions, nothing post-p0
-   expect(drained.rows.find((r:any)=>r.id==='vs-00001').row.state).not.toBe('edited during snapshot');
+   expect(drained.rows.find((r:any)=>r.row.id==='vs-00001').row.state).not.toBe('edited during snapshot');
    const delta=await drain(await request(label,'sync',{cursor:drained.last.cursor,limit:200}),'owner');
-   expect(delta.rows.map((r:any)=>r.operation+':'+key(r)).sort()).toEqual(['delete:orders:ord-0001','upsert:view_states:vs-00001','upsert:view_states:vs-new-1']);
-   expect(delta.rows.find((r:any)=>r.id==='vs-00001').row.state).toBe('edited during snapshot');
+   expect(delta.rows.map((r:any)=>r.operation+':'+key(r)).sort()).toEqual([`delete:orders:${actors.owner.id}/ord-0001`,`upsert:view_states:${actors.owner.id}/vs-00001`,`upsert:view_states:${actors.owner.id}/vs-new-1`]);
+   expect(delta.rows.find((r:any)=>r.row.id==='vs-00001').row.state).toBe('edited during snapshot');
   }finally{env(ROWS);}
  });
- test('authorization: agent sees only readable container rows, outsider nothing, revocation mid-snapshot returns no cached payload',async()=>{
+ test('authorization: agent sees shared pins and only its own personal rows, outsider nothing, revocation mid-snapshot returns no cached payload',async()=>{
   if(external)return;
   env(ROWS,'10000');
   try{
    const first=await request(label,'sync',{limit:100},'agent');expect(first.status).toBe(200);
    const all=await drain(first,'agent');
-   expect(all.rows.length).toBe(PINS);expect(all.rows.every((r:any)=>r.logical_table==='pins')).toBe(true);
+   // Agent: shared pins plus only its own 300 colliding-id view states; none of the owner's 4,121.
+   expect(all.rows.length).toBe(PINS+AGENT_VIEW);ownKeys(all.rows,'agent');
+   expect(all.rows.map(key).sort()).toEqual(await visibleTo('agent'));
+   expect(new Set(all.rows.map((r:any)=>r.logical_table+':'+r.row.id)).size).toBe(all.rows.length);
    expect((await request(label,'sync',{limit:100},'outsider')).status).toBe(404);
    // member has no channel grant: an authorized but empty snapshot, never owner_only rows.
    expect((await request(label,'sync',{limit:100},'member')).rows).toEqual([]);
+   // The agent's own same-id row is addressable by plain id and cannot touch the owner's.
+   expect((await request(label,'tables/view_states/rows/vs-00001',undefined,'agent','GET')).row.state).toBe('agent view 1');
    const partial=await request(label,'sync',{limit:50},'agent');expect(partial.has_more).toBe(true);
    await sql`UPDATE flightdeck_pg_permission_grants SET revoked_at=now() WHERE workspace_id=${w.id} AND principal_actor_id=${actors.agent.id} AND permission='file.read'`;
    try{expect(await request(label,'sync',{limit:50,cursor:partial.cursor},'agent')).toMatchObject({reset_required:true,rows:[]});
     // A fresh snapshot after revocation yields nothing of the app either.
-    expect((await request(label,'sync',{limit:100},'agent')).rows).toEqual([]);
+    expect((await request(label,'sync',{limit:100},'agent')).rows.map((r:any)=>r.logical_table).filter((t:string)=>t==='pins')).toEqual([]);
    }finally{await sql`UPDATE flightdeck_pg_permission_grants SET revoked_at=NULL WHERE workspace_id=${w.id} AND principal_actor_id=${actors.agent.id} AND permission='file.read'`;}
   }finally{env(ROWS);}
  });
