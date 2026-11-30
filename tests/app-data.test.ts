@@ -783,6 +783,24 @@ describe('actor-scoped references between actor-keyed tables',()=>{
   expect(sync.rows.every((r:any)=>r.canonical_key.actor_id===actors.agent.id&&r.row.created_by_actor_id===actors.agent.id)).toBe(true);
  });
 });
+describe('actor-keyed unique list that already names the owner column',()=>{
+ const label='ownerkey';
+ const manifest={version:1,app_slug:label,verbs:{},tables:{marks:{profile:'MR',key_scope:'actor',columns:{id:{type:'text',max_len:128},kind:{type:'text',max_len:16},ref:{type:'text',max_len:64}},indexes:[],unique:[['created_by_actor_id','kind','ref']],policy:{mode:'owner_only'}}}};
+ const mk=(key:string,data:any,actor='owner')=>request(label,`tables/marks/rows/${key}`,{client_mutation_id:randomUUID(),expected_row_version:'0',data},actor);
+ test('compiles one personal unique constraint (the owner column is listed once), approval succeeds and the key stays per actor',async()=>{
+  await sql`INSERT INTO workspace_apps(workspace_owner_npub,app_npub,app_name,created_by_npub) VALUES(${npub('owner')},${npub(label)},${label},${npub('owner')})`;
+  expect((await request(label,'registration',{})).status).toBe(200);
+  expect((await request(label,'manifest',{expected_manifest_version:0,manifest},'owner','PUT')).status).toBe(200);
+  expect(await request(label,'manifest/approve',{manifest_version:1})).toMatchObject({status:200,approved:true});
+  const [reg]=await sql`SELECT schema_name FROM nstack_app.registrations WHERE workspace_id=${w.id} AND app_npub=${npub(label)}`;
+  const defs=await sql`SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conrelid=(${reg.schema_name+'.marks'})::regclass AND contype='u'`;
+  expect(defs.map((d:any)=>d.def)).toEqual(['UNIQUE (created_by_actor_id, kind, ref) DEFERRABLE INITIALLY DEFERRED']);
+  expect((await mk('a',{kind:'thread',ref:'r1'})).status).toBe(200);
+  expect((await mk('a',{kind:'thread',ref:'r1'},'agent')).status).toBe(200);
+  expect((await mk('b',{kind:'thread',ref:'r1'})).status).not.toBe(200);
+  expect((await mk('c',{kind:'thread',ref:'r2'})).status).toBe(200);
+ });
+});
 describe('read-only capabilities status',()=>{
  const label='caps';
  const counts=async()=>(await sql`SELECT (SELECT count(*) FROM nstack_app.manifests)::int AS m,(SELECT count(*) FROM nstack_app.registrations)::int AS r,(SELECT count(*) FROM nstack_app.bindings)::int AS b,(SELECT position::text FROM flightdeck_pg_record_clock WHERE workspace_id=${w.id}) AS p`)[0];
