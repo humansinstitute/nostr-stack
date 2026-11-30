@@ -306,6 +306,27 @@ closed client enums, all actor/delegation classes, emitter consolidation and
 rollback serializers remain explicit blockers. personal_wapps is not silently
 substituted. Goals/native-v1 and rows-v1 are not migrated.
 
+## Provenance-preserving release import
+
+`importRows(tx, {workspace_id, app_npub, logical_table, migration_id}, images)`
+(`src/app-data/import.ts`) is a release library for copied historical data, never a
+request route. Run it on the provisioner (owner-role) connection in one transaction per
+call (1-500 rows), parents before children. Each image supplies every declared column plus
+the system fields `created_at`, `created_by_actor_id`, `row_version` (and `updated_at`,
+`updated_by_actor_id` for MR); `container_id` is required for container tables, `deleted_at`
+imports a tombstone, and `workspace_id` may only equal the target. Nothing is defaulted or
+fabricated: a missing provenance field is refused (`missing_provenance:<field>`), actors
+must exist and containers must be channels of the workspace. Values are inserted exactly
+(microsecond timestamps, version line, tombstones), journalled through the normal emitter,
+and later live writes continue under CAS from the imported `row_version`. Declarative
+column rules (transitions, monotonic, server-owned) describe live writes and are not applied
+to history; types, enums, bounds, constraints and foreign keys still are. The
+`nstack_app.imports` ledger stores a digest per key: the same migration_id with identical
+images is idempotent, any different image or other migration is `import_conflict`, and an
+existing live row is `import_target_row_exists`; rows are never overwritten. Any rejection
+rolls back the whole call. Counting, ordering, id/actor mapping and source reconciliation
+remain the copy tooling's responsibility.
+
 ## Reproduction
 
 Use a disposable PostgreSQL 16 container and fresh app_data_fixture database;

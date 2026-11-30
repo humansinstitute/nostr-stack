@@ -21,6 +21,12 @@ CREATE TABLE IF NOT EXISTS nstack_app.bindings (
 -- Additive: existing bindings keep global keys and are never reinterpreted.
 ALTER TABLE nstack_app.bindings ADD COLUMN IF NOT EXISTS bumps_access boolean NOT NULL DEFAULT false;
 ALTER TABLE nstack_app.bindings ADD COLUMN IF NOT EXISTS key_scope text NOT NULL DEFAULT 'global' CHECK(key_scope IN ('global','actor'));
+-- Release-only import ledger: one digest per imported key keeps provenance imports idempotent and non-overwriting.
+CREATE TABLE IF NOT EXISTS nstack_app.imports (
+ workspace_id uuid NOT NULL, app_npub text NOT NULL, logical_table text NOT NULL, row_key text NOT NULL,
+ migration_id uuid NOT NULL, image_sha256 text NOT NULL, imported_at timestamptz NOT NULL DEFAULT now(),
+ PRIMARY KEY(workspace_id,app_npub,logical_table,row_key)
+);
 CREATE TABLE IF NOT EXISTS nstack_app.receipts (
  workspace_id uuid NOT NULL, app_npub text NOT NULL, actor_id uuid NOT NULL, client_mutation_id text NOT NULL,
  request_sha256 text NOT NULL, result jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),

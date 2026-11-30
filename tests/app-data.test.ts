@@ -10,6 +10,7 @@ import { setDb } from '../src/db';
 import { closeAppData } from '../src/app-data/connections';
 import { resolveOrCreateFlightDeckPgActor } from '../src/services/flightdeck-pg-authorization';
 import { inventory,adoptIdentityTable } from '../src/app-data/migration';
+import { importRows } from '../src/app-data/import';
 import { recordVisibility } from '../src/services/flightdeck-record-visibility';
 const url=process.env.APP_DATA_FIXTURE_DATABASE_URL;
 if(url&&(!['127.0.0.1','localhost'].includes(new URL(url).hostname)||!new URL(url).pathname.startsWith('/app_data_fixture')))throw new Error('Only explicit task-owned local app_data_fixture database allowed');
@@ -534,6 +535,56 @@ describe('application permission aliases and actor-keyed rows',()=>{
   expect((await read('entries','e1','owner')).row.body).toBe('agent edit');
   // A fresh grant id restores access.
   expect((await share('s2','owner','agent',true,false)).status).toBe(200);expect(await list('agent')).toEqual(['e1','e2']);
+ });
+
+ test('release import preserves provenance exactly, is idempotent, atomic and never overwrites',async()=>{
+  const ownerSql=postgres(process.env.NSTACK_APP_DATA_PROVISIONER_URL!,{max:1,onnotice:()=>{}});
+  const runtimeSql=postgres(process.env.NSTACK_APP_DATA_RUNTIME_URL!,{max:1,onnotice:()=>{}});
+  try {
+   const migration=randomUUID(),target=(table:string,id=migration)=>({workspace_id:w.id,app_npub:npub('matrix'),logical_table:table,migration_id:id});
+   const item=(id:string,extra:any={})=>({id,title:'Historic '+id,container_id:channel.id,created_at:'2024-01-02T03:04:05.123456Z',created_by_actor_id:actors.agent.id,updated_at:'2024-02-03T04:05:06.654321Z',updated_by_actor_id:actors.owner.id,row_version:'47',...extra});
+   const run=(table:string,rows:any[],id=migration,conn:any=ownerSql)=>conn.begin((tx:any)=>importRows(tx,target(table,id),rows));
+   const [before]=await sql`SELECT (SELECT count(*) FROM nstack_app.imports)::int AS n, (SELECT position::text FROM flightdeck_pg_record_clock WHERE workspace_id=${w.id}) AS p`;
+   // Rejections leave nothing behind, including earlier valid rows of the same call.
+   const bad:[string,any,string][]=[
+    ['missing created_at',(()=>{const i=item('x1');delete (i as any).created_at;return i;})(),'missing_provenance:created_at'],
+    ['missing updater',(()=>{const i=item('x2');delete (i as any).updated_by_actor_id;return i;})(),'missing_provenance:updated_by_actor_id'],
+    ['unknown actor',item('x3',{created_by_actor_id:randomUUID()}),'unknown_actor'],
+    ['unknown container',item('x4',{container_id:randomUUID()}),'unknown_container'],
+    ['foreign workspace',item('x5',{workspace_id:randomUUID()}),'foreign_workspace_row'],
+    ['bad version',item('x6',{row_version:'0'}),'bad_row_version'],
+    ['bad timestamp',item('x7',{created_at:'yesterday'}),'bad_timestamp:created_at'],
+    ['unknown field',item('x8',{extra_field:1}),'invalid_fields'],
+    ['missing container',(()=>{const i=item('x9');delete (i as any).container_id;return i;})(),'bad_container'],
+    ['bad enum-free text',item('x10',{title:'t'.repeat(500)}),'bad_text'],
+   ];
+   for(const [label,image,code] of bad) await expect(run('items',[item('ok-before'),image]),label).rejects.toMatchObject({code});
+   await expect(run('items',[item('h1')],migration,runtimeSql)).rejects.toBeDefined();
+   expect((await sql`SELECT count(*)::int AS n FROM nstack_app.imports`)[0].n).toBe(before.n);
+   // Exact provenance, tombstones and actor-keyed rows.
+   const tomb=item('h2',{deleted_at:'2024-03-04T05:06:07.000001Z',row_version:'5'});
+   expect(await run('items',[item('h1'),tomb])).toEqual({inserted:2,replayed:0,tombstones:1});
+   const marks=(a:string,note:string)=>({id:'thread',note,container_id:channel.id,created_at:'2024-01-01T00:00:00.000001Z',created_by_actor_id:actors[a].id,updated_at:'2024-01-01T00:00:00.000009Z',updated_by_actor_id:actors[a].id,row_version:'3'});
+   expect(await run('marks',[marks('owner','n-owner'),marks('agent','n-agent')])).toMatchObject({inserted:2});
+   const got=await request('matrix','tables/items/rows/h1',undefined,'owner','GET');
+   expect(got.row).toMatchObject({row_version:'47',created_at:'2024-01-02T03:04:05.123456+00:00',updated_at:'2024-02-03T04:05:06.654321+00:00',created_by_actor_id:actors.agent.id,updated_by_actor_id:actors.owner.id});
+   expect((await request('matrix','tables/items/rows/h2',undefined,'owner','GET')).status).toBe(404);
+   const [journal]=await sql`SELECT operation FROM flightdeck_pg_record_journal WHERE workspace_id=${w.id} AND app_npub=${npub('matrix')} AND logical_table='items' AND id='h2'`;expect(journal.operation).toBe('delete');
+   expect((await request('matrix','tables/marks/rows/thread',undefined,'owner','GET')).row.note).toBe('n-owner');
+   const [reg]=await sql`SELECT schema_name FROM nstack_app.registrations WHERE workspace_id=${w.id} AND app_npub=${npub('matrix')}`;
+   expect((await sql.unsafe(`SELECT note FROM "${reg.schema_name}".marks WHERE id='thread' ORDER BY note`)).map((r:any)=>r.note)).toEqual(['n-agent','n-owner']);
+   const recovered=await request('matrix','sync',{limit:200},'owner');
+   expect(recovered.rows.some((r:any)=>r.logical_table==='items'&&r.id==='h1'&&r.row.row_version==='47')).toBe(true);expect(recovered.rows.some((r:any)=>r.logical_table==='items'&&r.id==='h2')).toBe(false);
+   // The next live write continues the imported version line under CAS.
+   const next=await request('matrix','tables/items/rows/h1',{client_mutation_id:randomUUID(),expected_row_version:'47',data:{title:'Live edit'}},'owner','PATCH');expect(next.row?.row_version,JSON.stringify(next)).toBe('48');
+   // Idempotent replay and non-overwrite: identical images skip, any difference or other migration conflicts, live rows are never touched.
+   expect(await run('items',[item('h1'),tomb])).toEqual({inserted:0,replayed:2,tombstones:0});
+   await expect(run('items',[item('h1',{title:'Changed'})])).rejects.toMatchObject({code:'import_conflict'});
+   await expect(run('items',[item('h1')],randomUUID())).rejects.toMatchObject({code:'import_conflict'});
+   expect((await request('matrix','tables/items/rows/live',{client_mutation_id:randomUUID(),expected_row_version:'0',data:{title:'Live'},container_id:channel.id},'owner')).status).toBe(200);
+   await expect(run('items',[item('live')])).rejects.toMatchObject({code:'import_target_row_exists'});
+   expect((await request('matrix','tables/items/rows/live',undefined,'owner','GET')).row.title).toBe('Live');
+  } finally {await ownerSql.end();await runtimeSql.end();}
  });
 });
 });
