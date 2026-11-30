@@ -1,7 +1,7 @@
 /**
  * Operator tool: copy a Flight Deck PG workspace into a new, separately owned workspace (test copy / migration rehearsal).
  *
- *   bun scripts/workspace-copy.ts dry-run  --source <uuid> --name Winns [--owner <npub>] [--include-member <npub>]... [--report <file>]
+ *   bun scripts/workspace-copy.ts dry-run  --source <uuid> --name Winns [--owner <npub>] [--owner-only [--include-member <npub>]...] [--report <file>]
  *   bun scripts/workspace-copy.ts run      (same arguments; commits)
  *   bun scripts/workspace-copy.ts rollback --dest <uuid>
  *
@@ -72,7 +72,7 @@ try {
     if (!source || !name) throw new Error('--source and --name required');
     const report = await copyWorkspace(sourceDb!, destDb, {
       sourceWorkspaceId: source, destName: name, destOwnerNpub: args('owner')[0],
-      includeMemberNpubs: args('include-member'), sourceBlobs: s3BlobStore(), targetBlobs: targetBlobs(),
+      members: Bun.argv.includes('--owner-only') ? 'listed' : 'all', includeMemberNpubs: args('include-member'), sourceBlobs: s3BlobStore(), targetBlobs: targetBlobs(),
       dryRun: command === 'dry-run', allowMissingDestinationTables: args('allow-missing-table'),
       log: (m) => console.error(m),
     });

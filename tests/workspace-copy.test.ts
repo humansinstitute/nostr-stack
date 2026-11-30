@@ -167,8 +167,10 @@ suite('workspace copy', () => {
     expect(ws.metadata.copy_provenance.source_workspace_id).toBe(srcWorkspace);
     expect(report.ownership).toMatchObject({ owner_membership_role: 'owner', owner_in_admins: true });
     const members = await dst`SELECT a.npub FROM flightdeck_pg_workspace_memberships m JOIN flightdeck_pg_actors a ON a.id = m.actor_id WHERE m.workspace_id = ${destId}`;
-    expect(members.map((m) => m.npub)).toEqual([OWNER]);
-    expect(report.excluded_members.map((m) => m.npub).sort()).toEqual([AGENT, OTHER].sort());
+    // Access parity: every source member is carried, nothing is widened and nothing depending on a member is dropped.
+    expect(members.map((m) => m.npub).sort()).toEqual([OWNER, AGENT, OTHER].sort());
+    expect(report.excluded_members).toEqual([]);
+    expect(report.tables.every((t) => t.removed_by_closure === 0)).toBe(true);
 
     // Every table is exact: nothing missing, nothing mismatched, and the only removals are accounted for.
     for (const t of report.tables) {
@@ -177,6 +179,7 @@ suite('workspace copy', () => {
     }
     const counts = Object.fromEntries(report.tables.map((t) => [t.table.replace('public.flightdeck_pg_', ''), t]));
     expect(counts.messages.destination_rows).toBe(2);
+    expect(counts.workspace_memberships.destination_rows).toBe(3);
     expect(counts.docs.destination_rows).toBe(1);
     expect(counts.doc_versions.destination_rows).toBe(1);
     expect(counts.file_versions.destination_rows).toBe(1);
@@ -282,6 +285,37 @@ suite('workspace copy', () => {
     expect(report.failures.join(' ')).toContain('object copies failed verification');
     expect((await dst`SELECT count(*)::int AS n FROM flightdeck_pg_workspaces WHERE name = 'Winns Broken'`)[0].n).toBe(0);
     expect((await dst`SELECT count(*)::int AS n FROM flightdeck_pg_messages`)[0].n).toBe(before);
+  });
+
+  test('an owner-only copy removes dependants of excluded members and accounts for every row', async () => {
+    const report = await copyWorkspace(src, dst, options({ destName: 'Winns Solo', members: 'listed' }));
+    expect(report.failures).toEqual([]);
+    expect(report.included_members).toEqual([OWNER]);
+    expect(report.excluded_members.map((m) => m.npub).sort()).toEqual([AGENT, OTHER].sort());
+    const removed = report.tables.filter((t) => t.removed_by_closure > 0).map((t) => t.table.replace('public.flightdeck_pg_', ''));
+    expect(removed).toContain('group_memberships');
+    for (const t of report.tables) expect([t.table, t.missing_rows, t.mismatched_rows]).toEqual([t.table, 0, 0]);
+    const [{ n }] = await dst`SELECT count(*)::int AS n FROM flightdeck_pg_workspace_memberships WHERE workspace_id = ${report.destination_workspace_id}`;
+    expect(n).toBe(1);
+    await rollbackWorkspaceCopy(dst, report.destination_workspace_id, targetBlobs);
+  });
+
+  test('source data in a column the destination lacks fails the copy; an empty or default-only column is reported', async () => {
+    await src.unsafe(`ALTER TABLE flightdeck_pg_messages ADD COLUMN legacy_note text, ADD COLUMN legacy_mode text DEFAULT 'standard'`);
+    const dry = await copyWorkspace(src, dst, options({ destName: 'Winns Cols', dryRun: true }));
+    expect(dry.failures).toEqual([]);
+    expect(dry.dropped_empty_source_columns).toEqual(expect.arrayContaining(['public.flightdeck_pg_messages.legacy_note', 'public.flightdeck_pg_messages.legacy_mode']));
+    await src.unsafe(`UPDATE flightdeck_pg_messages SET legacy_note = 'keep me' WHERE body = 'later'`);
+    const blocked = await copyWorkspace(src, dst, options({ destName: 'Winns Cols', dryRun: true }));
+    expect(blocked.failures.join(' ')).toContain('flightdeck_pg_messages.legacy_note: destination lacks this column');
+    await src.unsafe(`ALTER TABLE flightdeck_pg_messages DROP COLUMN legacy_note, DROP COLUMN legacy_mode`);
+  });
+
+  test('an actor known to the destination under a different id aborts instead of mis-attributing content', async () => {
+    await dst`DELETE FROM flightdeck_pg_actors WHERE npub = ${OTHER}`;
+    await dst`INSERT INTO flightdeck_pg_actors (id, npub, kind, display_name) VALUES (gen_random_uuid(), ${OTHER}, 'human', 'Impostor id')`;
+    await expect(copyWorkspace(src, dst, options({ destName: 'Winns Clash', dryRun: true }))).rejects.toThrow('different id/npub pairing');
+    await dst`DELETE FROM flightdeck_pg_actors WHERE npub = ${OTHER}`;
   });
 
   test('an unclassified workspace table that holds rows aborts the copy', async () => {

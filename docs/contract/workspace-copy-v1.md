@@ -7,7 +7,7 @@ creates are its own provenance tables.
 
 ```
 WORKSPACE_COPY_SOURCE_URL=postgres://… WORKSPACE_COPY_DEST_URL=postgres://… \
-  bun scripts/workspace-copy.ts dry-run --source <uuid> --name Winns [--owner <npub>] [--include-member <npub>]… \
+  bun scripts/workspace-copy.ts dry-run --source <uuid> --name Winns [--owner <npub>] [--owner-only [--include-member <npub>]…] \
       [--allow-missing-table <schema.table>]… [--blob-target-dir <dir>] [--report <file>]
   bun scripts/workspace-copy.ts run      (same arguments; commits only when every check passes)
   bun scripts/workspace-copy.ts rollback --dest <uuid> [--blob-target-dir <dir>]
@@ -23,8 +23,10 @@ to a directory instead of S3 (rehearsals).
   destination workspace id or the tool refuses to run them.
 - **Real owner.** The destination `workspace_owner_npub` is `--owner` (default: the source owner). The owner must already be a
   source member; the tool never invents membership. The run fails unless the owner reads back as `owner` role and member of
-  `Admins`. Only the owner and explicit `--include-member` npubs receive memberships; every other member, group membership and
-  grant that depends on them is excluded and counted (closure), never silently dropped.
+  `Admins`. By default every source member, group membership and grant is carried (access parity: no one gains or loses access, nothing
+  depending on a member is dropped; the copy stays as private as the source and nothing automated runs, because agent connections
+  are not copied). `--owner-only` (optionally with `--include-member`) keeps only those principals; their dependants are
+  removed and counted by table (closure) — a reduction, never a silent drop.
 - **Collision-safe remapping.** Every copied row id (and every id embedded in text/json/uuid[] columns, including json object
   keys) is mapped by a deterministic hash of `(destination workspace id, source id)`. Actors and global registries keep their
   ids. The full map is stored in `workspace_copy_id_map`; runs in `workspace_copy_runs`. Destination id derives from

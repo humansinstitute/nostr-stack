@@ -23,7 +23,11 @@ export interface CopyOptions {
   destName: string;
   /** Real owner of the destination. Defaults to the source workspace owner. */
   destOwnerNpub?: string;
-  /** Members besides the owner who receive access. Everyone else is excluded and reported. */
+  /**
+   * Who receives a membership. Default `all`: access parity with the source (no one gains or loses access, and nothing that
+   * depends on a member is dropped). `listed` keeps only the owner and `includeMemberNpubs`; dependants are removed and reported.
+   */
+  members?: 'all' | 'listed';
   includeMemberNpubs?: string[];
   /** Where object bytes are read from, and where the destination's own copies are written. */
   sourceBlobs: BlobStore;
@@ -72,6 +76,8 @@ export interface CopyReport {
   ownership: { workspace_owner_npub: string; owner_membership_role: string | null; owner_in_admins: boolean; owner_actor_id: string };
   /** Destination-schema accommodations made so historical source data is preserved rather than rewritten. */
   schema_adaptations: string[];
+  /** Source columns the destination schema no longer has; each must be empty in the copied data. */
+  dropped_empty_source_columns: string[];
   failures: string[];
 }
 
@@ -178,6 +184,18 @@ async function insertJsonRows(dst: Tx, table: string, rows: Array<Record<string,
   return res.count ?? 0;
 }
 
+/** Json rows may only drop a key when the destination lacks that column AND the value is empty everywhere. */
+function assertNoLostColumns(table: string, rows: Array<Record<string, any>>, info: TableInfo | undefined, dropped: string[], failures: string[]) {
+  if (!info || !rows.length) return;
+  const known = new Set(info.columns.map((c) => c.name));
+  for (const key of new Set(rows.flatMap((r) => Object.keys(r)))) {
+    if (known.has(key)) continue;
+    const populated = rows.filter((r) => { const v = r[key]; return v !== null && v !== undefined && !(Array.isArray(v) && v.length === 0) && v !== '' && !(typeof v === 'object' && !Array.isArray(v) && Object.keys(v).length === 0); });
+    if (populated.length) failures.push(`${table}.${key}: destination lacks this column and ${populated.length} source rows hold data in it`);
+    else dropped.push(`${table}.${key}`);
+  }
+}
+
 const SINGLE_UUID_ID = (info: TableInfo) =>
   info.pk.length === 1 && info.pk[0] === 'id' && info.columns.find((c) => c.name === 'id')?.type === 'uuid';
 
@@ -200,6 +218,7 @@ async function runCopy(src: Tx, dst: Tx, options: CopyOptions, log: (m: string) 
   const srcId = options.sourceWorkspaceId;
   if (!UUID_ONLY.test(srcId)) throw new Error('source workspace id must be a uuid');
   const failures: string[] = [];
+  const droppedEmpty: string[] = [];
   const [{ is_super }] = await dst`SELECT current_setting('is_superuser') = 'on' AS is_super`;
   if (!is_super) throw new Error('workspace copy needs a destination role that may set session_replication_role (operator provisioning only)');
 
@@ -235,7 +254,7 @@ async function runCopy(src: Tx, dst: Tx, options: CopyOptions, log: (m: string) 
   const [{ run_id }] = await dst`
     INSERT INTO workspace_copy_runs (source_workspace_id, dest_workspace_id, dest_name, status, options)
     VALUES (${srcId}, ${destId}, ${options.destName}, 'running',
-      ${dst.json({ dry_run: Boolean(options.dryRun), owner_npub: ownerNpub, include_members: options.includeMemberNpubs ?? [] })})
+      ${dst.json({ dry_run: Boolean(options.dryRun), owner_npub: ownerNpub, include_members: options.includeMemberNpubs ?? [], members: options.members ?? 'all' })})
     RETURNING run_id`;
   await dst`SET LOCAL session_replication_role = replica`;
 
@@ -263,10 +282,10 @@ async function runCopy(src: Tx, dst: Tx, options: CopyOptions, log: (m: string) 
   for (const name of COPIED_TABLES) if (!srcTables.some((t) => t.table === name)) log(`policy names a table absent from the source: ${name}`);
 
   // ---- members: owner plus explicit includes only ----
-  const includeNpubs = [...new Set([ownerNpub, ...(options.includeMemberNpubs ?? [])])];
   const sourceMembers = await src`
     SELECT a.id, a.npub, a.kind, a.display_name FROM flightdeck_pg_workspace_memberships m
     JOIN flightdeck_pg_actors a ON a.id = m.actor_id WHERE m.workspace_id = ${srcId}`;
+  const includeNpubs = options.members === 'listed' ? [...new Set([ownerNpub, ...(options.includeMemberNpubs ?? [])])] : sourceMembers.map((m) => m.npub);
   const includedActors = sourceMembers.filter((m) => includeNpubs.includes(m.npub));
   const excludedMembers = sourceMembers.filter((m) => !includeNpubs.includes(m.npub));
   if (!includedActors.some((m) => m.npub === ownerNpub)) throw new Error('destination owner is not a member of the source workspace; refusing to fabricate membership');
@@ -283,6 +302,18 @@ async function runCopy(src: Tx, dst: Tx, options: CopyOptions, log: (m: string) 
       if (!c.generated && c.notNull && !srcInfo.columns.some((s) => s.name === c.name) && c.name !== 'workspace_id') {
         failures.push(`${info.table}: destination column ${c.name} is required but absent from the source`);
       }
+    }
+    for (const sc of srcInfo.columns) {
+      if (sc.generated || info.columns.some((c) => c.name === sc.name)) continue;
+      // A source column the destination schema no longer has may only be dropped when it carries no information: every
+      // copied row is empty/null or still equals the column's own default.
+      const [def] = await src.unsafe(`SELECT pg_get_expr(d.adbin, d.adrelid) AS expr FROM pg_attrdef d JOIN pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum
+        WHERE d.adrelid = $1::regclass AND a.attname = $2`, [full(info.table), sc.name]);
+      const isDefault = def?.expr && !/\b(now|random|gen_random_uuid|nextval|clock_timestamp)\b|\(/.test(def.expr.replace(/::[a-z ]+/gi, '')) ? ` AND s.${q(sc.name)} IS DISTINCT FROM (${def.expr})` : '';
+      const [{ c }] = await src.unsafe(`SELECT count(*)::int AS c FROM ${full(info.table)} s WHERE ${where} AND s.${q(sc.name)} IS NOT NULL
+        AND s.${q(sc.name)}::text NOT IN ('', '{}', '[]', 'false')${isDefault}`);
+      if (c) failures.push(`${info.table}.${sc.name}: destination lacks this column and ${c} source rows hold non-default data in it`);
+      else droppedEmpty.push(`${info.table}.${sc.name}`);
     }
     n += 1;
     const stage = `wc_s${n}`;
@@ -379,6 +410,14 @@ async function runCopy(src: Tx, dst: Tx, options: CopyOptions, log: (m: string) 
   };
   const [ownerJson] = await jsonRows(src, `SELECT * FROM flightdeck_pg_actors WHERE id = $1`, [sourceOwner.id]);
   const allActors = actorRows.some((a) => a.id === sourceOwner.id) ? actorRows : [...actorRows, ownerJson];
+  assertNoLostColumns('public.flightdeck_pg_actors', allActors, dstByName.get('public.flightdeck_pg_actors'), droppedEmpty, failures);
+  // An actor is its npub: the same npub under a different id (or an id under a different npub) in the destination would
+  // silently attribute content to the wrong person, so it aborts instead of being skipped by conflict handling.
+  const known = await dst.unsafe(`SELECT id::text, npub FROM flightdeck_pg_actors WHERE id = ANY($1::uuid[]) OR npub = ANY($2::text[])`, [allActors.map((a) => a.id), allActors.map((a) => a.npub)]);
+  for (const a of allActors) {
+    const clash = known.find((k) => (k.id === a.id) !== (k.npub === a.npub));
+    if (clash) throw new Error(`actor ${a.npub} exists in the destination with a different id/npub pairing; refusing to map authorship by guess`);
+  }
   await insertJsonRows(dst, 'public.flightdeck_pg_actors', allActors);
   // Global permission registry rows the source has registered (e.g. lazily by feature modules) must exist for the grants.
   await insertJsonRows(dst, 'public.flightdeck_pg_permission_definitions', await jsonRows(src, `SELECT * FROM flightdeck_pg_permission_definitions`));
@@ -408,6 +447,7 @@ async function runCopy(src: Tx, dst: Tx, options: CopyOptions, log: (m: string) 
       sha256_verified_etag: null, registered_app_npub: null,
       access_group_ids: (row.access_group_ids ?? []).map((g: string) => idMap.get(g) ?? g) });
   }
+  assertNoLostColumns('public.v4_storage_objects', objectsToInsert, dstByName.get('public.v4_storage_objects'), droppedEmpty, failures);
   await insertJsonRows(dst, 'public.v4_storage_objects', objectsToInsert);
   // Bodies bound by hash to recovery rows stay byte-identical.
   const recovery = staged.get('public.flightdeck_pg_doc_recovery_versions');
@@ -625,7 +665,7 @@ async function runCopy(src: Tx, dst: Tx, options: CopyOptions, log: (m: string) 
     dry_run: Boolean(options.dryRun), repeat, tables: [...reportTables.values()], excluded, skipped_missing_destination: skippedMissing,
     excluded_members: excludedMembers.map((m) => ({ npub: m.npub, kind: m.kind, display_name: m.display_name })),
     included_members: includedActors.map((m) => m.npub), actors_copied: allActors.length, storage, record_projection: projection,
-    references_to_excluded_records: toExcluded, unmapped_source_references: unmapped, ownership, schema_adaptations: adaptations, failures,
+    references_to_excluded_records: toExcluded, unmapped_source_references: unmapped, ownership, schema_adaptations: adaptations, dropped_empty_source_columns: droppedEmpty, failures,
   };
   await write(`UPDATE workspace_copy_runs SET status = $2, finished_at = now(), report = $3::text::jsonb WHERE run_id = $1 AND dest_workspace_id = '${destId}'`,
     [run_id, failures.length ? 'failed' : options.dryRun ? 'dry_run' : 'complete', JSON.stringify(result)]);
