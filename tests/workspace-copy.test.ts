@@ -318,6 +318,15 @@ suite('workspace copy', () => {
     await dst`DELETE FROM flightdeck_pg_actors WHERE npub = ${OTHER}`;
   });
 
+  test('a generic-authoritative family can be left out of the typed copy and is reported', async () => {
+    await src`INSERT INTO flightdeck_pg_scope_orders (workspace_id, actor_id, scope_ids) VALUES (${srcWorkspace}, ${ownerActor}, ARRAY[${scopeId}]::uuid[])`.catch(() => undefined);
+    const report = await copyWorkspace(src, dst, options({ destName: 'Winns Generic', dryRun: true, excludeTables: ['public.flightdeck_pg_scope_orders', 'public.flightdeck_pg_thread_pins'] }));
+    expect(report.failures).toEqual([]);
+    expect(report.tables.map((t) => t.table)).not.toContain('public.flightdeck_pg_scope_orders');
+    expect(report.excluded.find((e) => e.table === 'public.flightdeck_pg_scope_orders')?.reason).toContain('generic-authoritative');
+    await expect(copyWorkspace(src, dst, options({ destName: 'Winns Generic', dryRun: true, excludeTables: ['public.flightdeck_pg_audit_events'] }))).rejects.toThrow('is not a copied table');
+  });
+
   test('an unclassified workspace table that holds rows aborts the copy', async () => {
     await src.unsafe(`CREATE TABLE flightdeck_pg_zz_future (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), workspace_id uuid NOT NULL)`);
     await src.unsafe(`INSERT INTO flightdeck_pg_zz_future (workspace_id) VALUES ('${srcWorkspace}')`);

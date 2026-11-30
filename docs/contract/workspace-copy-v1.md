@@ -8,7 +8,7 @@ creates are its own provenance tables.
 ```
 WORKSPACE_COPY_SOURCE_URL=postgres://… WORKSPACE_COPY_DEST_URL=postgres://… \
   bun scripts/workspace-copy.ts dry-run --source <uuid> --name Winns [--owner <npub>] [--owner-only [--include-member <npub>]…] \
-      [--allow-missing-table <schema.table>]… [--blob-target-dir <dir>] [--report <file>]
+      [--allow-missing-table <schema.table>]… [--exclude-table <schema.table>]… [--blob-target-dir <dir>] [--report <file>]
   bun scripts/workspace-copy.ts run      (same arguments; commits only when every check passes)
   bun scripts/workspace-copy.ts rollback --dest <uuid> [--blob-target-dir <dir>]
 ```
@@ -55,6 +55,9 @@ to a directory instead of S3 (rehearsals).
 
 A table that has a `workspace_id` column and rows for the source but is in neither the copied nor the excluded list aborts the
 run (fail closed), so a schema addition cannot be silently dropped or copied.
+
+`--exclude-table` removes a copied table from the typed copy when its family is generic-authoritative in the destination, so there
+is exactly one writable source; it is listed under `excluded` with that reason.
 
 ## Destination schema skew
 

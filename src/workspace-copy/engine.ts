@@ -34,6 +34,8 @@ export interface CopyOptions {
   targetBlobs: BlobStore;
   /** Run every step, then roll the destination transaction back. Blob writes are skipped. */
   dryRun?: boolean;
+  /** Copied tables that are generic-authoritative in the destination (e.g. migrated to App Data): never copied typed, so there is one writable source. */
+  excludeTables?: string[];
   /** Tables the destination schema may lack (reported, never silent). */
   allowMissingDestinationTables?: string[];
   log?: (message: string) => void;
@@ -269,7 +271,9 @@ async function runCopy(src: Tx, dst: Tx, options: CopyOptions, log: (m: string) 
   }
   const unclassified = srcTables.filter((t) => t.hasWorkspaceId && !isCopied(t.table) && !exclusionFor(t.table) && (sourceCounts.get(t.table) ?? 0) > 0);
   if (unclassified.length) throw new Error(`unclassified workspace tables hold rows; classify them in policy.ts: ${unclassified.map((t) => t.table).join(', ')}`);
-  const copiedSrc = srcTables.filter((t) => t.hasWorkspaceId && isCopied(t.table));
+  const optionExcluded = new Set(options.excludeTables ?? []);
+  for (const t of optionExcluded) if (!isCopied(t)) throw new Error(`--exclude-table ${t} is not a copied table`);
+  const copiedSrc = srcTables.filter((t) => t.hasWorkspaceId && isCopied(t.table) && !optionExcluded.has(t.table));
   const skippedMissing: string[] = [];
   const copied: TableInfo[] = [];
   for (const info of copiedSrc) {
@@ -657,8 +661,9 @@ async function runCopy(src: Tx, dst: Tx, options: CopyOptions, log: (m: string) 
   // ---- provenance ----
   await write(`INSERT INTO workspace_copy_id_map (dest_workspace_id, source_id, dest_id, entity)
     SELECT '${destId}', old, new, entity FROM wc_idmap ON CONFLICT DO NOTHING`);
-  const excluded = srcTables.filter((t) => t.hasWorkspaceId && exclusionFor(t.table)).map((t) => ({
-    table: t.table, reason: exclusionFor(t.table)!, source_rows: sourceCounts.get(t.table) ?? 0,
+  const excluded = srcTables.filter((t) => t.hasWorkspaceId && (exclusionFor(t.table) || optionExcluded.has(t.table))).map((t) => ({
+    table: t.table, reason: exclusionFor(t.table) ?? 'generic-authoritative in the destination (excluded by option; imported through App Data)',
+    source_rows: sourceCounts.get(t.table) ?? 0,
   }));
   const result: CopyReport = {
     run_id, source_workspace_id: srcId, destination_workspace_id: destId, destination_name: options.destName,
