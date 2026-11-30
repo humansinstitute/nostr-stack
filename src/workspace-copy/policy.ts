@@ -18,7 +18,7 @@ export const COPIED_TABLES: readonly string[] = [
   'org_data_types', 'org_data_records',
   'napplets', 'napplet_bundles', 'napplet_collections', 'napplet_releases', 'napplet_installations',
   'scope_orders', 'thread_pins', 'private_preferences', 'resource_view_states', 'resource_view_state_rollouts',
-  'personal_wapps', 'workrooms', 'workroom_participants', 'workroom_events', 'workroom_links', 'approvals',
+  'feed_subscriptions', 'feed_item_states', 'personal_wapps', 'workrooms', 'workroom_participants', 'workroom_events', 'workroom_links', 'approvals',
 ].map((name) => P + name).concat([
   // Ambulando Goals native-v1 policy configuration and fences (keyed by workspace id + channel).
   'public.app_db_native_authorities', 'public.app_db_native_policies', 'public.app_db_content_fences',
@@ -64,8 +64,7 @@ export const EXCLUDED_TABLES: Readonly<Record<string, string>> = {
   [P + 'wapp_publishing_audit']: EXTERNAL, [P + 'wapp_publishing_destinations']: EXTERNAL, [P + 'wapp_publishing_grants']: EXTERNAL,
   [P + 'blossom_message_publications']: EXTERNAL, [P + 'blossom_publications']: EXTERNAL,
   [P + 'app_blossom_publications']: EXTERNAL, [P + 'app_storage_objects']: EXTERNAL, [P + 'drive_shares']: EXTERNAL,
-  [P + 'feed_cursors']: EXTERNAL, [P + 'feed_item_states']: EXTERNAL, [P + 'feed_mutations']: RECEIPT,
-  [P + 'feed_subscriptions']: EXTERNAL + ' (a copied subscription would start a second background fetcher)',
+  [P + 'feed_cursors']: EXTERNAL, [P + 'feed_mutations']: RECEIPT,
   [P + 'hosted_signups']: EXTERNAL,
   [P + 'thread_pin_mutations']: RECEIPT, [P + 'private_preference_mutations']: RECEIPT, [P + 'scope_order_mutations']: RECEIPT,
   [P + 'channel_move_previews']: RECEIPT, [P + 'channel_move_receipts']: RECEIPT,
@@ -107,8 +106,12 @@ export const VERBATIM_TABLES: ReadonlySet<string> = new Set(
   ['napplets', 'napplet_bundles', 'napplet_releases', 'napplet_installations'].map((t) => P + t),
 );
 
-/** Owner-keyed parent rows (no workspace_id) that copied rows reference by foreign key; the referenced rows are copied too. */
-export const COPIED_GLOBAL_PARENTS: ReadonlySet<string> = new Set(['public.workspace_app_db_namespaces']);
+/**
+ * Parent rows (no workspace_id) that copied rows reference by foreign key; the referenced rows are copied too, with their ids.
+ * Wapp installations are inert descriptive metadata here (app id, publisher/owner npub, display name): everything that could act
+ * through one (publishing grants/destinations, intents, origin transitions, activity) stays excluded.
+ */
+export const COPIED_GLOBAL_PARENTS: ReadonlySet<string> = new Set(['public.workspace_app_db_namespaces', 'public.flightdeck_pg_wapp_installations']);
 
 /** Parents whose rows are guaranteed present by the copy itself; a missing one is a defect, never a reason to drop rows. */
 export const GUARANTEED_PARENTS: ReadonlySet<string> = new Set([

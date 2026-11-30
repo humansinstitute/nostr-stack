@@ -52,7 +52,8 @@ to a directory instead of S3 (rehearsals).
 | napplet bundles/releases/installations | Only `workspace_id` re-addressed; hashed payloads identical |
 | Object bytes | **Copied** to a new key per destination object (never shared, so deleting in one workspace cannot remove the other's bytes). Source and target are sha256-verified on every run. Document-like json/markdown content (`REWRITE_CONTENT_TYPES`) has embedded ids re-addressed (same length; new hash and size recorded on the object row) except bodies bound by hash to recovery rows. All other content, signed json and html stays identical; references left inside are counted |
 | Derived/per-device sync state (record journal/current/heads/cursors/clients) | Not copied; the destination projection is rebuilt with the server's own emit function |
-| Telemetry, queues, leases, agent connections/workspace agents, notifications, outbox, audit, receipts, feeds, external publications and repository bindings | Excluded, listed with reason and source row count in the report |
+| Telemetry, queues, leases, agent connections/workspace agents, notifications, outbox, audit, receipts, feed cursors/receipts, external publications and repository bindings | Excluded, listed with reason and source row count in the report |
+| Reader feed subscriptions and item states, personal wapps and the wapp installation rows they reference | Copied as ordinary customer data. Tower itself never fetches a feed; installation rows are inert descriptive metadata (publishing grants, destinations, intents and origin transitions stay excluded) |
 | Owner-keyed namespaces shared across a same-owner's workspaces (`workspace_apps`, app rows, registered-app storage) | Not copied; documented isolation limit (see below) |
 
 A table that has a `workspace_id` column and rows for the source but is in neither the copied nor the excluded list aborts the
@@ -70,9 +71,20 @@ already contain every copied table; the Ambulando Goals relational schema is ins
 `pg_dump -s -n <schema>` before the copy (or listed in `--allow-missing-table`, which is reported). Permission-registry rows
 the source registered lazily are copied to the destination registry.
 
+## Preserved entity ids (`--preserve-entity-ids`)
+
+For an independent, otherwise empty destination NStack (its own database and object store) the copy can keep every row id and
+change only the workspace id. Immutable signed history, native mention links and attention maps then resolve to the same entities
+in the copy without altering any signature. The run is refused when the destination already holds any other workspace, and the
+operator must supply a destination object store that is not the source store (`WORKSPACE_COPY_DEST_S3_*`). Set
+`WORKSPACE_COPY_DEST_TOWER_SERVICE_NPUB` to the destination instance's service npub so the workspace routes to its own service.
+Object keys are rebuilt from the (unchanged) ids in the destination store; bodies containing only unchanged ids stay byte-identical.
+Do not use it for a same-instance copy.
+
 ## Known limits
 
 - Owner-keyed namespaces are shared by every workspace with the same owner npub on one NStack. In a **separate** NStack
   instance they are independent; on the same instance a copy shares them with the source.
 - Document and Goals content references are re-addressed only for the listed content types.
-- Members other than the owner (people, agents) are not carried unless named; their authored content keeps their actor ids.
+- By default every source member is carried (see Guarantees); only `--owner-only` removes members, and then reports every dependant it
+  removed. Authored content always keeps its actor ids.

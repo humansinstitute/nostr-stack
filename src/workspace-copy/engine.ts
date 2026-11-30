@@ -36,6 +36,14 @@ export interface CopyOptions {
   dryRun?: boolean;
   /** Copied tables that are generic-authoritative in the destination (e.g. migrated to App Data): never copied typed, so there is one writable source. */
   excludeTables?: string[];
+  /**
+   * Keep every copied row id unchanged (only the workspace id is new). For an independent, otherwise empty destination database and
+   * object store: embedded references in immutable signed history (mentions, attention keys, ids inside signed bodies) then stay valid
+   * in the copy without rewriting a signature. Refused when the destination already holds any other workspace.
+   */
+  preserveEntityIds?: boolean;
+  /** The destination instance's own service npub, when it is a different NStack from the source (workspace routing identity). */
+  destTowerServiceNpub?: string;
   /** Tables the destination schema may lack (reported, never silent). */
   allowMissingDestinationTables?: string[];
   log?: (message: string) => void;
@@ -253,10 +261,16 @@ async function runCopy(src: Tx, dst: Tx, options: CopyOptions, log: (m: string) 
   if (existingDest && existingDest.metadata?.copy_provenance?.source_workspace_id !== srcId) {
     throw new Error('destination workspace id exists but was not created by a copy of this source; refusing');
   }
+  if (options.preserveEntityIds) {
+    // Unchanged ids would collide with, or silently alias, anything else living in the destination database.
+    const [{ others }] = await dst`SELECT count(*)::int AS others FROM flightdeck_pg_workspaces WHERE id <> ${destId}`;
+    if (others) throw new Error(`preserveEntityIds needs an otherwise empty destination database, but ${others} other workspace(s) exist; refusing`);
+  }
   const [{ run_id }] = await dst`
     INSERT INTO workspace_copy_runs (source_workspace_id, dest_workspace_id, dest_name, status, options)
     VALUES (${srcId}, ${destId}, ${options.destName}, 'running',
-      ${dst.json({ dry_run: Boolean(options.dryRun), owner_npub: ownerNpub, include_members: options.includeMemberNpubs ?? [], members: options.members ?? 'all' })})
+      ${dst.json({ dry_run: Boolean(options.dryRun), owner_npub: ownerNpub, include_members: options.includeMemberNpubs ?? [], members: options.members ?? 'all',
+        preserve_entity_ids: Boolean(options.preserveEntityIds), excluded_tables: options.excludeTables ?? [] })})
     RETURNING run_id`;
   await dst`SET LOCAL session_replication_role = replica`;
 
@@ -341,7 +355,9 @@ async function runCopy(src: Tx, dst: Tx, options: CopyOptions, log: (m: string) 
 
   // ---- id map ----
   await dst.unsafe(`CREATE TEMP TABLE wc_idmap (old uuid PRIMARY KEY, new uuid NOT NULL, entity text NOT NULL) ON COMMIT DROP`);
-  await dst.unsafe(`CREATE OR REPLACE FUNCTION pg_temp.wc_new(o uuid) RETURNS uuid LANGUAGE sql IMMUTABLE AS $f$
+  await dst.unsafe(options.preserveEntityIds
+    ? `CREATE OR REPLACE FUNCTION pg_temp.wc_new(o uuid) RETURNS uuid LANGUAGE sql IMMUTABLE AS $f$ SELECT o $f$`
+    : `CREATE OR REPLACE FUNCTION pg_temp.wc_new(o uuid) RETURNS uuid LANGUAGE sql IMMUTABLE AS $f$
     SELECT encode(set_byte(set_byte(b, 6, (get_byte(b, 6) & 15) | 80), 8, (get_byte(b, 8) & 63) | 128), 'hex')::uuid
     FROM (SELECT substring(sha256(convert_to('nstack-workspace-copy-v1|id|${destId}|' || o::text, 'UTF8')) from 1 for 16) AS b) s $f$`);
   await dst.unsafe(`CREATE OR REPLACE FUNCTION pg_temp.wc_m(u uuid) RETURNS uuid LANGUAGE sql STABLE AS $f$
@@ -431,7 +447,7 @@ async function runCopy(src: Tx, dst: Tx, options: CopyOptions, log: (m: string) 
     (id, tower_service_npub, workspace_service_npub, workspace_owner_npub, app_npub, name, description, v4_workspace_id,
      created_by_actor_id, slug, avatar_url, metadata)
     VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, $8, $9, $10, $11::text::jsonb) ON CONFLICT (id) DO NOTHING`,
-    [destId, sourceWs.tower_service_npub, serviceNpub, ownerNpub, sourceWs.app_npub, options.destName,
+    [destId, options.destTowerServiceNpub ?? sourceWs.tower_service_npub, serviceNpub, ownerNpub, sourceWs.app_npub, options.destName,
       `Test copy of ${sourceWs.name} (${new Date().toISOString().slice(0, 10)})`, destOwner.id,
       options.destName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''), sourceWs.avatar_url,
       JSON.stringify({ copy_provenance: provenance })]);
@@ -481,7 +497,7 @@ async function runCopy(src: Tx, dst: Tx, options: CopyOptions, log: (m: string) 
     if (textual && REWRITE_CONTENT_TYPES.some((re) => re.test(row.content_type || '')) && !protectedObjects.has(row.id)) {
       const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
       let changed = false;
-      const rewritten = text.replace(uuidPattern, (m) => { const n = idMap.get(m.toLowerCase()); if (n) { changed = true; return n; } return m; });
+      const rewritten = text.replace(uuidPattern, (m) => { const n = idMap.get(m.toLowerCase()); if (n && n !== m.toLowerCase()) { changed = true; return n; } return m; });
       if (changed && !rewritten.includes('\uFFFD')) { content = new TextEncoder().encode(rewritten); storage.blobs_rewritten += 1; }
     } else if (textual && referencesMappedIds(bytes, mappedIds)) storage.blobs_verbatim_with_source_references += 1;
     const sha = createHash('sha256').update(content).digest('hex');
@@ -626,7 +642,8 @@ async function runCopy(src: Tx, dst: Tx, options: CopyOptions, log: (m: string) 
     await dst.unsafe(`TRUNCATE wc_ids_in`);
   }
   const { toExcluded, unmapped } = await auditReferences(dst, copied, destId);
-  for (const u of unmapped) failures.push(`${u.table}.${u.column}: ${u.rows} rows still contain a source id that should have been remapped`);
+  // With preserved ids a source id inside content is the intended, still-valid reference (the destination holds that same entity).
+  if (!options.preserveEntityIds) for (const u of unmapped) failures.push(`${u.table}.${u.column}: ${u.rows} rows still contain a source id that should have been remapped`);
 
   // ---- relationship check: no destination foreign key may dangle ----
   for (const info of copied) {

@@ -25,6 +25,7 @@ let channelId: string;
 let ownerActor: string;
 let otherActor: string;
 let agentActor: string;
+let installationId: string;
 
 function memoryBlobs(files = new Map<string, Uint8Array>()): BlobStore & { files: Map<string, Uint8Array> } {
   return {
@@ -91,6 +92,18 @@ async function seed() {
     tags: [['workspace_id', srcWorkspace], ['channel_id', channelId], ['thread_id', thread.id]] } } };
   await src`INSERT INTO flightdeck_pg_messages (workspace_id, scope_id, channel_id, thread_id, body, created_by_actor_id, updated_by_actor_id, metadata)
     VALUES (${srcWorkspace}, ${scopeId}, ${channelId}, ${thread.id}, ${'signed ' + task.id}, ${agentActor}, ${agentActor}, ${src.json(signed)})`;
+
+  // Personal wapp pointing at an installation row (global, no workspace_id) and a reader subscription with an item state:
+  // both are customer data that must survive the copy (installation metadata inert, no publishing grant or fetcher).
+  const [installation] = await src`INSERT INTO flightdeck_pg_wapp_installations (wapp_installation_id, app_id, publisher_npub, owner_npub, display_name)
+    VALUES ('inst-copy-1', 'app-copy-1', ${OWNER}, ${OWNER}, 'Copied app') RETURNING id`;
+  installationId = installation.id;
+  await src`INSERT INTO flightdeck_pg_personal_wapps (workspace_id, owner_actor_id, scope_id, channel_id, title, launch_url, wapp_installation_id, created_by_actor_id, updated_by_actor_id)
+    VALUES (${srcWorkspace}, ${ownerActor}, ${scopeId}, ${channelId}, 'Mini app', 'https://app.example.invalid/', ${installationId}, ${ownerActor}, ${ownerActor})`;
+  const [feed] = await src`INSERT INTO flightdeck_pg_feed_subscriptions (workspace_id, reader_actor_id, source, source_key, title)
+    VALUES (${srcWorkspace}, ${ownerActor}, ${src.json({ kind: 'public', format: 'rss', url: 'https://feed.example.invalid/rss' })}, ${src.json(['public', 'https://feed.example.invalid/rss'])}, 'News') RETURNING id`;
+  await src`INSERT INTO flightdeck_pg_feed_item_states (workspace_id, reader_actor_id, subscription_id, item_id, read, saved)
+    VALUES (${srcWorkspace}, ${ownerActor}, ${feed.id}, 'item-1', true, true)`;
 
   const docBytes = new TextEncoder().encode(JSON.stringify({ mention: `doc ${task.id}` }));
   const docObject = await putObject(sha256(docBytes), docBytes, 'doc.json', 'application/vnd.wingman.flightdeck.document-content+json');
@@ -183,6 +196,14 @@ suite('workspace copy', () => {
     expect(counts.docs.destination_rows).toBe(1);
     expect(counts.doc_versions.destination_rows).toBe(1);
     expect(counts.file_versions.destination_rows).toBe(1);
+    // Customer data the policy used to drop or close away is carried: reader data and the personal wapp with its installation row.
+    expect(counts.personal_wapps.destination_rows).toBe(1);
+    expect(counts.feed_subscriptions.destination_rows).toBe(1);
+    expect(counts.feed_item_states.destination_rows).toBe(1);
+    const [wapp] = await dst`SELECT wapp_installation_id FROM flightdeck_pg_personal_wapps WHERE workspace_id = ${destId}`;
+    expect(wapp.wapp_installation_id).toBe(installationId);
+    expect((await dst`SELECT count(*)::int AS n FROM flightdeck_pg_wapp_installations WHERE id = ${installationId}`)[0].n).toBe(1);
+    expect((await dst`SELECT count(*)::int AS n FROM flightdeck_pg_wapp_publishing_grants`)[0].n).toBe(0);
 
     // Ids are remapped: no destination row keeps a source id, and relations point inside the destination.
     const ids = await dst`SELECT id FROM flightdeck_pg_tasks WHERE workspace_id = ${destId}`;
@@ -344,5 +365,27 @@ suite('workspace copy', () => {
     expect(targetBlobs.files.size).toBe(0);
     expect(await sourceDigest()).toBe(before);
     await expect(rollbackWorkspaceCopy(dst, srcWorkspace, targetBlobs)).rejects.toThrow('not a workspace copy');
+  });
+  test('preserved entity ids keep embedded references valid; only the workspace id and routing identity change', async () => {
+    const tower = npub('copy-dest-tower');
+    const before = await sourceDigest();
+    const report = await copyWorkspace(src, dst, options({ destName: 'Winns Preserved', preserveEntityIds: true, destTowerServiceNpub: tower }));
+    expect(report.failures).toEqual([]);
+    expect(report.tables.every((t) => t.removed_by_closure === 0 && t.missing_rows === 0 && t.mismatched_rows === 0)).toBe(true);
+    const destId = report.destination_workspace_id;
+    expect(destId).not.toBe(srcWorkspace);
+    const [ws] = await dst`SELECT tower_service_npub FROM flightdeck_pg_workspaces WHERE id = ${destId}`;
+    expect(ws.tower_service_npub).toBe(tower);
+    // Same entity ids as the source: a signed instruction naming a task opens that task in the copy, with no rewrite.
+    const srcTask = (await src`SELECT id FROM flightdeck_pg_tasks WHERE workspace_id = ${srcWorkspace}`)[0].id;
+    expect((await dst`SELECT id FROM flightdeck_pg_tasks WHERE workspace_id = ${destId}`)[0].id).toBe(srcTask);
+    const [signed] = await dst`SELECT body FROM flightdeck_pg_messages WHERE workspace_id = ${destId} AND metadata ? 'agent_instruction_signature'`;
+    expect(signed.body).toContain(srcTask);
+    // Content is verbatim: nothing needed re-addressing, so no object body was rewritten.
+    expect(report.storage.blobs_rewritten).toBe(0);
+    expect(await sourceDigest()).toBe(before);
+    // A destination that already holds any other workspace is refused rather than aliased.
+    await expect(copyWorkspace(dst, src, { ...options({ destName: 'Elsewhere', preserveEntityIds: true }), sourceWorkspaceId: destId })).rejects.toThrow('otherwise empty destination');
+    await rollbackWorkspaceCopy(dst, destId, targetBlobs);
   });
 });

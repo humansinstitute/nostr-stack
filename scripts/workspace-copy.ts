@@ -84,6 +84,7 @@ try {
     const report = await copyWorkspace(sourceDb!, destDb, {
       sourceWorkspaceId: source, destName: name, destOwnerNpub: args('owner')[0],
       members: Bun.argv.includes('--owner-only') ? 'listed' : 'all', includeMemberNpubs: args('include-member'), sourceBlobs: s3BlobStore('SOURCE'), targetBlobs: targetBlobs(),
+      preserveEntityIds: Bun.argv.includes('--preserve-entity-ids'), destTowerServiceNpub: process.env.WORKSPACE_COPY_DEST_TOWER_SERVICE_NPUB || undefined,
       dryRun: command === 'dry-run', allowMissingDestinationTables: args('allow-missing-table'), excludeTables: args('exclude-table'),
       log: (m) => console.error(m),
     });
