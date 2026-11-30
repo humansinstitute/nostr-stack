@@ -10,6 +10,7 @@ import { BILLABLE_STORAGE_TABLES } from '../services/hosting-storage-classificat
  * a sampling instant, or on a guessed settle delay: an hour closes only once no transaction that could still hold journal rows from
  * before its end remains in flight (xid watermark), and otherwise stays pending. */
 export const hostingStoragePeakV1Sql = `
+CREATE INDEX IF NOT EXISTS hosting_account_ledger_history ON hosting_ledger(account_id,created_at DESC,id DESC) WHERE balance_scope='account';
 CREATE TABLE IF NOT EXISTS hosting_storage_enrollments (
  workspace_id UUID PRIMARY KEY REFERENCES flightdeck_pg_workspaces(id),
  account_id UUID NOT NULL REFERENCES hosting_accounts(id),
@@ -19,6 +20,18 @@ CREATE TABLE IF NOT EXISTS hosting_storage_enrollments (
  activated_at TIMESTAMPTZ, intro_ends_at TIMESTAMPTZ,
  CHECK((activated_at IS NULL)=(intro_ends_at IS NULL))
 );
+-- Explicit opt-in; historical enrollments retain rolling-720h protection. The financial policy is immutable.
+CREATE TABLE IF NOT EXISTS hosting_storage_reserve_policies (
+ workspace_id UUID PRIMARY KEY REFERENCES hosting_storage_enrollments(workspace_id),
+ account_id UUID NOT NULL REFERENCES hosting_accounts(id),
+ policy TEXT NOT NULL CHECK(policy='current_next_720h_v1'),
+ idempotency_key TEXT NOT NULL CHECK(idempotency_key ~ '^[A-Za-z0-9_-]{8,100}$'),
+ actor_npub TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+ UNIQUE(account_id,idempotency_key)
+);
+DROP TRIGGER IF EXISTS hosting_storage_reserve_policies_immutable ON hosting_storage_reserve_policies;
+CREATE TRIGGER hosting_storage_reserve_policies_immutable BEFORE UPDATE OR DELETE ON hosting_storage_reserve_policies
+ FOR EACH ROW EXECUTE FUNCTION hosting_funding_append_only();
 CREATE TABLE IF NOT EXISTS hosting_storage_deltas (
  id BIGSERIAL PRIMARY KEY,
  workspace_id UUID NOT NULL,

@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
-import { requireNip98Auth } from '../auth';
+import { requireNip98Auth, verifyStrictNip98Mutation } from '../auth';
+import { readBoundedText } from '../http-body';
 import { buildAdminAgentConnectPackage, buildSuperBasedConnectionToken } from '../admin-token';
 import { config } from '../config';
 import { getDb } from '../db';
@@ -7,6 +8,7 @@ import { getInsufficientCreditsBlock, getOperationalBillingOverview } from '../s
 import { generatedFlightDeckPgWorkspaceServiceNpub, setupFlightDeckPgDevWorkspace } from '../services/flightdeck-pg-setup';
 import { getTowerProfile, updateTowerProfile } from '../services/tower-profile';
 import { listHostingAccountsForAdmin, parseAccountPage } from '../services/hosting-account-admin';
+import { accountFinancialLedger, accountFinancialSummary, financialLedgerPage, initializeOwnerAccounts } from '../services/hosting-account-financials';
 import { HostingError } from '../services/hosting-billing';
 import { measureWorkspaceUsage } from '../services/usage';
 import { listWorkspaceApps, listWorkspaceAppSchemaManifests } from '../services/workspace-apps';
@@ -1007,6 +1009,33 @@ adminRouter.get('/hosting-accounts', async (c) => {
   } catch (error) {
     if (error instanceof HostingError) return c.json({ code: error.code, error: error.message }, error.status as any);
     throw error;
+  }
+});
+
+adminRouter.post('/hosting-accounts/ensure',async c=>{
+  c.header('Cache-Control','private, no-store');
+  try{
+    const raw=await readBoundedText(c.req.raw,8192);
+    const proof=await verifyStrictNip98Mutation(c.req.header('authorization')??null,c.req.raw,raw);
+    if(!proof.ok)throw new HostingError(401,proof.reasonCode);
+    if(proof.userNpub!==proof.signerNpub || proof.signerNpub!==config.adminNpub)throw new HostingError(403,'platform_admin_required');
+    let body:unknown;try{body=JSON.parse(raw);}catch{throw new HostingError(400,'invalid_json');}
+    return c.json(await initializeOwnerAccounts(proof.signerNpub,body));
+  }catch(e){if(e instanceof HostingError)return c.json({code:e.code,error:e.message},e.status as any);throw e;}
+});
+
+for (const suffix of ['', '/ledger']) adminRouter.get(`/hosting-accounts/:accountId${suffix}`, async c => {
+  const authNpub = await requireNip98Auth(c);
+  if (authNpub instanceof Response) return authNpub;
+  const denied = requireAdminNpub(authNpub);
+  if (denied) return denied;
+  c.header('Cache-Control', 'private, no-store');
+  try {
+    return c.json(suffix ? await accountFinancialLedger(c.req.param('accountId'), financialLedgerPage({ limit: c.req.query('limit'), after: c.req.query('after') }))
+      : await accountFinancialSummary(c.req.param('accountId')));
+  } catch (e) {
+    if (e instanceof HostingError) return c.json({ code: e.code, error: e.message }, e.status as any);
+    throw e;
   }
 });
 

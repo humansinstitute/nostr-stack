@@ -40,13 +40,16 @@ export const BILLABLE_STORAGE_TABLES = [
 
 /** Service-operated state: excluded with a reason so the exclusion is explicit and reviewable. */
 export const EXCLUDED_STORAGE_TABLES: Record<string, string> = {
+  // Generic namespace enforcement/recovery metadata, not application content (which remains a separately reported coverage gap).
+  workspace_app_row_policies: 'access_control', app_db_native_policies: 'access_control',
+  app_db_content_fences: 'access_control', app_db_native_authorities: 'access_control', app_db_native_receipts: 'queue',
   // Billing and onboarding evidence: charging for the meter's own evidence would make the bill self-referential.
   hosting_ledger: 'accounting', hosting_metering_workspaces: 'accounting', hosting_storage_snapshots: 'accounting',
   hosting_usage_hours: 'accounting', hosting_workspace_accounts: 'accounting', hosting_workspace_rate_carry: 'accounting',
   hosting_workspace_settlements: 'accounting', hosting_workspace_wallets: 'accounting', onboarding_intents: 'accounting',
   flightdeck_pg_hosted_signups: 'accounting',
   hosting_storage_enrollments: 'accounting', hosting_storage_deltas: 'accounting', hosting_storage_anchors: 'accounting',
-  hosting_storage_boundaries: 'accounting', hosting_storage_hours: 'accounting',
+  hosting_storage_boundaries: 'accounting', hosting_storage_hours: 'accounting', hosting_storage_reserve_policies: 'accounting',
   hosting_agent_grants: 'accounting', hosting_agent_holds: 'accounting', hosting_recovery_copies: 'accounting',
   // Sync projection: trigger-maintained JSON copies of the entity tables above. Counting them would bill the same content twice.
   flightdeck_pg_record_current: 'service_replica', flightdeck_pg_record_heads: 'service_replica',

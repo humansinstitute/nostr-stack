@@ -11,6 +11,8 @@ import { TOPUP_MAX_CENTS, TOPUP_MIN_CENTS } from '../services/hosting-topup-limi
 import { createTopupCheckout, issueTopupQuote, listTopups, refreshTopupQuote } from '../services/hosting-topup';
 import { providerAvailability } from '../services/hosting-account-admin';
 import { accountStorageSummary } from '../services/hosting-storage';
+import { accountFinancialLedger, accountFinancialSummary, financialLedgerPage, ownerFinancialAccount } from '../services/hosting-account-financials';
+import { prepareBundleFunding, refreshBundleFunding, readBundleFundingOrder, bundleFundingAvailability } from '../services/hosting-bundled-funding';
 import { accountLifecycle, acknowledgeLifecycleNotice, evaluateLifecycleNotices, listLifecycleNotices } from '../services/hosting-lifecycle';
 import {
   cancelIntent, createAgentOffer, createIntent, createInvite, intentForCheckout, inviteAvailability, listAgentOffers, listIntents, listInvites,
@@ -49,6 +51,7 @@ onboardingRouter.get('/config', guard(async c => {
     funding: { min_cents: ONBOARDING_MIN_FUNDING_CENTS, max_cents: ONBOARDING_MAX_FUNDING_CENTS, topup_min_cents: TOPUP_MIN_CENTS, topup_max_cents: TOPUP_MAX_CENTS },
     card: { ...providers.card, return_urls: approvedCheckoutReturnUrls() },
     lightning: providers.lightning,
+    bundles: bundleFundingAvailability(),
   });
 }));
 onboardingRouter.get('/account', guard(async c => {
@@ -57,6 +60,25 @@ onboardingRouter.get('/account', guard(async c => {
     lifecycle: account ? await accountLifecycle(getDb(), account.account_id) : null });
 }));
 onboardingRouter.post('/account', guard(async c => { const { actor } = await mutation(c); return c.json({ account: await openOwnerAccount(actor) }); }));
+onboardingRouter.get('/account/summary', guard(async c => c.json(await accountFinancialSummary(await ownerFinancialAccount(await reader(c))))));
+onboardingRouter.get('/account/ledger', guard(async c => {
+  const accountId = await ownerFinancialAccount(await reader(c));
+  return c.json(await accountFinancialLedger(accountId, financialLedgerPage({ limit: c.req.query('limit'), after: c.req.query('after') })));
+}));
+onboardingRouter.post('/account/bundles', guard(async c => {
+  const { actor, body } = await mutation(c);
+  return c.json(await prepareBundleFunding(actor, body));
+}));
+onboardingRouter.get('/bundles/:id', guard(async c => {
+  const auth = await requireNip98AuthResolved(c);
+  if(auth instanceof Response)throw new HostingError(401,'nip98_auth_required');
+  if(auth.userNpub!==auth.signerNpub)throw new HostingError(403,'direct_user_signature_required');
+  return c.json(await readBundleFundingOrder(auth.userNpub,c.req.param('id')));
+}));
+onboardingRouter.post('/bundles/:id/refresh', guard(async c => {
+  const { actor, body } = await mutation(c);
+  return c.json(await refreshBundleFunding(actor, c.req.param('id'), body));
+}));
 onboardingRouter.get('/agent-offers', guard(async c => { await reader(c); return c.json({ offers: await listAgentOffers() }); }));
 onboardingRouter.get('/intents', guard(async c => c.json({ intents: await listIntents(await reader(c)) })));
 onboardingRouter.post('/intents', guard(async c => {

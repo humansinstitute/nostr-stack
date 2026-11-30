@@ -22,7 +22,10 @@ export async function recordSettlement(sql: Db, input: {
   }
   const units = centsUnits(input.amountCents), paid = big(a.paid_units) + units, ledgerKey = `${input.method === 'stripe' ? 'stripe' : 'lightning'}:${input.providerRef}`;
   const [settlement] = await sql`INSERT INTO hosting_funding_settlements(account_id,method,provider_ref,order_id,intent_id,currency,amount_cents,amount_units,ledger_key,evidence)
-    VALUES(${input.accountId},${input.method},${input.providerRef},${input.orderId},${input.intentId},'USD',${input.amountCents},${units.toString()},${ledgerKey},${sql.json(input.evidence as any)}) RETURNING *`;
+    VALUES(${input.accountId},${input.method},${input.providerRef},${input.orderId},${input.intentId},'USD',${input.amountCents},${units.toString()},${ledgerKey},${sql.json(input.evidence as any)}) ON CONFLICT DO NOTHING RETURNING *`;
+  // Different accounts hold different row locks: the global provider/order unique indexes arbitrate their race.
+  // No balance update or ledger write happens when another flow has already claimed this payment.
+  if(!settlement)throw new HostingError(409,'settlement_binding_conflict');
   await sql`UPDATE hosting_accounts SET paid_units=${paid.toString()},depleted_at=CASE WHEN ${paid.toString()}::numeric+promo_units>0 THEN NULL ELSE depleted_at END WHERE id=${input.accountId}`;
   await sql`INSERT INTO hosting_ledger(account_id,kind,amount_units,paid_after_units,promo_after_units,idempotency_key,reason,metadata)
     VALUES(${input.accountId},${input.ledgerKind},${units.toString()},${paid.toString()},${a.promo_units},${ledgerKey},${input.reason},${sql.json({ ...input.evidence, settlement_id: settlement!.id } as any)})`;

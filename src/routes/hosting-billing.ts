@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import { readBoundedText } from '../http-body';
 import { requireNip98AuthResolved, verifyStrictNip98Mutation } from '../auth';
 import { config } from '../config';
 import { getDb } from '../db';
@@ -8,9 +9,26 @@ import { grantHostingCredit, hostingStatus, workspaceHostingStatus, HostingError
 import { allocateWorkspaceCredit, configureStorageRate, enrollWorkspaceBilling, readWorkspaceCosts } from '../services/hosting-workspace-billing';
 import { readStoredMetering } from '../services/hosting-metering';
 import { createHostingCheckout, receiveHostingStripeWebhook } from '../services/hosting-stripe';
-import { accountStorageSummary, workspaceStorageHours } from '../services/hosting-storage';
+import { accountStorageSummary, workspaceStorageHours, optInPeriodStorageProtection } from '../services/hosting-storage';
 import { finalizeWorkspaceExport, readWorkspaceExportPage, readWorkspaceExportStatus, startWorkspaceExport } from '../services/workspace-export';
 export const hostingBillingRouter=new Hono();
+hostingBillingRouter.post('/workspaces/:workspaceId/reserve-policy', async c => {
+  c.header('Cache-Control', 'private, no-store');
+  try {
+    const raw = await readBoundedText(c.req.raw, 4096);
+    const proof = await verifyStrictNip98Mutation(c.req.header('authorization') ?? null, c.req.raw, raw);
+    if (!proof.ok) throw new HostingError(401, proof.reasonCode);
+    if (proof.userNpub !== proof.signerNpub) throw new HostingError(403, 'direct_user_signature_required');
+    const id = c.req.param('workspaceId');
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id)) throw new HostingError(404, 'workspace_not_found');
+    let body: unknown;
+    try { body = JSON.parse(raw); } catch { throw new HostingError(400, 'invalid_json'); }
+    return c.json(await optInPeriodStorageProtection(id, proof.userNpub, body));
+  } catch (e) {
+    if (e instanceof HostingError) return c.json({ code: e.code, error: e.message }, e.status as any);
+    throw e;
+  }
+});
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 hostingBillingRouter.post('/stripe/webhook',async c=>{
   try {return c.json(await receiveHostingStripeWebhook(Buffer.from(await c.req.arrayBuffer()),c.req.header('stripe-signature')??null));}

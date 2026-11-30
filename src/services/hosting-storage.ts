@@ -320,11 +320,60 @@ export function forwardWindowUnits(bytes: bigint, introEndsAt: Date | null, now:
 }
 
 type Sized = { workspace_id: string; intro_ends_at: Date; bytes: bigint };
+export const CURRENT_NEXT_RESERVE_POLICY = 'current_next_720h_v1';
+
+/** Same hourly tariff and waiver; only the protected horizon changes. Settled hours are never reserved twice.
+ * Periods start at the first billable UTC hour and last 720 hours (not calendar months).
+ * Still-unsettled closed hours remain protected at current measured size, without creating debt or back-charges. */
+export function periodStorageProtection(bytes: bigint, activatedAt: Date, introEndsAt: Date, now: Date, settledHour: Date | null) {
+  const first = ceilHourMs(activatedAt), periodMs = MONTH_HOURS * HOUR;
+  const current = Math.max(first, hourMs(now));
+  const period = Math.floor((current - first) / periodMs);
+  const end = first + (period + 2) * periodMs;
+  const unsettled = Math.max(first, settledHour ? settledHour.getTime() + HOUR : first);
+  // Closed periods are not treated as a new debt: protection covers unsettled hours only in the current period.
+  const start = Math.max(first + period * periodMs, Math.min(current, unsettled));
+  return forwardWindowUnits(bytes, introEndsAt, new Date(start), (end - start) / HOUR);
+}
+
+function reservedForRow(r: any, bytes: bigint, now: Date) {
+  if (!r.activated_at) return 0n;
+  const rolling = forwardWindowUnits(bytes, new Date(r.intro_ends_at), now);
+  if (r.reserve_policy !== CURRENT_NEXT_RESERVE_POLICY) return rolling;
+  const periods = periodStorageProtection(bytes, new Date(r.activated_at), new Date(r.intro_ends_at), now, r.settled_hour ? new Date(r.settled_hour) : null);
+  return periods > rolling ? periods : rolling;
+}
+
+/** Owner-only immutable opt-in under the same account lock used by holds, refunds and metering. */
+export async function optInPeriodStorageProtection(workspaceId: string, ownerNpub: string, body: any, db: Db = getDb()) {
+  if (!body || Object.keys(body).sort().join(',') !== 'idempotency_key,policy' || body.policy !== CURRENT_NEXT_RESERVE_POLICY || typeof body.idempotency_key !== 'string' || !/^[A-Za-z0-9_-]{8,100}$/.test(body.idempotency_key)) throw new HostingError(400, 'invalid_reserve_policy');
+  return db.begin(async tx => {
+    const sql = tx as unknown as Db;
+    const [target] = await sql`SELECT e.account_id FROM hosting_storage_enrollments e WHERE e.workspace_id=${workspaceId}`;
+    if (!target) throw new HostingError(409, 'peak_storage_billing_not_enabled');
+    await sql`SELECT id FROM hosting_accounts WHERE id=${target.account_id} FOR UPDATE`;
+    const [owned] = await sql`SELECT e.workspace_id FROM hosting_storage_enrollments e JOIN hosting_accounts a ON a.id=e.account_id
+      JOIN flightdeck_pg_actors o ON o.id=a.owner_actor_id JOIN flightdeck_pg_workspaces w ON w.id=e.workspace_id
+      JOIN hosting_workspace_accounts l ON l.workspace_id=e.workspace_id AND l.account_id=e.account_id
+      WHERE e.workspace_id=${workspaceId} AND e.account_id=${target.account_id} AND o.npub=${ownerNpub} AND w.workspace_owner_npub=${ownerNpub}`;
+    if (!owned) throw new HostingError(403, 'account_owner_required');
+    const [prior] = await sql`SELECT * FROM hosting_storage_reserve_policies WHERE workspace_id=${workspaceId} OR (account_id=${target.account_id} AND idempotency_key=${body.idempotency_key})`;
+    if (prior) {
+      if (prior.workspace_id !== workspaceId || prior.idempotency_key !== body.idempotency_key || prior.policy !== body.policy) throw new HostingError(409, 'idempotency_conflict');
+      return { workspace_id: workspaceId, policy: prior.policy as string, created_at: new Date(prior.created_at).toISOString(), replayed: true };
+    }
+    const [row] = await sql`INSERT INTO hosting_storage_reserve_policies(workspace_id,account_id,policy,idempotency_key,actor_npub)
+      VALUES(${workspaceId},${target.account_id},${body.policy},${body.idempotency_key},${ownerNpub}) RETURNING created_at`;
+    return { workspace_id: workspaceId, policy: body.policy as string, created_at: new Date(row!.created_at).toISOString(), replayed: false };
+  });
+}
+
 async function activatedRows(sql: Db, accountId: string) {
   return sql`SELECT e.workspace_id,e.activated_at,e.intro_ends_at,hosting_storage_estimate(e.workspace_id)::text AS bytes,
+      p.policy AS reserve_policy,
       (SELECT reference_only_bytes::text FROM hosting_storage_anchors a WHERE a.workspace_id=e.workspace_id ORDER BY a.taken_at DESC LIMIT 1) AS reference_only,
       (SELECT max(h.hour) FROM hosting_storage_hours h WHERE h.workspace_id=e.workspace_id) AS settled_hour
-    FROM hosting_storage_enrollments e WHERE e.account_id=${accountId} ORDER BY e.workspace_id`;
+    FROM hosting_storage_enrollments e LEFT JOIN hosting_storage_reserve_policies p ON p.workspace_id=e.workspace_id AND p.account_id=e.account_id WHERE e.account_id=${accountId} ORDER BY e.workspace_id`;
 }
 
 /** Units of purchased credit that must stay funded for the next 30 days of storage across the whole account.
@@ -336,7 +385,7 @@ export async function storageProtectedUnits(sql: Db, accountId: string, now = ne
   for (const r of (await activatedRows(sql, accountId)).filter(r => r.activated_at)) {
     if (r.bytes === null) throw new HostingError(503, 'storage_reserve_unavailable');
     if (r.reference_only !== null && BigInt(r.reference_only) > 0n) throw new HostingError(503, 'storage_coverage_incomplete');
-    total += forwardWindowUnits(BigInt(r.bytes) < 0n ? 0n : BigInt(r.bytes), new Date(r.intro_ends_at), now);
+    total += reservedForRow(r, BigInt(r.bytes) < 0n ? 0n : BigInt(r.bytes), now);
   }
   return total;
 }
@@ -381,7 +430,7 @@ export async function accountStorageSummary(db: Db, accountId: string, now = new
   const missing = missingStorageCategories();
   const measurable = unmeasured.length === 0;
   const complete = missing.length === 0 && measurable && referenceOnly.length === 0;
-  const protectedUnits = sized.reduce((sum, w) => sum + forwardWindowUnits(w.bytes, w.intro_ends_at, now), 0n);
+  const protectedUnits = active.filter(r => r.bytes !== null).reduce((sum, r) => sum + reservedForRow(r, BigInt(r.bytes) < 0n ? 0n : BigInt(r.bytes), now), 0n);
   const hours = measurable ? runwayHours(spendable, sized, now) : null;
   const fundedUntil = hours === null ? null : new Date(hourMs(now) + Number(hours) * HOUR).toISOString();
   const days = hours === null ? null : Number(hours) / 24;
@@ -420,6 +469,8 @@ export async function accountStorageSummary(db: Db, accountId: string, now = new
         workspace_id: r.workspace_id as string, activated: Boolean(r.activated_at), activated_at: r.activated_at ? new Date(r.activated_at).toISOString() : null,
         intro_ends_at: r.intro_ends_at ? new Date(r.intro_ends_at).toISOString() : null, current_bytes: bytes === null ? null : bytes.toString(),
         next_720_hours_units: r.activated_at && bytes !== null ? forwardWindowUnits(bytes, new Date(r.intro_ends_at), now).toString() : null,
+        reserve_policy: r.reserve_policy ?? 'rolling_720h_v1',
+        reserved_units: bytes !== null ? reservedForRow(r, bytes, now).toString() : null,
         unsettled_closed_hours: closed,
       };
     }),

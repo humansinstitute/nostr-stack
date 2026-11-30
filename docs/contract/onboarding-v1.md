@@ -183,7 +183,7 @@ nothing a client can change; checkout still accepts only an exact allowlist memb
 
 ## Repeat account top-ups
 
-After provisioning has completed (the account has an activated peak-storage enrollment, written in the transaction that marks the intent provisioned), the owner can add credit
+After opening an account (independently of workspace creation or provisioning), the owner can add credit
 without a new intent, workspace, invitation seat or introduction. Human direct-signature routes, gated by
 `ONBOARDING_ENABLED`; amounts are the approved US$21 floor up to the US$10,000 processor bound (`amount_cents` 2100..1000000; the upper figure is a technical limit, not a product tier):
 
@@ -195,7 +195,7 @@ without a new intent, workspace, invitation seat or introduction. Human direct-s
 - `POST /topups/lightning/quote` `{idempotency_key, amount_cents}` and `POST /topups/lightning/quotes/{quoteId}/refresh` — same provider port and verification as intent quotes; the quote has `intent_id: null` (at most 5 open per account).
 
 Credit still happens only through `recordSettlement` (one immutable settlement, one ledger credit per verified
-payment, replay and concurrency safe). `404 account_not_found` / `409 account_not_provisioned` otherwise.
+payment, replay and concurrency safe). `404 account_not_found` when the owner has not opened an account.
 A top-up nets against reversal debt first and clears `depleted_at` only when the balance turns positive.
 
 ## Validation
@@ -225,3 +225,7 @@ Durable notices (`hosting_lifecycle_notices`) are recorded once per account, kin
 cycle after each credit), `read_only_entered` (per depletion) and `removal_due`. They are polled by clients and
 acknowledged with `POST /lifecycle/notices/{id}/acknowledge` (direct signature, owner only). Push or e-mail delivery of these
 notices and the explicit agent-resume confirmation are not wired in this slice.
+
+## Additive account credit and reserve APIs
+
+[Shared account credit and protected hosting v1](account-credit-protection-v1.md) adds owner/admin financial summary and paginated history, workspace-independent top-ups, explicit current-plus-next720h protection and disabled-by-default paid-product allowance integration. Existing tariff, provider gates and account/ownership separation remain intact.

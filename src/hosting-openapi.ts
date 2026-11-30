@@ -98,10 +98,10 @@ const units = { type: 'string', pattern: '^[0-9]+$', description: 'Exact tariff 
 Object.assign(hostingSchemas, {
   HostingStorageSummary: { type: 'object', required: ['version','account_id','currency','units_per_usd','as_of','basis','balances','runway','admission','coverage','workspaces'], properties: {
     version: { const: 1 }, account_id: uuid, currency: { const: 'USD' }, units_per_usd: { const: '144000000000' }, as_of: timestamp, basis: { const: 'peak-v1' }, workspace_id: uuid,
-    balances: { type: 'object', description: 'Authoritative balances. protected_storage_units is the exact next-720-hour storage charge across every activated linked workspace; agent_available_units is spendable funds above it. agent_holds is not integrated yet and is reported unregistered, never as zero.', properties: {
+    balances: { type: 'object', description: 'Authoritative balances. protected_storage_units sums each enrollment\'s protection: rolling720h by default, current-plus-next720h periods by explicit immutable opt-in. The hourly tariff is unchanged. Agent availability subtracts hosting protection and every open agent hold; incomplete required coverage fails closed.', properties: {
       purchased_units: units, purchased_usd: decimal, promo_units: units, spendable_units: units, spendable_usd: decimal, reversal_debt_units: units, reversal_debt_usd: decimal,
       protected_storage_units: units, protected_storage_usd: decimal, protected_is_lower_bound: { type: 'boolean' }, agent_available_units: units, agent_available_usd: decimal,
-      agent_holds: { type: 'object', properties: { registered: { const: false }, units: { type: ['string','null'] } } },
+      agent_holds: { type: 'object', properties: { registered: { type: 'boolean' }, units: { type: ['string','null'] } } },
     } },
     runway: { type: 'object', description: 'Whole funded hours from the current UTC hour at the current measured size, honouring the remaining introduction. An upper bound: unmetered categories are excluded.', properties: {
       state: { enum: ['projected','unbounded','depleted','no_billed_workspace','measurement_unavailable'] }, hours: { type: ['string','null'] }, funded_until: nullableTimestamp, warning_days: { enum: [30, 7, 1, null] },
@@ -109,7 +109,7 @@ Object.assign(hostingSchemas, {
     } },
     admission: { type: 'object', properties: { agent_spend_allowed: { type: 'boolean' }, reason: { enum: ['storage_coverage_incomplete','storage_measurement_unavailable','reversal_debt','storage_reserve_not_covered','agent_holds_unavailable', null] } } },
     coverage: { type: 'object', description: 'complete is false while any required category (Git) is unmetered or objects are counted without journal coverage; agent spend and refunds then stay closed.', properties: { complete: { type: 'boolean' }, required: { type: 'array', items: { type: 'string' } }, missing: { type: 'array', items: { type: 'string' } }, workspaces_with_reference_only_objects: { type: 'array', items: uuid }, metered: { type: 'array', items: { enum: ['postgres','objects'] } }, unmetered: { type: 'array', items: { type: 'object' } }, workspaces_unmeasured: { type: 'array', items: uuid } } },
-    workspaces: { type: 'array', items: { type: 'object', properties: { workspace_id: uuid, activated: { type: 'boolean' }, activated_at: nullableTimestamp, intro_ends_at: nullableTimestamp, current_bytes: { type: ['string','null'] }, next_720_hours_units: { type: ['string','null'] } } } },
+    workspaces: { type: 'array', items: { type: 'object', properties: { workspace_id: uuid, activated: { type: 'boolean' }, activated_at: nullableTimestamp, intro_ends_at: nullableTimestamp, current_bytes: { type: ['string','null'] }, next_720_hours_units: { type: ['string','null'] }, reserve_policy: { enum: ['rolling_720h_v1','current_next_720h_v1'] }, reserved_units: { type: ['string','null'] }, unsettled_closed_hours: { type: 'integer' } } } },
     hours: { type: 'array', maxItems: 200, items: { type: 'object' } },
   } },
   HostingWorkspaceStorageScope: object({ version: { const: 1 }, workspace_id: uuid, financial_scope: { const: 'workspace' }, activated_at: nullableTimestamp, intro_ends_at: nullableTimestamp, hours: { type: 'array', items: { type: 'object' } } }),

@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { CURRENT_NEXT_RESERVE_POLICY, optInPeriodStorageProtection } from '../src/services/hosting-storage';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import postgres from 'postgres';
@@ -290,7 +291,7 @@ describe.skipIf(!port || port === 5432)('paid agent holds on disposable PostgreS
     expect((await call('GET', '/grants', ownerKey)).json.grants.find((x: any) => x.id === g.grant.id).day_used_units).toBeDefined();
   });
 
-  test('concurrent reserves cannot over-admit: held units come off agent-available funds', async () => {
+  test('concurrent reserves cannot over-admit above current-plus-next hosting protection', async () => {
     const [acct2] = await db`INSERT INTO hosting_accounts(owner_actor_id,opened_by,promo_units,paid_units) VALUES(${(await db`INSERT INTO flightdeck_pg_actors(npub,kind) VALUES(${other},'human') RETURNING id`)[0]!.id},'onboarding',0,0) RETURNING id`;
     const ws2 = randomUUID();
     await db`INSERT INTO flightdeck_pg_workspaces(id,tower_service_npub,workspace_service_npub,workspace_owner_npub,app_npub,name) VALUES(${ws2},'tower',${ws2},${other},'holds-fixture','Holds2')`;
@@ -301,6 +302,7 @@ describe.skipIf(!port || port === 5432)('paid agent holds on disposable PostgreS
     const h = Math.floor(Date.now() / HOUR) * HOUR;
     await db`UPDATE hosting_storage_enrollments SET activated_at=${new Date(h - 30 * 60_000)},intro_ends_at=${new Date(h - HOUR)} WHERE workspace_id=${ws2}`;
     await takeStorageAnchor(ws2, db as any);
+    await optInPeriodStorageProtection(ws2, other, { policy: CURRENT_NEXT_RESERVE_POLICY, idempotency_key: 'holds-period-policy' }, db as any);
     const protectedUnits = BigInt((await accountStorageSummary(db as any, acct2!.id, now)).balances.protected_storage_units);
     const R = 57_600_000n;
     await db`UPDATE hosting_accounts SET paid_units=${(protectedUnits + R * 5n / 2n).toString()} WHERE id=${acct2!.id}`; // room for exactly two holds
@@ -311,6 +313,8 @@ describe.skipIf(!port || port === 5432)('paid agent holds on disposable PostgreS
     const s = await accountStorageSummary(db as any, acct2!.id, now);
     expect(s.balances.agent_holds).toEqual({ registered: true, units: (R * 2n).toString() });
     expect(BigInt(s.balances.agent_available_units)).toBe(R / 2n);
+    expect(s.workspaces[0]!.reserve_policy).toBe(CURRENT_NEXT_RESERVE_POLICY);
+    expect(BigInt(s.workspaces[0]!.reserved_units!)).toBeGreaterThanOrEqual(BigInt(s.workspaces[0]!.next_720_hours_units!));
   });
 
   test('storage coverage gates admission; the agent_holds reserve source is real and gates refunds', async () => {

@@ -27,6 +27,9 @@ try {
     startRunId: process.env.NSTACK_MIGRATION_START_RUN_ID || null,
   });
   await ensureRuntimeSchema();
+  // Startup-only operator financial policy. Default empty/off; no API can register a product issuer or allowance.
+  const { configureBundleFundingFromEnvironment } = await import('./services/hosting-bundled-config');
+  configureBundleFundingFromEnvironment();
   await verifyAuthenticatedStorageReadiness({
     provider: config.storage.provider,
     endpoint: config.storage.s3Endpoint,

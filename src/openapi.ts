@@ -8,6 +8,7 @@ import { workspaceMembershipAdminPaths } from './workspace-membership-admin-open
 import { documentEditPaths } from './document-edit-openapi';
 import { buildNstackConsoleHtml } from './nstack-console';
 import { hostingPaths, hostingSchemas } from './hosting-openapi';
+import { hostingAccountPaths, hostingAccountSchemas } from './hosting-account-openapi';
 import { onboardingPaths, onboardingSchemas } from './onboarding-openapi';
 import { agentHoldsPaths, agentHoldsSchemas } from './agent-holds-openapi';
 import { identityBackupPaths, identityBackupSchemas } from './identity-backup-openapi';
@@ -2753,6 +2754,7 @@ export function buildOpenApiDocument(origin: string) {
         },
 
         ...hostingSchemas,
+        ...hostingAccountSchemas,
         ...onboardingSchemas,
         AdminHostingAccount: {
           type: 'object',
@@ -4677,6 +4679,7 @@ export function buildOpenApiDocument(origin: string) {
       ...workspaceMembershipAdminPaths,
       ...documentEditPaths,
       ...hostingPaths,
+      ...hostingAccountPaths,
       ...onboardingPaths,
       ...agentHoldsPaths,
       ...identityBackupPaths,

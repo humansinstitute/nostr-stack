@@ -30,7 +30,8 @@ ALTER TABLE hosting_ledger ADD COLUMN IF NOT EXISTS snapshot_id UUID REFERENCES 
 ALTER TABLE hosting_ledger ADD COLUMN IF NOT EXISTS rate_id UUID REFERENCES hosting_storage_rates(id);
 ALTER TABLE hosting_ledger ADD COLUMN IF NOT EXISTS duration_seconds INTEGER;
 ALTER TABLE hosting_ledger DROP CONSTRAINT IF EXISTS hosting_ledger_kind_check;
-ALTER TABLE hosting_ledger ADD CONSTRAINT hosting_ledger_kind_check CHECK(kind IN ('welcome','usage','admin','stripe','promo_expiry','workspace_allocation','workspace_usage'));
+-- Runtime schema replay must accept rows already written by additive funding/storage/agent successors.
+ALTER TABLE hosting_ledger ADD CONSTRAINT hosting_ledger_kind_check CHECK(kind IN ('welcome','usage','admin','stripe','promo_expiry','workspace_allocation','workspace_usage','lightning','refund','dispute','storage_peak','agent_usage'));
 CREATE UNIQUE INDEX IF NOT EXISTS hosting_unique_snapshot_debit ON hosting_ledger(snapshot_id) WHERE snapshot_id IS NOT NULL;
 DROP TRIGGER IF EXISTS hosting_ledger_immutable ON hosting_ledger;
 CREATE TRIGGER hosting_ledger_immutable BEFORE UPDATE OR DELETE ON hosting_ledger FOR EACH ROW EXECUTE FUNCTION hosting_storage_snapshot_immutable();

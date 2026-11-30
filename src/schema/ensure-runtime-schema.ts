@@ -5,6 +5,8 @@ import { hostingMeteringV1Sql } from './hosting-metering-v1';
 import { hostingBillingV1Sql } from './hosting-billing-v1';
 import { onboardingV1Sql } from './onboarding-v1';
 import { hostingFundingV1Sql } from './hosting-funding-v1';
+import { hostingBundledFundingV1Sql } from './hosting-bundled-funding-v1';
+import { hostingAccountInitializationV1Sql } from './hosting-account-initialization-v1';
 import { hostingStoragePeakV1Sql, installStorageTracking } from './hosting-storage-peak-v1';
 import { workspaceExportV1Sql } from './workspace-export-v1';
 import { hostingAgentHoldsV1Sql } from './hosting-agent-holds-v1';
@@ -4452,6 +4454,8 @@ export async function ensureRuntimeSchema(sql: DbClient = getDb()) {
   await sql.unsafe(hostingWorkspaceBillingV2Sql);
   await sql.unsafe(onboardingV1Sql);
   await sql.unsafe(hostingFundingV1Sql);
+  await sql.unsafe(hostingAccountInitializationV1Sql);
+  await sql.unsafe(hostingBundledFundingV1Sql);
   // On a fresh database 001_init.sql's ALTER adding pg_workspace_id has not run yet, but
   // the storage peak functions reference it; ensure the column first (idempotent).
   await sql.unsafe(`ALTER TABLE v4_storage_objects ADD COLUMN IF NOT EXISTS pg_workspace_id UUID REFERENCES flightdeck_pg_workspaces(id)`);

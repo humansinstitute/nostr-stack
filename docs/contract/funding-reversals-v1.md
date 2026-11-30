@@ -148,3 +148,7 @@ ONBOARDING_TEST_PORT=<port> bun test ./tests/onboarding.test.ts
 Use a fresh throwaway PostgreSQL per run (explicit tracked test paths; ignored `tmp/` copies also match
 broad filters). Stripe fixtures follow the SDK's documented Refund, Dispute and Checkout Session shapes and
 are signed with the SDK's own test header generator.
+
+## Paid-product allowance integration
+
+[Shared account credit and protected hosting v1](account-credit-protection-v1.md) defines disabled-by-default bundled-funding settlement into this same ledger. Exact gross product currency/amount stays separate from the frozen USD allowance. Provider-retrieved proportional reversals reuse existing adjustments; the USD-only support-refund API refuses these settlements pending a reviewed gross-product refund adapter. No live issuer or historical grant is activated.

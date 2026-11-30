@@ -106,38 +106,32 @@ describe.skipIf(!port || port === 5432)('repeat account top-ups on disposable Po
     config.adminNpub = saved.admin; config.service.npub = saved.service; await closeDb();
   });
 
-  test('requires an owned, provisioned account; nothing is created for others', async () => {
+  test('requires an owned account, independent of workspace or provisioning; opening grants no money', async () => {
     await expect(createTopupCheckout(carol, { amount_cents: 2100, idempotency_key: key(), return_url: returnUrl }, db as any, stripeDouble())).rejects.toMatchObject({ code: 'account_not_found' });
-    await openOwnerAccount(carol, db as any);
-    await expect(createTopupCheckout(carol, { amount_cents: 2100, idempotency_key: key(), return_url: returnUrl }, db as any, stripeDouble())).rejects.toMatchObject({ code: 'account_not_provisioned' });
-    await expect(issueTopupQuote(carol, { amount_cents: 2100, idempotency_key: key() }, db as any, ln)).rejects.toMatchObject({ code: 'account_not_provisioned' });
+    const account = await openOwnerAccount(carol, db as any);
+    const before = await counts(account.account_id);
+    await expect(createTopupCheckout(carol, { amount_cents: 2100, idempotency_key: key(), return_url: returnUrl }, db as any, stripeDouble())).resolves.toMatchObject({ amount_cents: 2100 });
+    expect(await counts(account.account_id)).toEqual(before);
+    expect(before).toEqual({ intents: 0, links: 0, enrollments: 0, workspaces: 0, seats: 0 });
+    expect(await paidUnits(account.account_id)).toBe(0n);
     expect((await call('GET', '/topups')).status).toBe(401);
     expect((await call('POST', '/topups/checkout', undefined, { amount_cents: 2100, idempotency_key: key(), return_url: returnUrl })).status).toBe(401);
-    expect((await call('GET', '/topups', carolKey)).status).toBe(409);
+    expect((await call('GET', '/topups', carolKey)).status).toBe(200);
   });
 
-  test('a failed or partial provisioning is not post-provisioning: no top-up until activation', async () => {
+  test('a failed setup retains an independent account top-up path without completing setup', async () => {
     const dave = nip19.npubEncode(getPublicKey(randomBytes(32)));
     const { intent } = await createIntent(dave, { client_request_key: key(), invite_code: invite.code, workspace_name: 'Partial Dave', funding_cents: 2100 }, db as any);
     const double = stripeDouble();
     const checkout = await createHostingCheckout(intent.account_id, { amount_cents: 2100, idempotency_key: key(), return_url: returnUrl }, db as any, double, { intentId: intent.id });
     const [order] = await db`SELECT * FROM hosting_checkout_orders WHERE id=${checkout.order_id}`;
     await fulfillHostingCheckout(paid(order!.id, order!.account_id, 2100, (await double.checkout.sessions.retrieve()).id), db as any);
-    const attempt = { amount_cents: 2100, idempotency_key: key(), return_url: returnUrl };
-    // Funded but nothing provisioned.
-    await expect(createTopupCheckout(dave, attempt, db as any, stripeDouble())).rejects.toMatchObject({ code: 'account_not_provisioned' });
-    // Workspace exists but the billing step failed: still no top-up path.
     await expect(provisionIntent(intent.id, dave, db as any, { beforeStep: s => { if (s === 'billing_link') throw new Error('fixture failure'); } })).rejects.toMatchObject({ code: 'provisioning_step_failed' });
-    await expect(createTopupCheckout(dave, attempt, db as any, stripeDouble())).rejects.toMatchObject({ code: 'account_not_provisioned' });
-    // A billing link with an enrollment that was never activated is not provisioned either.
-    const [row] = await db`SELECT workspace_id FROM onboarding_intents WHERE id=${intent.id}`;
-    await db`INSERT INTO hosting_workspace_accounts(workspace_id,account_id) VALUES(${row!.workspace_id},${intent.account_id})`;
-    await db`INSERT INTO hosting_storage_enrollments(workspace_id,account_id,origin_intent_id) VALUES(${row!.workspace_id},${intent.account_id},${intent.id})`;
-    await expect(issueTopupQuote(dave, { amount_cents: 2100, idempotency_key: key() }, db as any, ln)).rejects.toMatchObject({ code: 'account_not_provisioned' });
-    expect((await call('GET', '/topups', undefined)).status).toBe(401);
-    // Completing provisioning (activation) opens the path.
-    await provisionIntent(intent.id, dave, db as any);
-    await expect(createTopupCheckout(dave, attempt, db as any, stripeDouble())).resolves.toMatchObject({ amount_cents: 2100 });
+    const before = await counts(intent.account_id);
+    await expect(createTopupCheckout(dave, { amount_cents: 2100, idempotency_key: key(), return_url: returnUrl }, db as any, stripeDouble())).resolves.toMatchObject({ amount_cents: 2100 });
+    await expect(issueTopupQuote(dave, { amount_cents: 2100, idempotency_key: key() }, db as any, ln)).resolves.toMatchObject({ amount_cents: 2100 });
+    expect(await counts(intent.account_id)).toEqual(before);
+    expect((await db`SELECT status FROM onboarding_intents WHERE id=${intent.id}`)[0]!.status).toBe('provisioning');
   });
 
   test('Stripe: repeat top-ups credit once per verified payment, with no intent, workspace, seat or introduction', async () => {

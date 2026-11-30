@@ -3424,6 +3424,19 @@ export interface OnboardingIntentCreateRequest { client_request_key: string; inv
 export interface OnboardingIntentOptionsRequest { expected_revision: number; workspace_name?: string; funding_cents?: number; agent_offer_id?: string | null; agent_daily_cap_cents?: number | null; return_state?: string | null; }
 export interface OnboardingIntent { version: 1; id: string; account_id: string; status: 'open' | 'funded' | 'provisioning' | 'provisioned' | 'cancelled'; revision: number; workspace_name: string; agent: (OnboardingAgentOffer & { daily_cap_cents: number }) | null; funding_cents: number; return_state: string | null; agent_state: 'none' | 'selected_not_provisioned' | 'provisioned'; funded: boolean; funding_reversed: boolean; funded_at: string | null; steps: Record<string, { completed_at: string }>; last_error: string | null; workspace_id: string | null; provisioned_at: string | null; intro_ends_at: string | null; created_at: string; updated_at: string; }
 export interface HostingAdminGrantRequest { amount_cents: number; idempotency_key: string; reason: string; }
+/** Account-scoped additive financial projections; caller authority is independent of workspace membership. */
+export type HostingFinancialSummary = Awaited<ReturnType<typeof import('./services/hosting-account-financials').accountFinancialSummary>>;
+export type HostingFinancialLedger = Awaited<ReturnType<typeof import('./services/hosting-account-financials').accountFinancialLedger>>;
+export interface HostingReservePolicyRequest { policy: 'current_next_720h_v1'; idempotency_key: string; }
+export interface HostingReservePolicyResult { workspace_id: string; policy: 'current_next_720h_v1'; created_at: string; replayed: boolean; }
+export type HostingBundleTerms = import('./services/hosting-bundled-funding').BundleOffer;
+export interface HostingBundlePrepareRequest { issuer_npub: string; offer_version: string; enrollment_ref: string; idempotency_key: string; }
+export type HostingBundlePreparedOrder = Awaited<ReturnType<typeof import('./services/hosting-bundled-funding').prepareBundleFunding>>;
+export interface HostingBundleRefreshRequest { session_id: string; }
+export type HostingBundleRefreshResult = Awaited<ReturnType<typeof import('./services/hosting-bundled-funding').refreshBundleFunding>>;
+export type HostingBundleOrderBinding = Awaited<ReturnType<typeof import('./services/hosting-bundled-funding').readBundleFundingOrder>>;
+export interface HostingAccountInitializeRequest { owner_npubs: string[]; idempotency_key: string; }
+export type HostingAccountInitialized = Awaited<ReturnType<typeof import('./services/hosting-account-financials').initializeOwnerAccounts>>;
 export interface HostingUsageHour { workspace_id: string; account_id: string; hour: string; status: 'charged' | 'unavailable' | 'missed' | 'partial_hour'; bytes: string | null; debit_units: string; evidence: WorkspaceStorageUsage | { reason: string }; collected_at: string; }
 /** Safe manager status/usage projection; excludes arbitrary legacy evidence and payer identifiers. */
 export type HostingWorkspaceUsageMeasurement = Pick<HostingUsageHour, 'workspace_id' | 'hour' | 'status' | 'bytes' | 'debit_units'>;

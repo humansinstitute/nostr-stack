@@ -175,3 +175,7 @@ STORAGE_TEST_PORT=<free-disposable-port> DB_PORT=<same> DB_PASSWORD=postgres bun
 ```
 
 Use a fresh throwaway PostgreSQL; never a managed or production database.
+
+## Opt-in current and next period protection
+
+[Shared account credit and protected hosting v1](account-credit-protection-v1.md) adds immutable owner opt-in to current-plus-next720h protection. The existing rolling720h policy remains the default. Actual hourly peak tariff and introductory waiver do not change; both agent admission and support refunds use the same protected total.

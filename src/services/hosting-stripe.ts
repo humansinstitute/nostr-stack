@@ -179,6 +179,12 @@ export async function reconcileStripePayment(client:Stripe,paymentIntentId:strin
     if(event)await recordFundingEvent(db,'stripe',event.id,event.type,null,'ignored_unsettled');
     return {reconciled:false};
   }
+  if(settlement.evidence?.bundle){
+    // Gross product currency and allowance USD are separate. Reconcile through its exact issuer/provider, never USD-only logic.
+    const { refreshBundleFunding } = await import('./hosting-bundled-funding');
+    const b=settlement.evidence.bundle;
+    return {reconciled:true,...await refreshBundleFunding(b.issuer_npub,settlement.order_id,{session_id:b.session_id},db)};
+  }
   const refunds=await listAll(after=>client.refunds.list({payment_intent:paymentIntentId,limit:100,...(after?{starting_after:after}:{})}));
   const disputes=await listAll(after=>client.disputes.list({payment_intent:paymentIntentId,limit:100,...(after?{starting_after:after}:{})}));
   for(const r of refunds)if(r.currency!=='usd')throw new HostingError(502,'stripe_currency_mismatch');
@@ -212,6 +218,9 @@ export async function requestStripeRefund(body:unknown,actorNpub:string,db:Db=ge
   if(missingFundingReserves().length)throw new HostingError(503,'refund_reserves_unregistered');
   const [peek]=await db`SELECT * FROM hosting_funding_settlements WHERE id=${b.settlement_id}`;
   if(!peek||peek.method!=='stripe')throw new HostingError(404,'settlement_not_found');
+  // A paid-product allowance is USD credit attached to a distinct gross product price/currency.
+  // Never send USD allowance cents as a gross product refund; that adapter/policy requires separate review.
+  if(peek.evidence?.bundle)throw new HostingError(503,'bundle_refund_requires_product_policy');
   const held=await db.begin(async transaction=>{
     const tx=transaction as unknown as Db;
     await tx`SELECT id FROM hosting_accounts WHERE id=${peek.account_id} FOR UPDATE`;
