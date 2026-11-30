@@ -25,6 +25,7 @@ appDataRouter.all('/:workspaceId/apps/:appNpub/*',async c=>{
   else if(suffix==='manifest'&&method==='PUT')result=await service.stage(ctx,body);
   else if(suffix==='manifest/approve'&&method==='POST')result=await service.approve(ctx,body);
   else if(suffix==='sync'&&method==='POST')result=await service.sync(ctx,body);
+  else if(suffix==='batch'&&method==='POST')result=await service.batch(ctx,body);
   else {
    const match=/^tables\/([a-z][a-z0-9_]*)\/(query|rows(?:\/([^/]+))?)$/.exec(suffix??'');
    if(!match)return c.json({code:'unavailable'},404);

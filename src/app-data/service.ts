@@ -91,8 +91,9 @@ export async function approve(ctx:Context,input:any) {
     if(t.key_scope==='actor') columns.push('PRIMARY KEY(created_by_actor_id,id)');
     else columns.push('PRIMARY KEY(id)','UNIQUE(id,workspace_id,container_id)','UNIQUE(id,workspace_id,created_by_actor_id)');
     columns.push(t.policy.mode==='container'?'CHECK(container_id IS NOT NULL)':'CHECK(container_id IS NULL)');
+    // Deferred so an atomic batch may swap/reorder values; the check still runs at commit.
     // Actor-keyed uniqueness is personal: it can neither collide across actors nor reveal another actor's values.
-    for(const u of t.unique??[]) columns.push(`UNIQUE(${[...t.key_scope==='actor'?['created_by_actor_id']:[],...u].map(ident).join(',')})`);
+    for(const u of t.unique??[]) columns.push(`UNIQUE(${[...t.key_scope==='actor'?['created_by_actor_id']:[],...u].map(ident).join(',')}) DEFERRABLE INITIALLY DEFERRED`);
     await sql.unsafe(`CREATE TABLE ${q} (${columns.join(',')})`);
     await sql`INSERT INTO nstack_app.bindings(workspace_id,app_npub,logical_table,schema_name,physical_table,state,profile,key_scope) VALUES(${ctx.workspace},${ctx.app},${name},${r.schema_name},${name},'active',${t.profile},${t.key_scope??'global'})`;
     await sql.unsafe(`CREATE TRIGGER app_data_guard BEFORE INSERT OR UPDATE OR DELETE ON ${q} FOR EACH ROW EXECUTE FUNCTION nstack_app.guard()`);
@@ -165,10 +166,63 @@ export async function read(ctx:Context,name:string,key:string) {
   return {row};
  });
 }
+type Op={table:string;key:string;kind:'insert'|'update'|'delete';input:any};
+const keyPattern=/^[A-Za-z0-9._:-]{1,128}$/,versionPattern=/^(0|[1-9][0-9]{0,18})$/;
+const mutationId=(v:any)=>typeof v==='string'&&keyPattern.test(v);
+const expectedVersion=(v:any)=>versionPattern.test(String(v))&&BigInt(v)<=9223372036854775806n;
+/** Rolls the enclosing transaction back while carrying the neutral CAS conflict to the caller. */
+class BatchConflict extends Error{constructor(public payload:any){super('batch_conflict');}}
+const decimal=(v:any)=>typeof v==='number'?BigInt(v):typeof v==='string'&&/^-?\d+$/.test(v)?BigInt(v):BigInt(Date.parse(v));
+/** Declarative column rules, enforced by the sole engine writer inside the serialized transaction. */
+function rules(t:Table,current:any,data:any,kind:'insert'|'update'|'delete',now:string) {
+ const out:any={};
+ for(const [c,d] of Object.entries(t.columns)) {
+  if(d.server==='now') {out[c]=now;continue;}
+  if(d.server==='counter') {out[c]=d.type==='bigint'?String(BigInt(current?.[c]??0)+1n):Number(current?.[c]??0)+1;continue;}
+  if(!(c in data)) continue;
+  const v=data[c];
+  if(kind==='insert') {if(d.initial&&!d.initial.includes(v)) fail('invalid_initial_state',422);continue;}
+  const old=current[c];
+  if(d.transitions&&v!==old&&!(d.transitions[old]??[]).includes(v)) fail('invalid_transition',409);
+  if(d.monotonic&&v!==null&&old!==null&&old!==undefined&&(d.monotonic==='increase'?decimal(v)<decimal(old):decimal(v)>decimal(old))) fail('monotonic_violation',409);
+ }
+ return out;
+}
+/** One authorized, validated row write. Returns a neutral conflict or the committed row. */
+async function apply(sql:Db,ctx:Context,w:any,actor:any,r:any,op:Op) {
+ const {table:name,key,kind,input}=op,t=table(r.manifest,name);await verifyBinding(sql,ctx,r,name);
+ const current=await readPhysical(sql,r,name,key,actor.id);
+ const scope=current??{created_by_actor_id:actor.id,container_id:input.container_id??null};
+ if(!await rowAllowed(sql,ctx,w,actor,t,r.manifest,scope,kind==='update'?'update':kind==='delete'?'delete':'insert')) fail('unavailable',404);
+ if(current&&!await rowAllowed(sql,ctx,w,actor,t,r.manifest,current)) fail('unavailable',404);
+ if((current?.row_version??'0')!==String(input.expected_row_version)||kind==='insert'&&current||kind!=='insert'&&!current||current?.deleted_at) return {conflict:true,table:name,key,row_version:current?.row_version??'0',row:current??null};
+ if(t.profile==='IH'&&kind!=='insert') fail('immutable_history',409);
+ const data=input.data??{};fields(data,Object.keys(t.columns).filter(c=>c!=='id'&&!t.columns[c].server));
+ if(kind==='delete'&&Object.keys(data).length) fail('delete_data_forbidden');
+ for(const [c,v] of Object.entries(data)) {value(t.columns[c],v);if(current&&t.columns[c].immutable&&digest(current[c])!==digest(v)) fail('immutable_column');}
+ const now=new Date().toISOString();
+ const d:any={...data,row_version:String(BigInt(input.expected_row_version)+1n),deleted_at:kind==='delete'?now:null};
+ if(kind!=='delete') Object.assign(d,rules(t,current,data,kind,now));
+ if(kind==='insert') {
+  value(t.columns.id,key);Object.assign(d,{id:key,workspace_id:ctx.workspace,container_id:t.policy.mode==='container'?input.container_id:null,created_at:now,created_by_actor_id:actor.id});
+  for(const [c,def] of Object.entries(t.columns)) if(c!=='id'&&!(c in d)) {if('default' in def) d[c]=def.default;else if(def.nullable) d[c]=null;else fail('required_column');}
+ } else if(input.container_id!==undefined&&input.container_id!==current.container_id) fail('immutable_scope');
+ if(t.profile==='MR') Object.assign(d,{updated_at:now,updated_by_actor_id:actor.id});
+ if(Buffer.byteLength(JSON.stringify(d))>262144) fail('row_too_large',413);
+ // Validate parent visibility as well as the database-enforced same-container/owner FK.
+ if(kind!=='delete') for(const fk of t.foreign_keys??[]) {
+  const parentKey=data[fk.columns[0]]??current?.[fk.columns[0]]??d[fk.columns[0]];
+  if(parentKey===null) continue;
+  const parent=await readPhysical(sql,r,fk.table,parentKey);
+  if(!parent||parent.deleted_at||!await rowAllowed(sql,ctx,w,actor,r.manifest.tables[fk.table],r.manifest,parent)) fail('foreign_key_unavailable',422);
+ }
+ const [written]=await sql`SELECT nstack_app.write_row(${ctx.workspace},${ctx.app},${name},${key},${sql.json(d)},${String(input.expected_row_version)}::bigint,${actor.id},${scope.container_id},${kind==='delete'}) AS row`;
+ return {row:written.row};
+}
 export async function mutate(ctx:Context,name:string,key:string,input:any,kind:'insert'|'update'|'delete') {
  fields(input,['client_mutation_id','expected_row_version','data','container_id']);
- if(typeof input.client_mutation_id!=='string'||!/^[A-Za-z0-9._:-]{1,128}$/.test(input.client_mutation_id)||! /^(0|[1-9][0-9]{0,18})$/.test(String(input.expected_row_version))||BigInt(input.expected_row_version)>9223372036854775806n) fail('bad_mutation');
- if(!/^[A-Za-z0-9._:-]{1,128}$/.test(key)) fail('bad_key');
+ if(!mutationId(input.client_mutation_id)||!expectedVersion(input.expected_row_version)) fail('bad_mutation');
+ if(!keyPattern.test(key)) fail('bad_key');
  return transaction(ctx,false,async(sql,w,actor)=>{
   const r=await active(sql,ctx),t=table(r.manifest,name);await verifyBinding(sql,ctx,r,name);
   const h=digest([ctx.workspace,ctx.app,kind,name,key,input]);
@@ -179,35 +233,49 @@ export async function mutate(ctx:Context,name:string,key:string,input:any,kind:'
    if(!now||!await rowAllowed(sql,ctx,w,actor,t,r.manifest,now)) return {status:'committed',client_mutation_id:input.client_mutation_id,replayed:true,unavailable:true};
    return {...receipt.result,replayed:true};
   }
-  const current=await readPhysical(sql,r,name,key,actor.id);
-  const scope=current??{created_by_actor_id:actor.id,container_id:input.container_id??null};
-  if(!await rowAllowed(sql,ctx,w,actor,t,r.manifest,scope,kind==='update'?'update':kind==='delete'?'delete':'insert')) fail('unavailable',404);
-  if(current&&!await rowAllowed(sql,ctx,w,actor,t,r.manifest,current)) fail('unavailable',404);
-  if((current?.row_version??'0')!==String(input.expected_row_version)||kind==='insert'&&current||kind!=='insert'&&!current||current?.deleted_at) return {conflict:true,row_version:current?.row_version??'0',row:current??null};
-  if(t.profile==='IH'&&kind!=='insert') fail('immutable_history',409);
-  const data=input.data??{};fields(data,Object.keys(t.columns).filter(c=>c!=='id'));
-  if(kind==='delete'&&Object.keys(data).length) fail('delete_data_forbidden');
-  for(const [c,v] of Object.entries(data)) {value(t.columns[c],v);if(current&&t.columns[c].immutable&&digest(current[c])!==digest(v)) fail('immutable_column');}
-  const now=new Date().toISOString();
-  const d:any={...data,row_version:String(BigInt(input.expected_row_version)+1n),deleted_at:kind==='delete'?now:null};
-  if(kind==='insert') {
-   value(t.columns.id,key);Object.assign(d,{id:key,workspace_id:ctx.workspace,container_id:t.policy.mode==='container'?input.container_id:null,created_at:now,created_by_actor_id:actor.id});
-   for(const [c,def] of Object.entries(t.columns)) if(c!=='id'&&!(c in d)) {if('default' in def) d[c]=def.default;else if(def.nullable) d[c]=null;else fail('required_column');}
-  } else if(input.container_id!==undefined&&input.container_id!==current.container_id) fail('immutable_scope');
-  if(t.profile==='MR') Object.assign(d,{updated_at:now,updated_by_actor_id:actor.id});
-  if(Buffer.byteLength(JSON.stringify(d))>262144) fail('row_too_large',413);
-  // Validate parent visibility as well as the database-enforced same-container/owner FK.
-  if(kind!=='delete') for(const fk of t.foreign_keys??[]) {
-   const parentKey=data[fk.columns[0]]??current?.[fk.columns[0]]??d[fk.columns[0]];
-   if(parentKey===null) continue;
-   const parent=await readPhysical(sql,r,fk.table,parentKey);
-   if(!parent||parent.deleted_at||!await rowAllowed(sql,ctx,w,actor,r.manifest.tables[fk.table],r.manifest,parent)) fail('foreign_key_unavailable',422);
-  }
-  const [written]=await sql`SELECT nstack_app.write_row(${ctx.workspace},${ctx.app},${name},${key},${sql.json(d)},${String(input.expected_row_version)}::bigint,${actor.id},${scope.container_id},${kind==='delete'}) AS row`;
-  const result={status:'committed',client_mutation_id:input.client_mutation_id,row:written.row,replayed:false};
+  const done:any=await apply(sql,ctx,w,actor,r,{table:name,key,kind,input});
+  if(done.conflict) return {conflict:true,row_version:done.row_version,row:done.row};
+  const result={status:'committed',client_mutation_id:input.client_mutation_id,row:done.row,replayed:false};
   await sql`SELECT nstack_app.save_receipt(${ctx.workspace},${ctx.app},${actor.id},${input.client_mutation_id},${h},${sql.json(result)})`;
   return result;
  });
+}
+const maxBatch=100;
+/** Atomic multi-row write: every operation commits with one receipt, or none does. */
+export async function batch(ctx:Context,input:any) {
+ fields(input,['client_mutation_id','ops']);
+ if(!mutationId(input.client_mutation_id)||!Array.isArray(input.ops)||input.ops.length<1||input.ops.length>maxBatch) fail('bad_batch');
+ const ops:Op[]=input.ops.map((o:any)=>{
+  fields(o,['table','key','kind','expected_row_version','data','container_id']);
+  if(!['insert','update','delete'].includes(o.kind)||typeof o.table!=='string'||!/^[a-z][a-z0-9_]*$/.test(o.table)||typeof o.key!=='string'||!keyPattern.test(o.key)||!expectedVersion(o.expected_row_version)) fail('bad_batch');
+  return {table:o.table,key:o.key,kind:o.kind,input:{expected_row_version:o.expected_row_version,data:o.data,container_id:o.container_id}};
+ });
+ try {
+  return await transaction(ctx,false,async(sql,w,actor)=>{
+   const r=await active(sql,ctx);
+   const h=digest([ctx.workspace,ctx.app,'batch',input]);
+   const [receipt]=await sql`SELECT * FROM nstack_app.receipts WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND actor_id=${actor.id} AND client_mutation_id=${input.client_mutation_id}`;
+   if(receipt) {
+    if(receipt.request_sha256!==h) fail('mutation_id_reused',409);
+    // Replay never returns a row the actor can no longer read.
+    const results=[];
+    for(const res of receipt.result.results) {
+     const now=await readPhysical(sql,r,res.table,res.key,actor.id);
+     results.push(now&&await rowAllowed(sql,ctx,w,actor,table(r.manifest,res.table),r.manifest,now)?res:{table:res.table,key:res.key,unavailable:true});
+    }
+    return {...receipt.result,results,replayed:true};
+   }
+   const results=[];
+   for(const [index,op] of ops.entries()) {
+    const done:any=await apply(sql,ctx,w,actor,r,op);
+    if(done.conflict) throw new BatchConflict({conflict:true,failed_index:index,table:done.table,key:done.key,row_version:done.row_version,row:done.row});
+    results.push({table:op.table,key:op.key,row:done.row});
+   }
+   const result={status:'committed',client_mutation_id:input.client_mutation_id,results,replayed:false};
+   await sql`SELECT nstack_app.save_receipt(${ctx.workspace},${ctx.app},${actor.id},${input.client_mutation_id},${h},${sql.json(result as any)})`;
+   return result;
+  });
+ } catch(e) {if(e instanceof BatchConflict) return e.payload;throw e;}
 }
 async function visibility(sql:Db,ctx:Context,w:any,actor:any,t:Table,m:Manifest):Promise<{clause:string;params:any[]}> {
  if(t.policy.mode==='owner_only') return {clause:'created_by_actor_id=$1::uuid',params:[actor.id]};

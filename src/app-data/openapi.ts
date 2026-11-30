@@ -8,5 +8,6 @@ export const appDataPaths={
  [base+'/manifest/approve']:{post:operation('Approve and compile staged manifest','{manifest_version}; workspace.manage required.')},
  [base+'/tables/{table}/rows/{key}']:{get:operation('Read currently authorized row',undefined,[table,key]),post:operation('Create row with CAS and receipt','{client_mutation_id,expected_row_version:0,data,container_id?}',[table,key]),patch:operation('Update row with CAS and receipt','{client_mutation_id,expected_row_version,data}',[table,key]),delete:operation('Tombstone row with CAS and receipt','{client_mutation_id,expected_row_version}; DELETE payload hash mandatory.',[table,key])},
  [base+'/tables/{table}/query']:{post:operation('Run index-bounded keyset query','{where?:[{column,op,value}],order?:[{column,direction}],after?,limit?}; maximum 200 rows.',[table])},
+ [base+'/batch']:{post:operation('Atomic multi-row write with one receipt','{client_mutation_id,ops:[{table,key,kind:insert|update|delete,expected_row_version,data?,container_id?}]}; 1-100 ops applied in order in one transaction. Any CAS conflict (409 with failed_index, current row/version) or denial rolls back every op.')},
  [base+'/sync']:{post:operation('Recover through bounded snapshot and shared journal','{cursor?,limit?}; opaque actor/app-bound cursors, access_changed reset, 24-hour cursor expiry.')},
 };

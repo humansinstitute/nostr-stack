@@ -342,5 +342,62 @@ describe('application permission aliases and actor-keyed rows',()=>{
   const flipped:any=matrix({version:2});flipped.tables.marks.key_scope='global';
   expect((await request('matrix','manifest',{expected_manifest_version:1,manifest:flipped},'owner','PUT')).status).toBe(409);
  });
+
+ test('atomic batches, declarative transitions, monotonic and server-owned fields',async()=>{
+  const m:any=matrix({version:2});
+  m.tables.board={profile:'MR',columns:{id:{type:'text',max_len:128},state:{type:'text',max_len:16,enum:['todo','doing','done'],initial:['todo'],transitions:{todo:['doing'],doing:['todo','done']}},position:{type:'int'},progress:{type:'bigint',monotonic:'increase'},touched:{type:'timestamptz',server:'now'},edits:{type:'int',server:'counter'}},indexes:[['position']],unique:[['position']],
+   policy:{mode:'container',read:'matrix.task_read',insert:'matrix.task_write',update_own:'matrix.task_write',update_any:'matrix.task_write',delete_own:'matrix.task_write',delete_any:'matrix.task_write'}};
+  expect((await request('matrix','manifest',{expected_manifest_version:1,manifest:m},'owner','PUT')).status).toBe(200);
+  expect((await request('matrix','manifest/approve',{manifest_version:2})).status).toBe(200);
+  const op=(key:string,kind:string,v:string,data?:any)=>({table:'board',key,kind,expected_row_version:v,data,container_id:channel.id});
+  const batch=(ops:any[],id=randomUUID(),actor='owner')=>request('matrix','batch',{client_mutation_id:id,ops},actor);
+  const get=(key:string,actor='owner')=>request('matrix',`tables/board/rows/${key}`,undefined,actor,'GET');
+  // server-owned fields cannot be supplied; initial state rule applies.
+  expect((await batch([op('c1','insert','0',{state:'todo',position:1,progress:'0',edits:9})])).status).toBe(400);
+  expect((await batch([op('c1','insert','0',{state:'doing',position:1,progress:'0'})])).code).toBe('invalid_initial_state');
+  const created=await batch([op('c1','insert','0',{state:'todo',position:1,progress:'0'}),op('c2','insert','0',{state:'todo',position:2,progress:'5'}),op('c3','insert','0',{state:'todo',position:3,progress:'5'})]);
+  expect(created.status,JSON.stringify(created)).toBe(200);expect(created.results).toHaveLength(3);
+  expect(created.results[0].row.edits).toBe(1);expect(Date.parse(created.results[0].row.touched)).toBeGreaterThan(0);
+  // Replay returns the same receipt; a changed payload under the same id is refused.
+  const id=randomUUID();const swap=[op('c1','update','1',{position:2}),op('c2','update','1',{position:1})];
+  const swapped=await batch(swap,id);expect(swapped.status,JSON.stringify(swapped)).toBe(200);
+  expect((await get('c1')).row).toMatchObject({position:2,row_version:'2',edits:2});expect((await get('c2')).row.position).toBe(1);
+  expect(await batch(swap,id)).toMatchObject({status:200,replayed:true});
+  expect((await batch([op('c1','update','2',{position:9})],id)).status).toBe(409);
+  // Atomic rollback: a stale CAS in the last op leaves earlier ops and the journal untouched, reporting only neutral current state.
+  const [clockBefore]=await sql`SELECT position::text FROM flightdeck_pg_record_clock WHERE workspace_id=${w.id}`;
+  const stale=await batch([op('c3','update','1',{position:7}),op('c1','update','1',{position:8})]);
+  expect(stale).toMatchObject({status:409,conflict:true,failed_index:1,key:'c1',row_version:'2'});
+  expect((await get('c3')).row).toMatchObject({position:3,row_version:'1'});
+  expect((await sql`SELECT position::text FROM flightdeck_pg_record_clock WHERE workspace_id=${w.id}`)[0]).toEqual(clockBefore);
+  // Unique violations at commit roll the entire batch back with a generic error.
+  const dup=await batch([op('c3','update','1',{position:1})]);expect(dup).toMatchObject({status:422,code:'constraint_violation'});
+  // State machine: forbidden jumps are refused, allowed ones commit; counters bump once per accepted write.
+  expect(await batch([op('c3','update','1',{state:'done'})])).toMatchObject({status:409,code:'invalid_transition'});
+  expect((await batch([op('c3','update','1',{state:'doing'})])).status).toBe(200);
+  expect((await batch([op('c3','update','2',{state:'todo'}),op('c3','update','3',{state:'doing'})])).status).toBe(200);
+  expect((await get('c3')).row).toMatchObject({state:'doing',edits:4,row_version:'4'});
+  // Monotonic bigint, including values above 2^53, never moves backwards.
+  expect((await batch([op('c3','update','4',{progress:'9007199254740993'})])).status).toBe(200);
+  expect(await batch([op('c3','update','5',{progress:'9007199254740992'})])).toMatchObject({status:409,code:'monotonic_violation'});
+  expect((await batch([op('c3','update','5',{progress:'9007199254740993'})])).status).toBe(200);
+  // Batch authorization is the same as single writes: a read-only actor and an ungranted channel are denied neutrally, leaving nothing behind.
+  expect((await batch([op('c1','update','2',{position:5})],randomUUID(),'member')).status).toBe(404);
+  expect((await batch([{...op('x','insert','0',{state:'todo',position:50,progress:'0'}),container_id:randomUUID()}])).status).toBe(404);
+  expect((await batch([])).status).toBe(400);expect((await batch(Array.from({length:101},(_,i)=>op('b'+i,'insert','0',{state:'todo',position:100+i,progress:'0'})))).status).toBe(400);
+  // Revoked read authority means replay acknowledges without returning rows.
+  const [g]=await sql`SELECT id FROM flightdeck_pg_permission_grants WHERE workspace_id=${w.id} AND principal_actor_id=${actors.agent.id} AND permission='task.update' AND revoked_at IS NULL LIMIT 1`;
+  const agentId=randomUUID();const agentOp=[op('a1','insert','0',{state:'todo',position:60,progress:'0'})];
+  expect((await batch(agentOp,agentId,'agent')).status).toBe(200);
+  await sql`UPDATE flightdeck_pg_permission_grants SET revoked_at=now() WHERE workspace_id=${w.id} AND principal_actor_id=${actors.agent.id} AND permission='task.read'`;
+  const replay=await batch(agentOp,agentId,'agent');expect(replay.replayed).toBe(true);expect(replay.results[0]).toEqual({table:'board',key:'a1',unavailable:true});
+  // Rules cannot be retrofitted onto existing columns.
+  const retro:any=matrix({version:3});retro.tables.board=structuredClone(m.tables.board);retro.tables.board.columns.position.monotonic='increase';
+  expect((await request('matrix','manifest',{expected_manifest_version:2,manifest:retro},'owner','PUT')).status).toBe(409);
+  for(const bad of [{state:{type:'text',max_len:8,transitions:{a:['b']}}},{p:{type:'text',max_len:8,monotonic:'increase'}},{p:{type:'int',server:'counter',nullable:true}},{s:{type:'text',max_len:8,enum:['a'],transitions:{a:['z']}}}]){
+   const x:any=matrix({version:3});x.tables.board=structuredClone(m.tables.board);Object.assign(x.tables.board.columns,bad);
+   expect((await request('matrix','manifest',{expected_manifest_version:2,manifest:x},'owner','PUT')).status).toBe(400);
+  }
+ });
 });
 });

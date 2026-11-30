@@ -7,7 +7,7 @@ export const digest = nativeDigest;
 export function fields(value: any, keys: string[]) {
   if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(k=>!keys.includes(k))) fail('invalid_fields');
 }
-export type Column = {type:'uuid'|'text'|'int'|'bigint'|'bool'|'timestamptz'|'json';nullable?:boolean;default?:any;max_len?:number;enum?:string[];max_bytes?:number;schema?:any;immutable?:boolean};
+export type Column = {type:'uuid'|'text'|'int'|'bigint'|'bool'|'timestamptz'|'json';nullable?:boolean;default?:any;max_len?:number;enum?:string[];max_bytes?:number;schema?:any;immutable?:boolean;monotonic?:'increase'|'decrease';transitions?:Record<string,string[]>;initial?:string[];server?:'now'|'counter'};
 export type Table = {profile:'MR'|'IH';key_scope?:'global'|'actor';columns:Record<string,Column>;indexes:string[][];unique?:string[][];foreign_keys?:{columns:string[];table:string;references:string[];on_delete:'restrict'}[];policy:{mode:'owner_only'|'container';read?:string;insert?:string;update_own?:string;update_any?:string;delete_own?:string;delete_any?:string}};
 export type Manifest = {version:number;app_slug:string;verbs:Record<string,string>;tables:Record<string,Table>};
 /** Existing channel-anchored registered permissions an app verb may alias, by class. Grant-management
@@ -40,13 +40,14 @@ export function validateManifest(m:any): asserts m is Manifest {
     if(Object.keys(t.columns).length>64-system.length||!t.columns.id||!['uuid','text'].includes(t.columns.id.type)||t.columns.id.nullable||'default' in t.columns.id) fail('bad_columns');
     for(const [c,d] of Object.entries(t.columns)) {
       ident(c);if(system.includes(c)) fail('reserved_column');
-      fields(d,['type','nullable','default','max_len','enum','max_bytes','schema','immutable']);
+      fields(d,['type','nullable','default','max_len','enum','max_bytes','schema','immutable','monotonic','transitions','initial','server']);
       if(!['uuid','text','int','bigint','bool','timestamptz','json'].includes(d.type)) fail('unsupported_type');
       if(d.nullable!==undefined&&typeof d.nullable!=='boolean'||d.immutable!==undefined&&typeof d.immutable!=='boolean') fail('bad_column');
       if(d.type==='text'&&(!Number.isSafeInteger(d.max_len)||d.max_len!<1||d.max_len!>32768)) fail('bad_text_bound');
       if(d.enum&& (d.type!=='text'||!Array.isArray(d.enum)||d.enum.length<1||d.enum.length>256||new Set(d.enum).size!==d.enum.length||d.enum.some(e=>typeof e!=='string'||e.length>d.max_len!))) fail('bad_enum');
       if(d.type==='json') {if(!Number.isSafeInteger(d.max_bytes)||d.max_bytes!<1||d.max_bytes!>65536) fail('bad_json_bound');schema(d.schema);}
       if('default' in d) value(d,d.default);
+      rule(d);
     }
     if(!Array.isArray(t.indexes)||t.indexes.length>16|| (t.unique?.length??0)>16 ||(t.foreign_keys?.length??0)>16) fail('index_limit');
     for(const index of [...t.indexes,...t.unique??[]]) {
@@ -63,6 +64,17 @@ export function validateManifest(m:any): asserts m is Manifest {
       if(fk.on_delete!=='restrict'||!Array.isArray(fk.columns)||!Array.isArray(fk.references)||fk.columns.length!==1||fk.references.length!==1||fk.references[0]!=='id'||!m.tables[fk.table]||fk.columns.some(c=>!t.columns[c])||t.columns[fk.columns[0]].type!==m.tables[fk.table].columns.id.type) fail('bad_foreign_key');
     }
   }
+}
+/** Declarative, server-enforced column rules. All are additive-only on new columns. */
+function rule(d:Column) {
+ if(d.monotonic!==undefined&&(!['increase','decrease'].includes(d.monotonic)||!['int','bigint','timestamptz'].includes(d.type))) fail('bad_monotonic');
+ if(d.server!==undefined&&(d.server==='now'?d.type!=='timestamptz':d.server==='counter'?!['int','bigint'].includes(d.type):true)||d.server&&(d.nullable||'default' in d||d.immutable||d.monotonic||d.transitions||d.initial)) fail('bad_server_column');
+ if(d.transitions!==undefined) {
+  const states=d.enum;
+  if(!states||!d.transitions||typeof d.transitions!=='object'||Array.isArray(d.transitions)) fail('bad_transitions');
+  for(const [from,to] of Object.entries(d.transitions)) if(!states!.includes(from)||!Array.isArray(to)||to.length>states!.length||to.some(x=>!states!.includes(x))) fail('bad_transitions');
+ }
+ if(d.initial!==undefined&&(!d.enum||!Array.isArray(d.initial)||!d.initial.length||d.initial.some(x=>!d.enum!.includes(x)))) fail('bad_initial');
 }
 export function value(d:Column,v:any) {
   if(v===null) {if(!d.nullable) fail('null_forbidden');return;}
