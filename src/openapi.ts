@@ -7286,7 +7286,7 @@ export function buildOpenApiDocument(origin: string) {
             { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 200 } },
             { name: 'cursor', in: 'query', schema: { type: 'string' }, description: 'Opaque continuation cursor from next_cursor. Filters must remain unchanged across pages.' },
           ],
-          responses: { '200': { description: 'Visible resource view states', content: { 'application/json': { schema: { type: 'object' } } } }, '401': { description: 'Invalid NIP-98 auth' }, '403': { description: 'Workspace membership required' } },
+          responses: { '200': { description: 'Visible resource view states', content: { 'application/json': { schema: { type: 'object' } } } }, '401': { description: 'Invalid NIP-98 auth' }, '403': { description: 'Workspace membership required' }, '503': { description: 'The family is owned by App Data in this workspace and that authority cannot be verified now (code generic_family_unavailable). Nothing is written and no typed fallback is used; retry later.', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } } },
         },
       },
       '/api/v4/flightdeck-pg/workspaces/{workspaceId}/resource-view-states/{resourceType}/{resourceId}': {
@@ -7298,7 +7298,7 @@ export function buildOpenApiDocument(origin: string) {
             { name: 'resourceId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
           ],
           requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['viewed_activity_version'], properties: { viewed_activity_version: { type: 'integer', minimum: 0 } } } } } },
-          responses: { '200': { description: 'Current monotonic view state', content: { 'application/json': { schema: { type: 'object' } } } }, '403': { description: 'Resource not visible' }, '404': { description: 'Resource not found' }, '409': { description: 'Requested version is ahead of resource' } },
+          responses: { '200': { description: 'Current monotonic view state', content: { 'application/json': { schema: { type: 'object' } } } }, '403': { description: 'Resource not visible' }, '404': { description: 'Resource not found' }, '409': { description: 'Requested version is ahead of resource' }, '503': { description: 'The family is owned by App Data in this workspace and that authority cannot be verified now (code generic_family_unavailable). Nothing is written and no typed fallback is used; retry later.', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } } },
         },
       },
       '/api/v4/flightdeck-pg/workspaces/{workspaceId}/resource-view-states/mark-viewed': {
@@ -7306,7 +7306,7 @@ export function buildOpenApiDocument(origin: string) {
           tags: ['Flight Deck PG'], security: [{ nip98: [] }], summary: 'Explicitly mark a visible resource collection viewed',
           parameters: [{ name: 'workspaceId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
           requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['resources'], properties: { resources: { type: 'array', minItems: 1, maxItems: 500, items: { type: 'object', required: ['resource_type', 'resource_id'], properties: { resource_type: { type: 'string', enum: ['thread', 'task', 'document'] }, resource_id: { type: 'string', format: 'uuid' } } } } } } } } },
-          responses: { '200': { description: 'Current states for the explicit collection', content: { 'application/json': { schema: { type: 'object' } } } }, '403': { description: 'A resource is not visible' }, '404': { description: 'A resource was not found' } },
+          responses: { '200': { description: 'Current states for the explicit collection', content: { 'application/json': { schema: { type: 'object' } } } }, '403': { description: 'A resource is not visible' }, '404': { description: 'A resource was not found' }, '503': { description: 'The family is owned by App Data in this workspace and that authority cannot be verified now (code generic_family_unavailable). Nothing is written and no typed fallback is used; retry later.', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } } },
         },
       },
       '/api/v4/flightdeck-pg/workspaces/{workspaceId}/channels/{channelId}/tasks': {

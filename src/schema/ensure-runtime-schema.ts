@@ -2616,6 +2616,43 @@ export async function ensureRuntimeSchema(sql: DbClient = getDb()) {
     )
   `);
 
+  // Per-workspace record of a typed family whose authority moved to App Data. Written only by the operator activation
+  // (src/services/generic-family-compat.ts); the family list is closed here so a new family needs an explicit migration.
+  await sql.unsafe(`
+    CREATE TABLE IF NOT EXISTS flightdeck_pg_family_authority (
+      workspace_id UUID NOT NULL REFERENCES flightdeck_pg_workspaces(id) ON DELETE CASCADE,
+      family TEXT NOT NULL CHECK (family IN ('resource_view_state')),
+      app_npub TEXT NOT NULL,
+      logical_table TEXT NOT NULL,
+      manifest_version INTEGER NOT NULL CHECK (manifest_version >= 1),
+      manifest_checksum TEXT NOT NULL CHECK (manifest_checksum ~ '^[0-9a-f]{64}$'),
+      activated_by TEXT NOT NULL,
+      activated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY (workspace_id, family)
+    )
+  `);
+
+  // Fence: once App Data owns the watermark, no typed writer (old code path, direct SQL) may change it. Derived
+  // projection columns refreshed by the attention triggers and cascade deletes stay permitted; they carry no authority.
+  await sql.unsafe(`
+    CREATE OR REPLACE FUNCTION flightdeck_pg_resource_view_state_fence() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+    BEGIN
+      IF NOT EXISTS (SELECT 1 FROM flightdeck_pg_family_authority WHERE workspace_id = NEW.workspace_id AND family = 'resource_view_state') THEN
+        RETURN NEW;
+      END IF;
+      IF TG_OP = 'UPDATE' AND (NEW.viewer_actor_id, NEW.resource_type, NEW.resource_id, NEW.scope_id, NEW.channel_id, NEW.viewed_activity_version, NEW.row_version, NEW.created_at, NEW.updated_at)
+        IS NOT DISTINCT FROM (OLD.viewer_actor_id, OLD.resource_type, OLD.resource_id, OLD.scope_id, OLD.channel_id, OLD.viewed_activity_version, OLD.row_version, OLD.created_at, OLD.updated_at) THEN
+        RETURN NEW;
+      END IF;
+      RAISE EXCEPTION 'generic_authoritative_family' USING ERRCODE = '55000', DETAIL = 'resource_view_state is owned by App Data in this workspace';
+    END $$
+  `);
+  await sql.unsafe(`DROP TRIGGER IF EXISTS fd_resource_view_state_fence ON flightdeck_pg_resource_view_states`);
+  await sql.unsafe(`
+    CREATE TRIGGER fd_resource_view_state_fence BEFORE INSERT OR UPDATE ON flightdeck_pg_resource_view_states
+    FOR EACH ROW EXECUTE FUNCTION flightdeck_pg_resource_view_state_fence()
+  `);
+
   await sql.unsafe(`
     CREATE TABLE IF NOT EXISTS flightdeck_pg_daily_notes (
       id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

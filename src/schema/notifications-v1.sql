@@ -300,27 +300,34 @@ CREATE TRIGGER fd_notification_intake_capture AFTER INSERT ON flightdeck_pg_outb
   FOR EACH ROW EXECUTE FUNCTION flightdeck_pg_notification_intake_capture();
 
 -- Resource viewed -> derived read. Uses the OBSERVED watermark written by the viewer, never the head.
-CREATE OR REPLACE FUNCTION flightdeck_pg_notification_view_bridge() RETURNS TRIGGER
+-- The body is shared by the typed-table trigger and by the generic-authority compatibility adapter, which has no trigger to fire.
+CREATE OR REPLACE FUNCTION flightdeck_pg_notification_subject_viewed(w UUID, viewer UUID, rtype TEXT, rid UUID, viewed BIGINT) RETURNS VOID
 LANGUAGE plpgsql AS $$
 DECLARE r RECORD; s BIGINT;
 BEGIN
-  IF TG_OP = 'UPDATE' AND NEW.viewed_activity_version <= OLD.viewed_activity_version THEN RETURN NEW; END IF;
   -- Recipient lock first: serialises with projection (born-read decision) and every other inbox writer.
-  PERFORM flightdeck_pg_notification_lock_recipient(NEW.workspace_id, NEW.viewer_actor_id);
+  PERFORM flightdeck_pg_notification_lock_recipient(w, viewer);
   FOR r IN
     SELECT id FROM flightdeck_pg_notification_items
-    WHERE workspace_id = NEW.workspace_id AND recipient_actor_id = NEW.viewer_actor_id
-      AND resource_type = NEW.resource_type AND resource_id = NEW.resource_id
+    WHERE workspace_id = w AND recipient_actor_id = viewer
+      AND resource_type = rtype AND resource_id = rid
       AND removed_at IS NULL AND status = 'active' AND read_at IS NULL
-      AND subject_activity_version IS NOT NULL AND subject_activity_version <= NEW.viewed_activity_version
+      AND subject_activity_version IS NOT NULL AND subject_activity_version <= viewed
     ORDER BY id FOR UPDATE
   LOOP
-    s := flightdeck_pg_notification_next_seq(NEW.workspace_id, NEW.viewer_actor_id);
+    s := flightdeck_pg_notification_next_seq(w, viewer);
     UPDATE flightdeck_pg_notification_items
     SET read_at = NOW(), read_reason = 'subject_viewed', row_version = row_version + 1, change_seq = s, updated_at = NOW()
     WHERE id = r.id;
-    PERFORM flightdeck_pg_notification_emit_hint(NEW.workspace_id, NEW.viewer_actor_id, r.id, s, 'state');
+    PERFORM flightdeck_pg_notification_emit_hint(w, viewer, r.id, s, 'state');
   END LOOP;
+END $$;
+
+CREATE OR REPLACE FUNCTION flightdeck_pg_notification_view_bridge() RETURNS TRIGGER
+LANGUAGE plpgsql AS $$
+BEGIN
+  IF TG_OP = 'UPDATE' AND NEW.viewed_activity_version <= OLD.viewed_activity_version THEN RETURN NEW; END IF;
+  PERFORM flightdeck_pg_notification_subject_viewed(NEW.workspace_id, NEW.viewer_actor_id, NEW.resource_type, NEW.resource_id, NEW.viewed_activity_version);
   RETURN NEW;
 END $$;
 DROP TRIGGER IF EXISTS fd_notification_view_bridge ON flightdeck_pg_resource_view_states;

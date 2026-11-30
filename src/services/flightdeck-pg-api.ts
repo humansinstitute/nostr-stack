@@ -4,6 +4,16 @@ import { MembershipAdminError } from './flightdeck-pg-membership-admin';
 import { acquireDocumentEditSession } from './document-edit-session';
 import { DOCUMENT_EDIT_PROTOCOL, type DocumentEditSessionRequest } from '../types';
 import { inboxApiEnabled } from './notification-core';
+import {
+  baselineGenericViewStates,
+  genericViewStateSource,
+  markGenericViewed,
+  notifySubjectViewed,
+  relocateGenericViewStates,
+  resolveGenericFamilyAuthority,
+  type GenericFamilyAuthority,
+  type ViewStateResource,
+} from './generic-family-compat';
 import { transportAdvertisement } from './notification-registry';
 import { createHash, randomBytes, randomUUID } from 'crypto';
 import { getDb } from '../db';
@@ -4594,10 +4604,12 @@ export async function moveFlightDeckPgDoc(
       WHERE states.workspace_id = moved_doc.workspace_id
         AND states.resource_type = 'document'
         AND states.resource_id = moved_doc.id
+        AND NOT EXISTS (SELECT 1 FROM flightdeck_pg_family_authority fa WHERE fa.workspace_id = states.workspace_id AND fa.family = 'resource_view_state')
       RETURNING states.resource_id
     )
     SELECT * FROM moved_doc
   `;
+  if (doc) await relocateGenericViewStates(sql, { workspaceId: input.workspaceId, actorId: input.actorId, resourceType: 'document', resourceId: doc.id, scopeId: doc.scope_id, channelId: doc.channel_id });
   return doc ?? null;
 }
 
@@ -8028,10 +8040,12 @@ export async function moveFlightDeckPgTask(
       WHERE states.workspace_id = moved_task.workspace_id
         AND states.resource_type = 'task'
         AND states.resource_id = moved_task.id
+        AND NOT EXISTS (SELECT 1 FROM flightdeck_pg_family_authority fa WHERE fa.workspace_id = states.workspace_id AND fa.family = 'resource_view_state')
       RETURNING states.resource_id
     )
     SELECT * FROM moved_task
   `;
+  if (task) await relocateGenericViewStates(sql, { workspaceId: input.workspaceId, actorId: input.actorId, resourceType: 'task', resourceId: task.id, scopeId: task.scope_id, channelId: task.channel_id });
   return task ? (await withFlightDeckPgTaskAssignments(input.workspaceId, [task], sql))[0] : null;
 }
 
@@ -8334,25 +8348,13 @@ type FlightDeckPgResourceActivityRow = {
   activity_version: number;
 };
 
-async function insertVisibleFlightDeckPgResourceViewStateBaseline(
+function visibleResourceViewStateBaselineSelect(
   input: { workspaceId: string; actorId: string; groupIds: string[] },
   sql: DbClient,
-): Promise<boolean> {
-  await sql`SELECT pg_advisory_xact_lock(hashtextextended(${`resource-view-state:${input.workspaceId}:${input.actorId}`}, 0))`;
-  const inserted = await sql<{ viewer_actor_id: string }[]>`
-    INSERT INTO flightdeck_pg_resource_view_state_rollouts (workspace_id, viewer_actor_id)
-    VALUES (${input.workspaceId}, ${input.actorId})
-    ON CONFLICT DO NOTHING
-    RETURNING viewer_actor_id
-  `;
-  if (inserted.length === 0) return false;
+) {
   const groupIds = input.groupIds.length ? input.groupIds : ['00000000-0000-0000-0000-000000000000'];
-  await sql`
-    INSERT INTO flightdeck_pg_resource_view_states (
-      workspace_id, viewer_actor_id, resource_type, resource_id, scope_id, channel_id, viewed_activity_version
-    )
-    SELECT ${input.workspaceId}, ${input.actorId}, visible.resource_type, visible.resource_id,
-      visible.scope_id, visible.channel_id, visible.activity_version
+  return sql`
+    SELECT visible.resource_type, visible.resource_id, visible.scope_id, visible.channel_id, visible.activity_version
     FROM (
       SELECT 'thread'::text AS resource_type, t.id AS resource_id, t.scope_id, t.channel_id, t.activity_version
       FROM flightdeck_pg_threads t
@@ -8387,6 +8389,35 @@ async function insertVisibleFlightDeckPgResourceViewStateBaseline(
               OR (pg.principal_type = 'group' AND pg.principal_group_id IN ${sql(groupIds)}))
         )
     ) visible
+  `;
+}
+
+async function insertVisibleFlightDeckPgResourceViewStateBaseline(
+  input: { workspaceId: string; actorId: string; groupIds: string[] },
+  sql: DbClient,
+  authority: GenericFamilyAuthority | null,
+): Promise<boolean> {
+  await sql`SELECT pg_advisory_xact_lock(hashtextextended(${`resource-view-state:${input.workspaceId}:${input.actorId}`}, 0))`;
+  const inserted = await sql<{ viewer_actor_id: string }[]>`
+    INSERT INTO flightdeck_pg_resource_view_state_rollouts (workspace_id, viewer_actor_id)
+    VALUES (${input.workspaceId}, ${input.actorId})
+    ON CONFLICT DO NOTHING
+    RETURNING viewer_actor_id
+  `;
+  if (inserted.length === 0) return false;
+  if (authority) {
+    // The rollout marker stays here; the watermarks themselves are App Data rows.
+    const visible = await sql<Array<ViewStateResource & { activity_version: string }>>`${visibleResourceViewStateBaselineSelect(input, sql)}`;
+    await baselineGenericViewStates(sql, authority, { actorId: input.actorId, resources: visible });
+    return true;
+  }
+  await sql`
+    INSERT INTO flightdeck_pg_resource_view_states (
+      workspace_id, viewer_actor_id, resource_type, resource_id, scope_id, channel_id, viewed_activity_version
+    )
+    SELECT ${input.workspaceId}, ${input.actorId}, visible.resource_type, visible.resource_id,
+      visible.scope_id, visible.channel_id, visible.activity_version
+    FROM (${visibleResourceViewStateBaselineSelect(input, sql)}) visible
     ON CONFLICT DO NOTHING
   `;
   return true;
@@ -8405,7 +8436,9 @@ export async function listVisibleFlightDeckPgResourceViewStates(
   sql: DbClient = getDb(),
 ): Promise<{ states: Array<FlightDeckPgResourceViewState & { activity_version: number; attention_activity_version: number }>; baselineCreated: boolean }> {
   const run = async (client: DbClient) => {
-    const baselineCreated = await insertVisibleFlightDeckPgResourceViewStateBaseline(input, client);
+    const authority = await resolveGenericFamilyAuthority(client, input.workspaceId, 'resource_view_state');
+    const baselineCreated = await insertVisibleFlightDeckPgResourceViewStateBaseline(input, client, authority);
+    const statesSource = authority ? genericViewStateSource(client, authority, input.workspaceId, input.actorId) : client`flightdeck_pg_resource_view_states`;
     const groupIds = input.groupIds.length ? input.groupIds : ['00000000-0000-0000-0000-000000000000'];
     const states = await client<Array<FlightDeckPgResourceViewState & { activity_version: number; attention_activity_version: number }>>`
       WITH visible AS (
@@ -8442,7 +8475,7 @@ export async function listVisibleFlightDeckPgResourceViewStates(
         EXISTS(SELECT 1 FROM flightdeck_pg_notification_channel_preferences cp JOIN flightdeck_pg_channels c ON c.workspace_id=cp.workspace_id AND c.id=cp.channel_id
           WHERE cp.workspace_id=${input.workspaceId} AND cp.actor_id=${input.actorId} AND cp.channel_id=v.channel_id AND cp.mode='mentions_only' AND c.kind<>'dm') AS channel_mentions_only
       FROM visible v
-      LEFT JOIN flightdeck_pg_resource_view_states s
+      LEFT JOIN ${statesSource} s
         ON s.workspace_id=${input.workspaceId} AND s.viewer_actor_id=${input.actorId}
         AND s.resource_type=v.resource_type AND s.resource_id=v.resource_id
       WHERE (${input.resourceType ?? null}::text IS NULL OR v.resource_type=${input.resourceType ?? null})
@@ -8475,6 +8508,13 @@ export async function markFlightDeckPgResourceViewed(
   input: { workspaceId: string; actorId: string; resource: FlightDeckPgResourceActivityRow; viewedActivityVersion: number },
   sql: DbClient = getDb(),
 ): Promise<{ state: FlightDeckPgResourceViewState; changed: boolean }> {
+  const authority = await resolveGenericFamilyAuthority(sql, input.workspaceId, 'resource_view_state');
+  if (authority) {
+    // One canonical writer: the App Data row, in this transaction, with the same monotonic/idempotent rule.
+    const marked = await markGenericViewed(sql, authority, { actorId: input.actorId, resource: input.resource, viewedActivityVersion: input.viewedActivityVersion });
+    if (marked.changed) await notifySubjectViewed(sql, marked.state);
+    return marked;
+  }
   const [existing] = await sql<FlightDeckPgResourceViewState[]>`
     SELECT * FROM flightdeck_pg_resource_view_states
     WHERE workspace_id=${input.workspaceId} AND viewer_actor_id=${input.actorId}

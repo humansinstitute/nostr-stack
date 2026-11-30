@@ -1,0 +1,497 @@
+import { beforeAll, afterAll, describe, expect, test } from 'bun:test';
+import postgres from 'postgres';
+import { readFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { finalizeEvent, getPublicKey, nip19 } from 'nostr-tools';
+import { splitSqlStatements } from '../src/schema/sql-statements';
+import { ensureRuntimeSchema } from '../src/schema/ensure-runtime-schema';
+import { createApp } from '../src/server';
+import { setDb } from '../src/db';
+import { closeAppData } from '../src/app-data/connections';
+import { approve, mutate, read, registration, stage } from '../src/app-data/service';
+import { importRows } from '../src/app-data/import';
+import { digest } from '../src/app-data/manifest';
+import { resolveOrCreateFlightDeckPgActor } from '../src/services/flightdeck-pg-authorization';
+import { activateGenericFamily, GenericFamilyActivationError, viewStateRowId } from '../src/services/generic-family-compat';
+import { advanceFlightDeckPgResourceActivity, moveFlightDeckPgDoc, moveFlightDeckPgTask, resolveFlightDeckPgResourceActivity } from '../src/services/flightdeck-pg-api';
+import { readFlightDeckRecordPage } from '../src/services/flightdeck-record-delta';
+import { sweepRecipient } from '../src/services/notification-inbox';
+import { processIntakeBatch } from '../src/services/notification-projector';
+
+/**
+ * Compatibility gate for the one approved generic family, resource_view_state. Needs an explicit disposable database:
+ * APP_DATA_FIXTURE_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:<port>/app_data_fixture_<name>
+ */
+const url = process.env.APP_DATA_FIXTURE_DATABASE_URL;
+if (url && (!['127.0.0.1', 'localhost'].includes(new URL(url).hostname) || !new URL(url).pathname.startsWith('/app_data_fixture'))) throw new Error('Only explicit task-owned local app_data_fixture database allowed');
+
+describe.skipIf(!url)('resource_view_state compatibility gate (typed API over App Data authority)', () => {
+  const release = JSON.parse(readFileSync(new URL('./fixtures/ambulando-app-data.release.v5.2.json', import.meta.url), 'utf8'));
+  const sql = postgres(url ?? 'postgres://localhost:1/app_data_fixture', { max: 8, onnotice: () => {} });
+  const sk = (label: string) => new Uint8Array(createHash('sha256').update('view-state-compat:' + label).digest());
+  const npub = (label: string) => nip19.npubEncode(getPublicKey(sk(label)));
+  const app = createApp();
+  const ACTORS = ['owner', 'alice', 'bob', 'carol', 'outsider'] as const;
+  const actors: Record<string, any> = {};
+  type Ws = { id: string; scope: string; channel: string; other: string };
+  let win: Ws, home: Ws, trap: Ws;
+  let ownerSql: ReturnType<typeof postgres>, runtimeSql: ReturnType<typeof postgres>;
+  let seeded: any, history: any;
+  const appNpub = npub('ambulando-app');
+  const ctx = (ws: Ws, who: string) => ({ workspace: ws.id, app: appNpub, actor: npub(who) });
+  const base = (ws: Ws) => `/api/v4/flightdeck-pg/workspaces/${ws.id}`;
+
+  async function http(path: string, method = 'GET', body?: unknown, who = 'owner') {
+    const raw = body === undefined ? '' : JSON.stringify(body), tags = [['u', `http://localhost${path}`], ['method', method]];
+    if (body !== undefined) tags.push(['payload', createHash('sha256').update(raw).digest('hex')]);
+    const event = finalizeEvent({ kind: 27235, created_at: Math.floor(Date.now() / 1000), content: '', tags }, sk(who));
+    const response = await app.request(path, { method, headers: { Authorization: `Nostr ${Buffer.from(JSON.stringify(event)).toString('base64')}`, 'content-type': 'application/json' }, ...(body === undefined ? {} : { body: raw }) });
+    return { status: response.status, body: (await response.json().catch(() => ({}))) as any };
+  }
+  async function createDoc(ws: Ws, who: string) {
+    const [storage] = await sql`INSERT INTO v4_storage_objects(owner_npub,created_by_npub,file_name,content_type,storage_path) VALUES(${npub('owner')},${npub('owner')},'doc','text/plain',${randomUUID()}) RETURNING id`;
+    const [d] = await sql`INSERT INTO flightdeck_pg_docs(workspace_id,scope_id,channel_id,storage_object_id,title,activity_version,created_by_actor_id,updated_by_actor_id)
+      VALUES(${ws.id},${ws.scope},${ws.channel},${storage!.id},'Doc',1,${actors[who].id},${actors[who].id}) RETURNING id`;
+    return d!.id as string;
+  }
+  const list = async (ws: Ws, who: string, query = '') => (await http(`${base(ws)}/resource-view-states${query}`, 'GET', undefined, who));
+  const mark = (ws: Ws, who: string, type: string, id: string, version: number) =>
+    http(`${base(ws)}/resource-view-states/${type}/${id}`, 'PUT', { viewed_activity_version: version }, who);
+  /** An unassigned task has no attention activity yet; the author's first comment is its first activity (version 1). */
+  const createTask = async (ws: Ws, who: string, title = 'Task') => {
+    const task = (await http(`${base(ws)}/channels/${ws.channel}/tasks`, 'POST', { title }, who)).body.task;
+    expect((await http(`${base(ws)}/tasks/${task.id}/comments`, 'POST', { body: 'First' }, who)).status).toBeLessThan(300);
+    return { ...task, activity_version: 1 };
+  };
+  const comment = (ws: Ws, who: string, taskId: string) => http(`${base(ws)}/tasks/${taskId}/comments`, 'POST', { body: 'More' }, who);
+  const stateFor = async (ws: Ws, who: string, id: string) => (await list(ws, who)).body.states.find((s: any) => s.resource_id === id);
+  const genericTable = async (ws: Ws) => {
+    const [b] = await sql`SELECT schema_name,physical_table FROM nstack_app.bindings WHERE workspace_id=${ws.id} AND app_npub=${appNpub} AND logical_table='resource_view_states'`;
+    return `${b!.schema_name}.${b!.physical_table}`;
+  };
+  const genericRows = async (ws: Ws, actorLabel?: string) => {
+    const table = await genericTable(ws);
+    return sql.unsafe(`SELECT * FROM ${table} WHERE workspace_id=$1${actorLabel ? ' AND created_by_actor_id=$2' : ''} ORDER BY resource_id,created_by_actor_id`, actorLabel ? [ws.id, actors[actorLabel].id] : [ws.id]) as unknown as any[];
+  };
+  const typedRows = (ws: Ws) => sql`SELECT * FROM flightdeck_pg_resource_view_states WHERE workspace_id=${ws.id} ORDER BY resource_id,viewer_actor_id`;
+
+  async function makeWorkspace(name: string, members: string[]): Promise<Ws> {
+    const [w] = await sql`INSERT INTO flightdeck_pg_workspaces(tower_service_npub,workspace_service_npub,workspace_owner_npub,app_npub,name,created_by_actor_id)
+      VALUES(${npub('tower')},${npub('service-' + name)},${npub('owner')},${npub('routing')},${name},${actors.owner.id}) RETURNING id`;
+    for (const who of ['owner', ...members]) await sql`INSERT INTO flightdeck_pg_workspace_memberships(workspace_id,actor_id,role,created_by_actor_id) VALUES(${w!.id},${actors[who].id},'member',${actors.owner.id})`;
+    const [scope] = await sql`INSERT INTO flightdeck_pg_scopes(workspace_id,name,kind,created_by_actor_id) VALUES(${w!.id},${name},'project',${actors.owner.id}) RETURNING id`;
+    const channels: string[] = [];
+    for (const n of ['General', 'Other']) {
+      const [c] = await sql`INSERT INTO flightdeck_pg_channels(workspace_id,scope_id,name,kind,created_by_actor_id) VALUES(${w!.id},${scope!.id},${n},'channel',${actors.owner.id}) RETURNING id`;
+      channels.push(c!.id);
+    }
+    await sql`INSERT INTO flightdeck_pg_permission_grants(workspace_id,principal_type,principal_actor_id,resource_type,permission,created_by_actor_id) VALUES(${w!.id},'actor',${actors.owner.id},'workspace','workspace.manage',${actors.owner.id})`;
+    for (const who of ['owner', ...members]) for (const channel of channels) for (const permission of ['channel.read', 'channel.write', 'task.read', 'task.create', 'task.update', 'task.comment', 'doc.read', 'doc.write'])
+      await sql`INSERT INTO flightdeck_pg_permission_grants(workspace_id,principal_type,principal_actor_id,resource_type,resource_channel_id,permission,created_by_actor_id) VALUES(${w!.id},'actor',${actors[who].id},'channel',${channel},${permission},${actors.owner.id})`;
+    await sql`INSERT INTO workspace_apps(workspace_owner_npub,app_npub,app_name,created_by_npub) VALUES(${npub('owner')},${appNpub},'ambulando',${npub('owner')}) ON CONFLICT DO NOTHING`;
+    return { id: w!.id, scope: scope!.id, channel: channels[0]!, other: channels[1]! };
+  }
+  /** Registration, staging and approval of the app-owned release manifest, exactly as an operator would. */
+  async function installManifest(ws: Ws) {
+    expect((await registration(ctx(ws, 'owner'))).registration.workspace_id).toBe(ws.id);
+    expect(await stage(ctx(ws, 'owner'), { expected_manifest_version: 0, manifest: release.manifest })).toMatchObject({ approved: false, checksum: release.checksum });
+    expect(await approve(ctx(ws, 'owner'), { manifest_version: 1 })).toMatchObject({ approved: true });
+  }
+  async function importTyped(ws: Ws) {
+    const typed = await typedRows(ws);
+    const images = typed.map((r: any) => ({
+      id: viewStateRowId(r.resource_type, r.resource_id), resource_type: r.resource_type, resource_id: r.resource_id, scope_id: r.scope_id, channel_id: r.channel_id,
+      viewed_activity_version: String(r.viewed_activity_version), row_version: String(r.row_version),
+      created_at: r.created_at.toISOString(), created_by_actor_id: r.viewer_actor_id, updated_at: r.updated_at.toISOString(), updated_by_actor_id: r.viewer_actor_id,
+    }));
+    if (!images.length) return 0;
+    await ownerSql.begin((tx: any) => importRows(tx, { workspace_id: ws.id, app_npub: appNpub, logical_table: 'resource_view_states', migration_id: randomUUID() }, images));
+    return images.length;
+  }
+  const activate = (ws: Ws, extra: Record<string, unknown> = {}) => activateGenericFamily(sql as never, { workspaceId: ws.id, appNpub, expectedManifestChecksum: release.checksum, activatedBy: 'operator@test', ...extra });
+  const failure = async (fn: () => Promise<unknown>) => { try { await fn(); } catch (e) { return e as any; } throw new Error('expected failure'); };
+
+  beforeAll(async () => {
+    setDb(sql as never);
+    for (const stmt of splitSqlStatements(readFileSync(new URL('../src/schema/001_init.sql', import.meta.url), 'utf8'))) await sql.unsafe(stmt);
+    await sql.unsafe(readFileSync(new URL('../src/schema/app-db-native-v1.sql', import.meta.url), 'utf8'));
+    await ensureRuntimeSchema(sql as never);
+    const installed = Bun.spawnSync(['bun', 'scripts/app-data-install.ts'], { env: { ...process.env, NSTACK_APP_DATA_INSTALL_URL: url }, stdout: 'pipe', stderr: 'pipe' });
+    expect(installed.exitCode, installed.stderr.toString()).toBe(0);
+    await sql.unsafe(`ALTER ROLE nstack_app_owner LOGIN PASSWORD 'vs_compat_owner'; ALTER ROLE nstack_app_runtime LOGIN PASSWORD 'vs_compat_runtime'`);
+    const runtimeUrl = new URL(url!); runtimeUrl.username = 'nstack_app_runtime'; runtimeUrl.password = 'vs_compat_runtime';
+    const ownerUrl = new URL(url!); ownerUrl.username = 'nstack_app_owner'; ownerUrl.password = 'vs_compat_owner';
+    process.env.NSTACK_APP_DATA_RUNTIME_URL = runtimeUrl.toString(); process.env.NSTACK_APP_DATA_PROVISIONER_URL = ownerUrl.toString();
+    ownerSql = postgres(ownerUrl.toString(), { max: 2, onnotice: () => {} });
+    runtimeSql = postgres(runtimeUrl.toString(), { max: 2, onnotice: () => {} });
+    for (const who of ACTORS) actors[who] = await resolveOrCreateFlightDeckPgActor(npub(who), 'human', { sql: sql as never });
+    win = await makeWorkspace('Winns', ['alice', 'bob']);
+    home = await makeWorkspace('Home', ['alice', 'bob']);
+    trap = await makeWorkspace('Trap', ['alice', 'bob']);
+  }, 120000);
+  afterAll(async () => { await ownerSql?.end(); await runtimeSql?.end(); await closeAppData(); await sql.end(); });
+
+  test('the pinned release manifest declares only resource_view_states and its checksum is the engine digest', () => {
+    expect(release.families.map((f: any) => f.family)).toEqual(['resource_view_state']);
+    expect(Object.keys(release.manifest.tables)).toEqual(['resource_view_states']);
+    expect(digest(release.manifest)).toBe(release.checksum);
+    expect(release.checksum).toBe('2aa33c758776e0cbf3c77a102ea17495b07646085f37901ce30e0a67aec9fe91');
+  });
+
+  test('a generic table that merely exists is never authority: the same approved manifest in another workspace leaves the typed path untouched', async () => {
+    await installManifest(trap);
+    expect((await list(trap, 'alice')).body.baseline_created).toBe(true);
+    const task = await createTask(trap, 'bob');
+    expect((await mark(trap, 'alice', 'task', task.id, 1)).body).toMatchObject({ changed: true });
+    expect(await typedRows(trap)).toHaveLength(2); // bob's own create + alice's mark, typed
+    expect(await genericRows(trap)).toHaveLength(0);
+    expect(await sql`SELECT 1 FROM flightdeck_pg_family_authority WHERE workspace_id=${trap.id}`).toHaveLength(0);
+  });
+
+  describe('selected workspace (Winns): typed history, import, activation', () => {
+    test('before activation the typed path is unchanged and writes typed rows', async () => {
+      expect((await list(win, 'alice')).body.baseline_created).toBe(true);
+      seeded = await createTask(win, 'bob', 'Before activation');
+      expect(seeded.activity_version).toBe(1);
+      const typed = await typedRows(win);
+      expect(typed.map((r: any) => [r.viewer_actor_id, Number(r.viewed_activity_version)])).toEqual([[actors.bob.id, 1]]);
+      expect((await mark(win, 'alice', 'task', seeded.id, 1)).body).toMatchObject({ changed: true, state: { viewed_activity_version: 1, row_version: 1 } });
+      history = await typedRows(win);
+      expect(history).toHaveLength(2);
+    });
+
+    test('activation is operator-only, ordered and verified: no manifest, no import, no privilege, no pass', async () => {
+      expect((await failure(() => activate(win)))).toBeInstanceOf(Error);
+      await installManifest(win);
+      const notImported = await failure(() => activate(win));
+      expect(notImported).toBeInstanceOf(GenericFamilyActivationError);
+      expect(notImported.code).toBe('typed_rows_not_imported');
+      expect(await sql`SELECT 1 FROM flightdeck_pg_family_authority WHERE workspace_id=${win.id}`).toHaveLength(0);
+      expect((await failure(() => activate(win, { expectedManifestChecksum: 'f'.repeat(64) }))).code).toBe('manifest_checksum_not_approved');
+      expect(await importTyped(win)).toBe(2);
+      // A dry run reports and rolls back: nothing is recorded, the fence is not armed.
+      expect(await activate(win, { dryRun: true })).toMatchObject({ dry_run: true, typed_rows_covered: 2, typed_sync_rows_retired: 2 });
+      expect(await sql`SELECT 1 FROM flightdeck_pg_family_authority WHERE workspace_id=${win.id}`).toHaveLength(0);
+      expect(await sql`SELECT 1 FROM flightdeck_pg_record_current WHERE workspace_id=${win.id} AND family='resource_view_state'`).toHaveLength(2);
+      // Typed rows are still the only authority until the record exists.
+      expect((await mark(win, 'alice', 'task', seeded.id, 1)).body.changed).toBe(false);
+      const typedSync = () => sql`SELECT 1 FROM flightdeck_pg_record_current WHERE workspace_id=${win.id} AND family='resource_view_state'`;
+      expect(await typedSync()).toHaveLength(2);
+      const report = await activate(win);
+      expect(report).toMatchObject({ already_active: false, generic_rows: 2, typed_rows: 2, typed_rows_covered: 2, typed_sync_rows_retired: 2, manifest_checksum: release.checksum });
+      expect(await typedSync()).toHaveLength(0);
+      expect((await activate(win)).already_active).toBe(true);
+      expect((await failure(() => activate(win, { appNpub: npub('other-app') }))).code).toBeDefined();
+    });
+
+    test('imported provenance is exact and typed rows are retained, inert and fenced', async () => {
+      const generic = await genericRows(win);
+      expect(generic).toHaveLength(2);
+      for (const typed of history) {
+        const row = generic.find((g: any) => g.created_by_actor_id === typed.viewer_actor_id);
+        expect(row.id).toBe(viewStateRowId('task', seeded.id));
+        expect(row.created_at.toISOString()).toBe(typed.created_at.toISOString());
+        expect(String(row.row_version)).toBe(String(typed.row_version));
+        expect(String(row.viewed_activity_version)).toBe(String(typed.viewed_activity_version));
+      }
+      expect(await typedRows(win)).toHaveLength(2);
+      const row = (await typedRows(win))[0]!;
+      for (const statement of [
+        () => sql`UPDATE flightdeck_pg_resource_view_states SET viewed_activity_version=viewed_activity_version+1 WHERE workspace_id=${win.id} AND viewer_actor_id=${row.viewer_actor_id} AND resource_id=${row.resource_id}`,
+        () => sql`UPDATE flightdeck_pg_resource_view_states SET channel_id=${win.other} WHERE workspace_id=${win.id} AND viewer_actor_id=${row.viewer_actor_id} AND resource_id=${row.resource_id}`,
+        () => sql`INSERT INTO flightdeck_pg_resource_view_states(workspace_id,viewer_actor_id,resource_type,resource_id,scope_id,channel_id,viewed_activity_version) VALUES(${win.id},${actors.carol.id},'task',${seeded.id},${win.scope},${win.channel},0)`,
+      ]) expect((await failure(statement)).message).toContain('generic_authoritative_family');
+      // Derived-only refreshes by the attention triggers stay legal, so ordinary activity never trips the fence.
+      await sql`UPDATE flightdeck_pg_resource_view_states SET activity_version=activity_version WHERE workspace_id=${win.id}`;
+      expect(await typedRows(win)).toEqual([...history].map((h: any) => expect.objectContaining({ viewer_actor_id: h.viewer_actor_id, viewed_activity_version: h.viewed_activity_version, row_version: h.row_version })));
+    });
+  });
+
+  describe('ordinary flow on the migrated workspace', () => {
+    let task: any;
+    test('creating a task writes the author watermark to the single generic store, atomically and without typed rows', async () => {
+      const typedBefore = (await typedRows(win)).length;
+      task = await createTask(win, 'bob', 'After activation');
+      expect(task.activity_version).toBe(1);
+      const bob = (await genericRows(win, 'bob')).find((r: any) => r.resource_id === task.id);
+      expect(bob).toMatchObject({ resource_type: 'task', scope_id: win.scope, channel_id: win.channel, deleted_at: null });
+      expect(String(bob.viewed_activity_version)).toBe('1');
+      expect(String(bob.row_version)).toBe('1');
+      expect(bob.id).toBe(viewStateRowId('task', task.id));
+      expect((await typedRows(win)).length).toBe(typedBefore);
+      const author = await stateFor(win, 'bob', task.id);
+      expect(author).toMatchObject({ activity_version: 1, viewed_activity_version: 1, unread: false, row_version: 1 });
+    });
+
+    test('typed GET keeps its payload shape and counters, and overlays the generic watermark', async () => {
+      const page = (await list(win, 'alice')).body;
+      expect(page.baseline_created).toBe(false);
+      const unread = page.states.find((s: any) => s.resource_id === task.id);
+      expect(unread).toMatchObject({ resource_type: 'task', activity_version: 1, viewed_activity_version: 0, unread: true, row_version: 0, attention_policy_version: 1, attention_unread: false });
+      for (const key of ['workspace_id', 'viewer_actor_id', 'scope_id', 'channel_id', 'attention_activity_version', 'mention_activity_version', 'channel_mentions_only', 'created_at', 'updated_at']) expect(unread).toHaveProperty(key);
+      // The same shape as the typed-only Home workspace.
+      const homeTask = await createTask(home, 'bob');
+      const homeState = await stateFor(home, 'alice', homeTask.id);
+      expect(Object.keys(homeState).sort()).toEqual(Object.keys(unread).sort());
+    });
+
+    test('typed PUT is monotonic and idempotent against the generic row, with the contract errors preserved', async () => {
+      expect((await mark(win, 'alice', 'task', task.id, 5)).status).toBe(409);
+      const first = await mark(win, 'alice', 'task', task.id, 1);
+      expect(first.body).toMatchObject({ changed: true, state: { viewed_activity_version: 1, row_version: 1, unread: false }, outbox: { id: expect.any(String) } });
+      const again = await mark(win, 'alice', 'task', task.id, 1);
+      expect(again.body).toMatchObject({ changed: false, outbox: null, state: { row_version: 1 } });
+      expect((await comment(win, 'bob', task.id)).status).toBeLessThan(300);
+      expect((await mark(win, 'alice', 'task', task.id, 1)).body.changed).toBe(false);
+      expect((await stateFor(win, 'alice', task.id))).toMatchObject({ activity_version: 2, viewed_activity_version: 1, unread: true });
+      const rows = (await genericRows(win, 'alice')).filter((r: any) => r.resource_id === task.id);
+      expect(rows).toHaveLength(1);
+      expect(String(rows[0].viewed_activity_version)).toBe('1');
+    });
+
+    test('a generic (native) write is visible to the typed read and counters, and typed PUT then treats it as already viewed', async () => {
+      const key = viewStateRowId('task', task.id);
+      const current = (await read(ctx(win, 'alice'), 'resource_view_states', key)).row;
+      expect(current.viewed_activity_version).toBe('1');
+      const written: any = await mutate(ctx(win, 'alice'), 'resource_view_states', key, { client_mutation_id: 'native-' + randomUUID(), expected_row_version: current.row_version, data: { viewed_activity_version: '2' } }, 'update');
+      expect(written.status).toBe('committed');
+      expect(await stateFor(win, 'alice', task.id)).toMatchObject({ activity_version: 2, viewed_activity_version: 2, unread: false, attention_unread: false, row_version: 2 });
+      expect((await mark(win, 'alice', 'task', task.id, 2)).body.changed).toBe(false);
+      // The engine still refuses to move the watermark backwards.
+      const backwards = await failure(() => mutate(ctx(win, 'alice'), 'resource_view_states', key, { client_mutation_id: 'native-' + randomUUID(), expected_row_version: '2', data: { viewed_activity_version: '1' } }, 'update'));
+      expect(backwards.message).toContain('monotonic_violation');
+      expect((await genericRows(win, 'alice')).filter((r: any) => r.resource_id === task.id)).toHaveLength(1);
+    });
+
+    test('a typed write after a native write advances the same row (one row per natural key, CAS preserved)', async () => {
+      expect((await comment(win, 'bob', task.id)).status).toBeLessThan(300);
+      const result = await mark(win, 'alice', 'task', task.id, 3);
+      expect(result.body).toMatchObject({ changed: true, state: { viewed_activity_version: 3, row_version: 3 } });
+      const rows = (await genericRows(win, 'alice')).filter((r: any) => r.resource_id === task.id);
+      expect(rows).toHaveLength(1);
+      expect(String(rows[0].row_version)).toBe('3');
+      const stale = await mutate(ctx(win, 'alice'), 'resource_view_states', viewStateRowId('task', task.id), { client_mutation_id: 'native-' + randomUUID(), expected_row_version: '2', data: { viewed_activity_version: '3' } }, 'update');
+      expect(stale).toMatchObject({ conflict: true, row_version: '3' });
+    });
+
+    test('concurrent typed marks and a native insert of the same natural key converge on one row at the maximum', async () => {
+      const t = await createTask(win, 'bob', 'Concurrency');
+      for (let i = 0; i < 4; i++) await comment(win, 'bob', t.id);
+      const results = await Promise.all([1, 3, 5, 2, 5, 4].map((v) => mark(win, 'alice', 'task', t.id, v)));
+      for (const r of results) expect(r.status).toBe(200);
+      const rows = (await genericRows(win, 'alice')).filter((r: any) => r.resource_id === t.id);
+      expect(rows).toHaveLength(1);
+      expect(String(rows[0].viewed_activity_version)).toBe('5');
+      expect(results.filter((r) => r.body.changed).length).toBeLessThanOrEqual(5);
+      const native: any = await mutate(ctx(win, 'carol' as never), 'resource_view_states', randomUUID(), { client_mutation_id: 'x', expected_row_version: '0', data: {} }, 'insert').catch((e) => e);
+      expect(native).toBeInstanceOf(Error); // carol is not a member of Winns
+    });
+
+    test('a failed typed transaction takes the generic watermark and the activity bump with it', async () => {
+      const t = await createTask(win, 'bob', 'Rollback');
+      const before = await genericRows(win, 'alice');
+      await failure(() => sql.begin(async (tx) => {
+        await advanceFlightDeckPgResourceActivity({ workspaceId: win.id, actorId: actors.alice.id, resourceType: 'task', resourceId: t.id }, tx as never);
+        throw new Error('route failed after activity');
+      }));
+      expect(await genericRows(win, 'alice')).toEqual(before);
+      expect(Number((await resolveFlightDeckPgResourceActivity(win.id, 'task', t.id, sql as never))!.activity_version)).toBe(1);
+    });
+
+    test('a new member is baselined into the generic store, once, without overwriting native rows', async () => {
+      await sql`INSERT INTO flightdeck_pg_workspace_memberships(workspace_id,actor_id,role,created_by_actor_id) VALUES(${win.id},${actors.carol.id},'member',${actors.owner.id})`;
+      for (const channel of [win.channel, win.other]) for (const permission of ['channel.read', 'task.read'])
+        await sql`INSERT INTO flightdeck_pg_permission_grants(workspace_id,principal_type,principal_actor_id,resource_type,resource_channel_id,permission,created_by_actor_id) VALUES(${win.id},'actor',${actors.carol.id},'channel',${channel},${permission},${actors.owner.id})`;
+      const first = (await list(win, 'carol')).body;
+      expect(first.baseline_created).toBe(true);
+      const visibleTasks = first.states.filter((s: any) => s.resource_type === 'task');
+      expect(visibleTasks.length).toBeGreaterThanOrEqual(3);
+      for (const s of visibleTasks) expect(s).toMatchObject({ unread: false, row_version: 1 });
+      expect((await genericRows(win, 'carol')).length).toBe(first.states.length);
+      expect((await typedRows(win)).filter((r: any) => r.viewer_actor_id === actors.carol.id)).toHaveLength(0);
+      const second = (await list(win, 'carol')).body;
+      expect(second.baseline_created).toBe(false);
+      expect((await genericRows(win, 'carol')).length).toBe(first.states.length);
+    });
+
+    test('moving a task keeps every viewer\'s generic row in step and never touches the typed table', async () => {
+      const t = seeded; // still has retained, inert typed rows: the typed move must leave them alone
+      expect((await typedRows(win)).filter((r: any) => r.resource_id === t.id)).toHaveLength(2);
+      const typedBefore = await typedRows(win);
+      const [destination] = await sql`SELECT * FROM flightdeck_pg_channels WHERE id=${win.other}`;
+      await moveFlightDeckPgTask({ workspaceId: win.id, taskId: t.id, destinationChannel: destination as never, actorId: actors.owner.id }, sql as never);
+      const moved = (await genericRows(win)).filter((r: any) => r.resource_id === t.id);
+      expect(moved.map((r: any) => r.created_by_actor_id)).toEqual(expect.arrayContaining([actors.alice.id, actors.bob.id]));
+      for (const r of moved) expect(r).toMatchObject({ channel_id: win.other, scope_id: win.scope, updated_by_actor_id: actors.owner.id });
+      expect(await typedRows(win)).toEqual(typedBefore);
+      expect((await stateFor(win, 'alice', t.id)).channel_id).toBe(win.other);
+    });
+
+    test('moving a document follows the same rule in both authorities', async () => {
+      for (const [ws, generic] of [[win, true], [home, false]] as const) {
+        const id = await createDoc(ws, 'bob');
+        expect((await mark(ws, 'alice', 'document', id, 1)).body.changed).toBe(true);
+        const typedBefore = await typedRows(ws);
+        const [destination] = await sql`SELECT * FROM flightdeck_pg_channels WHERE id=${ws.other}`;
+        await moveFlightDeckPgDoc({ workspaceId: ws.id, docId: id, destinationChannel: destination as never, actorId: actors.owner.id }, sql as never);
+        expect((await stateFor(ws, 'alice', id)).channel_id).toBe(ws.other);
+        if (generic) {
+          expect(await typedRows(ws)).toEqual(typedBefore);
+          expect((await genericRows(ws, 'alice')).find((r: any) => r.resource_id === id)).toMatchObject({ channel_id: ws.other, resource_type: 'document' });
+        } else {
+          expect((await typedRows(ws)).find((r: any) => r.resource_id === id && r.viewer_actor_id === actors.alice.id)).toMatchObject({ channel_id: ws.other, row_version: 2 });
+        }
+      }
+    });
+
+    test('moving a task in the typed-only workspace still updates the typed rows exactly as before', async () => {
+      const t = await createTask(home, 'bob', 'Home mover');
+      await mark(home, 'alice', 'task', t.id, 1);
+      const [destination] = await sql`SELECT * FROM flightdeck_pg_channels WHERE id=${home.other}`;
+      await moveFlightDeckPgTask({ workspaceId: home.id, taskId: t.id, destinationChannel: destination as never, actorId: actors.owner.id }, sql as never);
+      const rows = (await typedRows(home)).filter((r: any) => r.resource_id === t.id);
+      expect(rows).toHaveLength(2);
+      for (const r of rows) expect(r).toMatchObject({ channel_id: home.other, row_version: 2 });
+    });
+  });
+
+  describe('internal consumers', () => {
+    const item = async (ws: Ws, who: string, resourceId: string, version: number) => {
+      const [i] = await sql`INSERT INTO flightdeck_pg_notification_items(workspace_id,recipient_actor_id,source_app_id,category,reasons,first_event_id,last_event_id,subject,presentation,resource_type,resource_id,subject_activity_version,occurred_at,change_seq)
+        VALUES(${ws.id},${actors[who].id},'flightdeck.core','mention',ARRAY['mention'],${randomUUID()},${randomUUID()},${sql.json({ kind: 'task' })},${sql.json({ title: 'x' })},'task',${resourceId},${version},now(),${Math.floor(Math.random() * 1e9)}) RETURNING id`;
+      return i!.id as string;
+    };
+    const readAt = async (id: string) => (await sql`SELECT read_at,read_reason FROM flightdeck_pg_notification_items WHERE id=${id}`)[0]!;
+
+    test('a typed mark on the generic store marks covered inbox items read, as the typed view bridge did; later versions stay unread', async () => {
+      const t = await createTask(win, 'bob', 'Notify');
+      await comment(win, 'bob', t.id);
+      const covered = await item(win, 'alice', t.id, 1), later = await item(win, 'alice', t.id, 2);
+      await mark(win, 'alice', 'task', t.id, 1);
+      expect((await readAt(covered)).read_reason).toBe('subject_viewed');
+      expect((await readAt(later)).read_at).toBeNull();
+    });
+
+    test('a native watermark fires no trigger, so the inbox read path reconciles it', async () => {
+      const t = await createTask(win, 'bob', 'Notify native');
+      await mark(win, 'alice', 'task', t.id, 1);
+      await comment(win, 'bob', t.id);
+      const pending = await item(win, 'alice', t.id, 2);
+      const key = viewStateRowId('task', t.id);
+      const current = (await read(ctx(win, 'alice'), 'resource_view_states', key)).row;
+      await mutate(ctx(win, 'alice'), 'resource_view_states', key, { client_mutation_id: 'native-' + randomUUID(), expected_row_version: current.row_version, data: { viewed_activity_version: '2' } }, 'update');
+      expect((await readAt(pending)).read_at).toBeNull();
+      await sweepRecipient(sql as never, { workspaceId: win.id, actorId: actors.alice.id });
+      expect((await readAt(pending)).read_reason).toBe('subject_viewed');
+    });
+
+    test('the projector reads the generic watermark: an item whose activity the viewer already covered is born read, newer activity is not', async () => {
+      const drain = async () => { for (let i = 0; i < 20; i++) if ((await processIntakeBatch({ sql: sql as never, limit: 50 })).claimed === 0) return; };
+      await drain();
+      const t = await createTask(win, 'bob', 'Projection');
+      await drain();
+      const mention = [{ type: 'person', actor_id: actors.alice.id, npub: npub('alice') }];
+      const said = await http(`${base(win)}/tasks/${t.id}/comments`, 'POST', { body: 'Look @alice', mentions: mention }, 'bob');
+      expect(said.status).toBeLessThan(300);
+      const covered = (await resolveFlightDeckPgResourceActivity(win.id, 'task', t.id, sql as never))!.activity_version;
+      expect((await mark(win, 'alice', 'task', t.id, Number(covered))).body.changed).toBe(true); // before the projector runs
+      await drain();
+      const items = () => sql`SELECT read_at,read_reason,subject_activity_version FROM flightdeck_pg_notification_items WHERE workspace_id=${win.id} AND recipient_actor_id=${actors.alice.id} AND resource_id=${t.id} AND category='comment_tag' ORDER BY subject_activity_version`;
+      expect(await items()).toEqual([expect.objectContaining({ read_reason: 'already_viewed', subject_activity_version: covered })]);
+      expect((await http(`${base(win)}/tasks/${t.id}/comments`, 'POST', { body: 'Again @alice', mentions: mention }, 'bob')).status).toBeLessThan(300);
+      await drain();
+      const after = await items();
+      expect(after.some((i: any) => i.read_at === null)).toBe(true);
+    });
+
+    test('the typed record projection stays silent for the family while the generic stream carries the rows', async () => {
+      // Restoring a parent re-emits its dependents' typed rows; with App Data authority that stays silent.
+      await sql`UPDATE flightdeck_pg_tasks SET deleted_at=now() WHERE id=${seeded.id}`;
+      await sql`UPDATE flightdeck_pg_tasks SET deleted_at=NULL WHERE id=${seeded.id}`;
+      const typedFamily = await sql`SELECT 1 FROM flightdeck_pg_record_current WHERE workspace_id=${win.id} AND family='resource_view_state'`;
+      expect(typedFamily).toHaveLength(0);
+      const homeFamily = await sql`SELECT 1 FROM flightdeck_pg_record_current WHERE workspace_id=${home.id} AND family='resource_view_state'`;
+      expect(homeFamily.length).toBeGreaterThan(0);
+      const seen = new Set<string>();
+      let cursor: string | undefined;
+      for (let i = 0; i < 20; i++) {
+        const page: any = await readFlightDeckRecordPage({ workspaceId: win.id, actorId: actors.alice.id, cursor }, sql as never);
+        for (const c of page.changes) seen.add(c.family);
+        if (!page.has_more) break;
+        cursor = page.next_cursor;
+      }
+      expect(seen.has('task')).toBe(true);
+      expect(seen.has('resource_view_state')).toBe(false);
+      const [generic] = await sql`SELECT count(*)::int AS n FROM flightdeck_pg_record_current WHERE workspace_id=${win.id} AND app_npub=${appNpub} AND logical_table='resource_view_states'`;
+      expect(generic!.n).toBeGreaterThan(0);
+    });
+  });
+
+  describe('access and the restricted runtime', () => {
+    test('outsiders and revoked members get neutral denial; revoked channels vanish from the list and refuse a mark', async () => {
+      const t = await createTask(win, 'bob', 'Revocation');
+      expect((await list(win, 'outsider')).status).toBeGreaterThanOrEqual(403);
+      expect((await mark(win, 'outsider', 'task', t.id, 1)).status).toBeGreaterThanOrEqual(403);
+      expect((await stateFor(win, 'alice', t.id))).toBeDefined();
+      await sql`UPDATE flightdeck_pg_permission_grants SET revoked_at=now() WHERE workspace_id=${win.id} AND principal_actor_id=${actors.alice.id} AND resource_channel_id=${win.channel} AND revoked_at IS NULL`;
+      expect(await stateFor(win, 'alice', t.id)).toBeUndefined();
+      expect([403, 404]).toContain((await mark(win, 'alice', 'task', t.id, 1)).status);
+      // Another viewer's rows are never reachable through the engine either.
+      const bobKey = viewStateRowId('task', t.id);
+      expect((await failure(() => read(ctx(win, 'outsider'), 'resource_view_states', bobKey))).message).toBeDefined();
+      await sql`UPDATE flightdeck_pg_permission_grants SET revoked_at=NULL WHERE workspace_id=${win.id} AND principal_actor_id=${actors.alice.id} AND resource_channel_id=${win.channel}`;
+      expect(await stateFor(win, 'alice', t.id)).toBeDefined();
+    });
+
+    test('no role can write the compiled table directly: runtime role, platform connection and owner without the engine are refused', async () => {
+      const table = await genericTable(win);
+      const row = (await genericRows(win, 'alice'))[0];
+      await expect(runtimeSql.unsafe(`UPDATE ${table} SET viewed_activity_version=99 WHERE id=$1`, [row.id])).rejects.toThrow();
+      await expect(sql.unsafe(`UPDATE ${table} SET viewed_activity_version=99 WHERE id=$1`, [row.id])).rejects.toThrow(/app_data_engine_required/);
+      await expect(ownerSql.unsafe(`DELETE FROM ${table} WHERE id=$1`, [row.id])).rejects.toThrow();
+      expect(String((await genericRows(win, 'alice')).find((r: any) => r.id === row.id).viewed_activity_version)).not.toBe('99');
+    });
+  });
+
+  describe('fail closed', () => {
+    const readout = async () => [await typedRows(win), await genericRows(win)];
+    test.each([
+      ['fenced binding', () => sql`UPDATE nstack_app.bindings SET state='fenced' WHERE workspace_id=${win.id} AND logical_table='resource_view_states'`, () => sql`UPDATE nstack_app.bindings SET state='active' WHERE workspace_id=${win.id} AND logical_table='resource_view_states'`],
+      ['changed manifest pin', () => sql`UPDATE flightdeck_pg_family_authority SET manifest_checksum=${'a'.repeat(64)} WHERE workspace_id=${win.id}`, () => sql`UPDATE flightdeck_pg_family_authority SET manifest_checksum=${release.checksum} WHERE workspace_id=${win.id}`],
+      ['disabled capture trigger', async () => { await sql.unsafe(`ALTER TABLE ${await genericTable(win)} DISABLE TRIGGER app_data_capture`); }, async () => { await sql.unsafe(`ALTER TABLE ${await genericTable(win)} ENABLE ALWAYS TRIGGER app_data_capture`); }],
+    ])('%s: every typed read and activity-advancing write answers a neutral 503 and falls back to nothing', async (_name, break_, restore) => {
+      const taskId = (await sql`SELECT id FROM flightdeck_pg_tasks WHERE workspace_id=${win.id} ORDER BY created_at LIMIT 1`)[0]!.id;
+      const before = await readout();
+      await break_();
+      try {
+        const t = (await list(win, 'alice'));
+        expect(t.status).toBe(503);
+        expect(t.body.code).toBe('generic_family_unavailable');
+        expect((await mark(win, 'alice', 'task', taskId, 1)).status).toBe(503);
+        expect((await http(`${base(win)}/tasks/${taskId}/comments`, 'POST', { body: 'Must not exist' }, 'bob')).status).toBe(503);
+      } finally { await restore(); }
+      expect(await readout()).toEqual(before);
+      expect(await sql`SELECT 1 FROM flightdeck_pg_task_comments WHERE workspace_id=${win.id} AND body='Must not exist'`).toHaveLength(0);
+      expect((await list(win, 'alice')).status).toBe(200);
+    });
+  });
+
+  describe('Home (no activation record)', () => {
+    test('writes, reads and events are exactly the typed behaviour, with no App Data involvement', async () => {
+      const t = await createTask(home, 'bob', 'Home task');
+      const typed = (await typedRows(home)).filter((r: any) => r.resource_id === t.id);
+      expect(typed.map((r: any) => r.viewer_actor_id)).toEqual([actors.bob.id]);
+      const first = await mark(home, 'alice', 'task', t.id, 1);
+      expect(first.body).toMatchObject({ changed: true, state: { viewed_activity_version: 1, row_version: 1 } });
+      expect((await mark(home, 'alice', 'task', t.id, 1)).body.changed).toBe(false);
+      expect((await mark(home, 'alice', 'task', t.id, 9)).status).toBe(409);
+      expect((await typedRows(home)).filter((r: any) => r.resource_id === t.id)).toHaveLength(2);
+      expect(await sql`SELECT 1 FROM flightdeck_pg_outbox_events WHERE workspace_id=${home.id} AND event_type='flightdeck_pg.resource_view_state.updated'`).not.toHaveLength(0);
+      expect(await sql`SELECT 1 FROM flightdeck_pg_family_authority WHERE workspace_id=${home.id}`).toHaveLength(0);
+      const homeSync = await sql`SELECT count(*)::int AS n FROM flightdeck_pg_record_current WHERE workspace_id=${home.id} AND family='resource_view_state'`;
+      expect(homeSync[0]!.n).toBeGreaterThan(0);
+      // Activation in one workspace changed nothing about this one's typed row triggers.
+      expect(await sql`SELECT 1 FROM flightdeck_pg_resource_view_states WHERE workspace_id=${home.id}`).not.toHaveLength(0);
+    });
+  });
+});

@@ -4531,6 +4531,10 @@ $$;
 CREATE OR REPLACE FUNCTION flightdeck_pg_record_emit(w UUID, f TEXT, r JSONB, op TEXT) RETURNS VOID
 LANGUAGE plpgsql AS $$ DECLARE p BIGINT; ident TEXT; BEGIN
  IF NOT EXISTS(SELECT 1 FROM flightdeck_pg_workspaces WHERE id=w) THEN RETURN; END IF;
+ -- A family whose authority moved to App Data has exactly one sync stream there; the typed projection stays silent.
+ IF f='resource_view_state' AND to_regclass('flightdeck_pg_family_authority') IS NOT NULL THEN
+   IF EXISTS(SELECT 1 FROM flightdeck_pg_family_authority WHERE workspace_id=w AND family=f) AND op<>'delete' THEN RETURN; END IF;
+ END IF;
  INSERT INTO flightdeck_pg_record_clock(workspace_id) VALUES(w) ON CONFLICT DO NOTHING;
  UPDATE flightdeck_pg_record_clock SET position=position+1 WHERE workspace_id=w RETURNING position INTO p;
  ident:=flightdeck_pg_record_identity(f,r);
@@ -4675,6 +4679,10 @@ CREATE INDEX IF NOT EXISTS idx_fd_record_aux_cursor_activity ON flightdeck_pg_re
 CREATE OR REPLACE FUNCTION flightdeck_pg_record_emit(w UUID, f TEXT, r JSONB, op TEXT) RETURNS VOID
 LANGUAGE plpgsql AS $$ DECLARE p BIGINT; ident TEXT; BEGIN
  IF NOT EXISTS (SELECT 1 FROM flightdeck_pg_workspaces WHERE id=w) THEN RETURN; END IF;
+ -- A family whose authority moved to App Data has exactly one sync stream there; the typed projection stays silent.
+ IF f='resource_view_state' AND to_regclass('flightdeck_pg_family_authority') IS NOT NULL THEN
+   IF EXISTS(SELECT 1 FROM flightdeck_pg_family_authority WHERE workspace_id=w AND family=f) AND op<>'delete' THEN RETURN; END IF;
+ END IF;
  INSERT INTO flightdeck_pg_record_clock(workspace_id) VALUES(w) ON CONFLICT DO NOTHING;
  UPDATE flightdeck_pg_record_clock SET position=position+1 WHERE workspace_id=w RETURNING position INTO p;
  ident:=flightdeck_pg_record_identity(f,r);

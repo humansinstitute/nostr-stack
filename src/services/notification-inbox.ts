@@ -5,6 +5,7 @@ import {
   lockRecipient, signCursor, verifyCursor, categoryDef,
 } from './notification-core';
 import { tombstoneItem } from './notification-projector';
+import { reconcileGenericViewedNotifications } from './generic-family-compat';
 import { updateFlightDeckPgNotificationPreferences, type FlightDeckPgNotificationPreferenceRow } from './flightdeck-pg-notifications';
 
 export type Recipient = { workspaceId: string; actorId: string };
@@ -41,6 +42,8 @@ const visibleSql = (sql: Sql, keys: string[]) => sql`
  * the background sweep has not run.
  */
 export async function sweepRecipient(sql: Sql, r: Recipient, keys?: string[]): Promise<number> {
+  // A viewed watermark written by an App Data client fires no typed trigger; fold it into the inbox before every read.
+  await reconcileGenericViewedNotifications(sql, r);
   const accessKeys = keys ?? await loadAccessKeys(sql, r);
   const stale = await sql<{ id: string; reason: string }[]>`
     SELECT i.id,

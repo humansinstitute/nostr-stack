@@ -1,0 +1,400 @@
+import { createHash } from 'crypto';
+import type { getDb } from '../db';
+import { ident, type Manifest, type Table } from '../app-data/manifest';
+import { verifyBinding } from '../app-data/service';
+
+/**
+ * Compatibility gate for a typed Flight Deck family whose authority moved to App Data in one workspace.
+ *
+ * The typed API keeps its URLs, payloads, counters and events. For a workspace that carries an activation record
+ * (flightdeck_pg_family_authority) every typed read and write of the family is served from the single App Data row
+ * store, in the caller's own transaction, through the engine's fixed `nstack_app.write_row`. Without a record nothing
+ * here runs and the typed path is byte-for-byte what it was.
+ *
+ * Authority is never inferred from a table name, a client hint or a request. It is the operator activation record,
+ * re-verified on every use against the live binding and the latest approved manifest. When verification fails the
+ * answer is a neutral 503 (`generic_family_unavailable`); a typed fallback would create a second writable store.
+ */
+type Sql = ReturnType<typeof getDb>;
+
+export type GenericFamily = 'resource_view_state';
+
+export interface GenericFamilyAuthority {
+  family: GenericFamily;
+  workspaceId: string;
+  appNpub: string;
+  logicalTable: string;
+  schema: string;
+  table: string;
+  /** Schema-qualified identifier, validated by `ident`, for dotted `sql(...)` interpolation (postgres.js quotes each part). */
+  qualified: string;
+  manifestVersion: number;
+  /** Table definition from the latest approved manifest. */
+  definition: Table;
+}
+
+export class GenericFamilyUnavailableError extends Error {
+  readonly status = 503;
+  constructor(readonly reason: string) { super(`generic_family_unavailable:${reason}`); }
+  getResponse() {
+    return new Response(JSON.stringify({ error: 'Generic family unavailable', code: 'generic_family_unavailable' }), { status: 503, headers: { 'content-type': 'application/json' } });
+  }
+}
+
+const WRITE_ROW = 'nstack_app.write_row(uuid,text,text,text,jsonb,bigint,uuid,uuid,boolean)';
+
+/** What the adapter relies on. A manifest that does not declare exactly this cannot be the family's authority. */
+const FAMILIES: Record<GenericFamily, { logicalTable: string; typedTable: string; problem: (t: Table | undefined) => string | null }> = {
+  resource_view_state: {
+    logicalTable: 'resource_view_states',
+    typedTable: 'flightdeck_pg_resource_view_states',
+    problem(t) {
+      if (!t) return 'table_missing';
+      const c = t.columns;
+      if (t.profile !== 'MR' || t.key_scope !== 'actor' || t.policy?.mode !== 'owner_only') return 'policy_or_key_scope';
+      if (c.id?.type !== 'uuid' || c.resource_id?.type !== 'uuid' || !c.resource_id.immutable) return 'identity_columns';
+      if (c.resource_type?.type !== 'text' || !c.resource_type.immutable || !['thread', 'task', 'document'].every((v) => c.resource_type.enum?.includes(v))) return 'resource_type';
+      if (c.scope_id?.type !== 'uuid' || c.channel_id?.type !== 'uuid' || c.scope_id.nullable || c.channel_id.nullable) return 'scope_columns';
+      if (c.viewed_activity_version?.type !== 'bigint' || c.viewed_activity_version.monotonic !== 'increase') return 'watermark_not_monotonic';
+      const natural = ['created_by_actor_id', 'resource_type', 'resource_id'];
+      if (!(t.unique ?? []).some((u) => u.length === natural.length && natural.every((n) => u.includes(n)))) return 'natural_key_not_unique';
+      const known = ['id', 'resource_type', 'resource_id', 'scope_id', 'channel_id', 'viewed_activity_version'];
+      if (Object.entries(c).some(([name, def]) => !known.includes(name) && !def.nullable && !('default' in def))) return 'unknown_required_column';
+      return null;
+    },
+  },
+};
+
+export const genericFamilyTypedTable = (family: GenericFamily) => FAMILIES[family].typedTable;
+
+/** The authority for `family` in this workspace, or null when the family is typed here. Throws when it cannot be verified. */
+export async function resolveGenericFamilyAuthority(sql: Sql, workspaceId: string, family: GenericFamily = 'resource_view_state'): Promise<GenericFamilyAuthority | null> {
+  const [record] = await sql<{ app_npub: string; logical_table: string; manifest_version: number; manifest_checksum: string }[]>`
+    SELECT app_npub, logical_table, manifest_version, manifest_checksum FROM flightdeck_pg_family_authority
+    WHERE workspace_id = ${workspaceId} AND family = ${family}`;
+  if (!record) return null;
+  return verifyAuthority(sql, workspaceId, family, record);
+}
+
+async function verifyAuthority(sql: Sql, workspaceId: string, family: GenericFamily, record: { app_npub: string; logical_table: string; manifest_version: number; manifest_checksum: string }): Promise<GenericFamilyAuthority> {
+  const spec = FAMILIES[family];
+  if (record.logical_table !== spec.logicalTable) throw new GenericFamilyUnavailableError('logical_table');
+  const [installed] = await sql<{ present: string | null }[]>`SELECT to_regclass('nstack_app.bindings')::text AS present`;
+  if (!installed?.present) throw new GenericFamilyUnavailableError('app_data_not_installed');
+  const [binding] = await sql<{ schema_name: string; physical_table: string; state: string; key_scope: string; profile: string }[]>`
+    SELECT schema_name, physical_table, state, key_scope, profile FROM nstack_app.bindings
+    WHERE workspace_id = ${workspaceId} AND app_npub = ${record.app_npub} AND logical_table = ${record.logical_table}`;
+  if (!binding || binding.state !== 'active' || binding.key_scope !== 'actor' || binding.profile !== 'MR') throw new GenericFamilyUnavailableError('binding');
+  // The checksum recorded at activation must still be an approved version, and the latest approved manifest must still declare the table.
+  const [pinned] = await sql<{ checksum: string }[]>`
+    SELECT checksum FROM nstack_app.manifests WHERE workspace_id = ${workspaceId} AND app_npub = ${record.app_npub} AND version = ${record.manifest_version} AND approved`;
+  if (!pinned || pinned.checksum !== record.manifest_checksum) throw new GenericFamilyUnavailableError('manifest_pin');
+  const [latest] = await sql<{ version: number; manifest: Manifest }[]>`
+    SELECT version, manifest FROM nstack_app.manifests WHERE workspace_id = ${workspaceId} AND app_npub = ${record.app_npub} AND approved ORDER BY version DESC LIMIT 1`;
+  const definition = latest?.manifest?.tables?.[record.logical_table];
+  const problem = spec.problem(definition);
+  if (problem) throw new GenericFamilyUnavailableError(problem);
+  try {
+    await verifyBinding(sql as never, { workspace: workspaceId, app: record.app_npub, actor: '' }, null, record.logical_table);
+  } catch {
+    throw new GenericFamilyUnavailableError('binding_guard');
+  }
+  return {
+    family, workspaceId, appNpub: record.app_npub, logicalTable: record.logical_table,
+    schema: binding.schema_name, table: binding.physical_table, qualified: (ident(binding.schema_name), ident(binding.physical_table), `${binding.schema_name}.${binding.physical_table}`),
+    manifestVersion: Number(latest!.version), definition: definition!,
+  };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// resource_view_state
+// ---------------------------------------------------------------------------------------------------------------
+export type ViewStateResource = { resource_type: 'thread' | 'task' | 'document'; resource_id: string; scope_id: string; channel_id: string };
+export type ViewStateRecord = {
+  workspace_id: string; viewer_actor_id: string; resource_type: ViewStateResource['resource_type']; resource_id: string;
+  scope_id: string; channel_id: string; viewed_activity_version: number; row_version: number; created_at: Date; updated_at: Date;
+};
+
+/** Same derivation native clients use for the first row of a natural key, so an adapter row and a client row never differ in id. */
+export function viewStateRowId(resourceType: string, resourceId: string): string {
+  const bytes = createHash('sha256').update(JSON.stringify(['resource_view_state', resourceType, resourceId])).digest();
+  const hex = bytes.subarray(0, 16).toString('hex').split('');
+  hex[12] = '5';
+  hex[16] = '89ab'[bytes[8] & 3]!;
+  const h = hex.join('');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+
+type GenericRow = Record<string, any>;
+const toRecord = (workspaceId: string, row: GenericRow): ViewStateRecord => ({
+  workspace_id: workspaceId, viewer_actor_id: row.created_by_actor_id, resource_type: row.resource_type, resource_id: row.resource_id,
+  scope_id: row.scope_id, channel_id: row.channel_id, viewed_activity_version: Number(row.viewed_activity_version),
+  row_version: Number(row.row_version), created_at: new Date(row.created_at), updated_at: new Date(row.updated_at),
+});
+
+/** The viewer's rows shaped like the typed table, for the LEFT JOIN in the typed list. */
+export function genericViewStateSource(sql: Sql, authority: GenericFamilyAuthority, workspaceId: string, actorId: string) {
+  return sql`(
+    SELECT ${workspaceId}::uuid AS workspace_id, g.created_by_actor_id AS viewer_actor_id, g.resource_type, g.resource_id,
+      g.viewed_activity_version, g.row_version::int AS row_version, g.created_at, g.updated_at
+    FROM ${sql(authority.qualified)} g
+    WHERE g.workspace_id = ${workspaceId} AND g.created_by_actor_id = ${actorId} AND g.deleted_at IS NULL
+  )`;
+}
+
+async function readRow(sql: Sql, authority: GenericFamilyAuthority, actorId: string, resourceType: string, resourceId: string, lock: boolean): Promise<GenericRow | undefined> {
+  const [row] = lock
+    ? await sql<GenericRow[]>`SELECT * FROM ${sql(authority.qualified)} WHERE workspace_id = ${authority.workspaceId} AND created_by_actor_id = ${actorId}
+        AND resource_type = ${resourceType} AND resource_id = ${resourceId} AND deleted_at IS NULL FOR UPDATE`
+    : await sql<GenericRow[]>`SELECT * FROM ${sql(authority.qualified)} WHERE workspace_id = ${authority.workspaceId} AND created_by_actor_id = ${actorId}
+        AND resource_type = ${resourceType} AND resource_id = ${resourceId} AND deleted_at IS NULL`;
+  return row;
+}
+
+/** The viewer's stored watermark, or null when they have no row (the same "unknown" the typed read returned). */
+export async function readGenericViewedVersion(sql: Sql, authority: GenericFamilyAuthority, actorId: string, resourceType: string, resourceId: string): Promise<number | null> {
+  const row = await readRow(sql, authority, actorId, resourceType, resourceId, false);
+  return row ? Number(row.viewed_activity_version) : null;
+}
+
+/** Column values for columns the family does not know about, exactly as the engine fills them (default or null). */
+function remainingColumns(definition: Table, data: GenericRow) {
+  for (const [name, def] of Object.entries(definition.columns)) {
+    if (name in data) continue;
+    if ('default' in def) data[name] = def.default;
+    else if (def.nullable) data[name] = null;
+  }
+}
+
+async function writeRow(sql: Sql, authority: GenericFamilyAuthority, key: string, data: GenericRow, expectedVersion: string, rowOwner: string): Promise<GenericRow> {
+  const [written] = await sql<{ row: GenericRow }[]>`
+    SELECT nstack_app.write_row(${authority.workspaceId}::uuid, ${authority.appNpub}, ${authority.logicalTable}, ${key}, ${sql.json(data as never)},
+      ${expectedVersion}::bigint, ${rowOwner}::uuid, NULL::uuid, false) AS row`;
+  return written!.row;
+}
+
+/** Savepoint when the handle is a transaction, so a lost insert race cannot abort the caller's transaction. */
+async function guarded<T>(sql: Sql, fn: (sql: Sql) => Promise<T>): Promise<T> {
+  const tx = sql as unknown as { savepoint?: (fn: (sp: Sql) => Promise<T>) => Promise<T> };
+  return typeof tx.savepoint === 'function' ? tx.savepoint((sp) => fn(sp)) : fn(sql);
+}
+
+/** Monotonic, idempotent watermark write in the caller's transaction; the same rule the typed path applied with GREATEST. */
+export async function markGenericViewed(
+  sql: Sql, authority: GenericFamilyAuthority,
+  input: { actorId: string; resource: ViewStateResource; viewedActivityVersion: number },
+): Promise<{ state: ViewStateRecord; changed: boolean }> {
+  const { actorId, resource, viewedActivityVersion } = input;
+  const ws = authority.workspaceId;
+  await sql`SELECT pg_advisory_xact_lock(hashtextextended(${`generic-view-state:${ws}:${actorId}:${resource.resource_type}:${resource.resource_id}`}, 0))`;
+  let current = await readRow(sql, authority, actorId, resource.resource_type, resource.resource_id, true);
+  if (current && Number(current.viewed_activity_version) >= viewedActivityVersion) return { state: toRecord(ws, current), changed: false };
+  const now = new Date().toISOString();
+  if (!current) {
+    const data: GenericRow = {
+      id: viewStateRowId(resource.resource_type, resource.resource_id), workspace_id: ws, container_id: null, row_version: '1',
+      created_at: now, created_by_actor_id: actorId, updated_at: now, updated_by_actor_id: actorId, deleted_at: null,
+      resource_type: resource.resource_type, resource_id: resource.resource_id, scope_id: resource.scope_id, channel_id: resource.channel_id,
+      viewed_activity_version: String(viewedActivityVersion),
+    };
+    remainingColumns(authority.definition, data);
+    try {
+      const row = await guarded(sql, (s) => writeRow(s, authority, data.id, data, '0', actorId));
+      return { state: toRecord(ws, row), changed: true };
+    } catch (error) {
+      // A native client inserted the same natural key between our read and write: continue as an update.
+      if ((error as { code?: string }).code !== '23505') throw error;
+      current = await readRow(sql, authority, actorId, resource.resource_type, resource.resource_id, true);
+      if (!current) throw error;
+      if (Number(current.viewed_activity_version) >= viewedActivityVersion) return { state: toRecord(ws, current), changed: false };
+    }
+  }
+  const row = await writeRow(sql, authority, current!.id, {
+    row_version: String(BigInt(current!.row_version) + 1n), viewed_activity_version: String(viewedActivityVersion),
+    scope_id: resource.scope_id, channel_id: resource.channel_id, updated_at: now, updated_by_actor_id: actorId, deleted_at: null,
+  }, String(current!.row_version), actorId);
+  return { state: toRecord(ws, row), changed: true };
+}
+
+/** First-request baseline: every visible resource without a row is stored as viewed at its current activity version. */
+export async function baselineGenericViewStates(
+  sql: Sql, authority: GenericFamilyAuthority,
+  input: { actorId: string; resources: Array<ViewStateResource & { activity_version: number | string }> },
+): Promise<number> {
+  const ws = authority.workspaceId;
+  const now = new Date().toISOString();
+  let inserted = 0;
+  for (let i = 0; i < input.resources.length; i += 500) {
+    const rows = input.resources.slice(i, i + 500).map((r) => {
+      const data: GenericRow = {
+        id: viewStateRowId(r.resource_type, r.resource_id), workspace_id: ws, container_id: null, row_version: '1',
+        created_at: now, created_by_actor_id: input.actorId, updated_at: now, updated_by_actor_id: input.actorId, deleted_at: null,
+        resource_type: r.resource_type, resource_id: r.resource_id, scope_id: r.scope_id, channel_id: r.channel_id,
+        viewed_activity_version: String(r.activity_version),
+      };
+      remainingColumns(authority.definition, data);
+      return data;
+    });
+    // One statement per chunk; rows a native client already wrote are skipped, never overwritten.
+    const written = await sql<{ n: number }[]>`
+      SELECT count(nstack_app.write_row(${ws}::uuid, ${authority.appNpub}, ${authority.logicalTable}, r->>'id', r, 0::bigint, ${input.actorId}::uuid, NULL::uuid, false))::int AS n
+      FROM jsonb_array_elements(${sql.json(rows as never)}::jsonb) r
+      WHERE NOT EXISTS (
+        SELECT 1 FROM ${sql(authority.qualified)} g WHERE g.workspace_id = ${ws} AND g.created_by_actor_id = ${input.actorId}
+          AND g.resource_type = r->>'resource_type' AND g.resource_id = (r->>'resource_id')::uuid)`;
+    inserted += written[0]?.n ?? 0;
+  }
+  return inserted;
+}
+
+/** A moved resource keeps every viewer's row in step with its new scope/channel, as the typed move did. */
+export async function relocateGenericViewStates(
+  sql: Sql, input: { workspaceId: string; actorId: string; resourceType: ViewStateResource['resource_type']; resourceId: string; scopeId: string; channelId: string },
+): Promise<number> {
+  const authority = await resolveGenericFamilyAuthority(sql, input.workspaceId);
+  if (!authority) return 0;
+  const rows = await sql<{ id: string; created_by_actor_id: string; row_version: string }[]>`
+    SELECT id, created_by_actor_id, row_version::text AS row_version FROM ${sql(authority.qualified)}
+    WHERE workspace_id = ${input.workspaceId} AND resource_type = ${input.resourceType} AND resource_id = ${input.resourceId} AND deleted_at IS NULL
+      AND (scope_id IS DISTINCT FROM ${input.scopeId} OR channel_id IS DISTINCT FROM ${input.channelId})
+    ORDER BY created_by_actor_id FOR UPDATE`;
+  const now = new Date().toISOString();
+  for (const row of rows) {
+    await writeRow(sql, authority, row.id, {
+      row_version: String(BigInt(row.row_version) + 1n), scope_id: input.scopeId, channel_id: input.channelId, updated_at: now, updated_by_actor_id: input.actorId,
+    }, row.row_version, row.created_by_actor_id);
+  }
+  return rows.length;
+}
+
+/** Marks a viewer's unread inbox items read when the App Data watermark already covers them (writers with no trigger to fire). */
+export async function reconcileGenericViewedNotifications(sql: Sql, recipient: { workspaceId: string; actorId: string }): Promise<number> {
+  const authority = await resolveGenericFamilyAuthority(sql, recipient.workspaceId);
+  if (!authority) return 0;
+  const covered = await sql<{ resource_type: string; resource_id: string; viewed: string }[]>`
+    SELECT DISTINCT i.resource_type, i.resource_id, g.viewed_activity_version::text AS viewed
+    FROM flightdeck_pg_notification_items i
+    JOIN ${sql(authority.qualified)} g ON g.workspace_id = i.workspace_id AND g.created_by_actor_id = i.recipient_actor_id
+      AND g.resource_type = i.resource_type AND g.resource_id = i.resource_id AND g.deleted_at IS NULL
+    WHERE i.workspace_id = ${recipient.workspaceId} AND i.recipient_actor_id = ${recipient.actorId}
+      AND i.removed_at IS NULL AND i.status = 'active' AND i.read_at IS NULL
+      AND i.subject_activity_version IS NOT NULL AND i.subject_activity_version <= g.viewed_activity_version`;
+  if (!covered.length) return 0;
+  const run = async (tx: Sql) => {
+    for (const c of covered) await tx`SELECT flightdeck_pg_notification_subject_viewed(${recipient.workspaceId}::uuid, ${recipient.actorId}::uuid, ${c.resource_type}, ${c.resource_id}::uuid, ${c.viewed}::bigint)`;
+  };
+  const maybeTx = sql as unknown as { savepoint?: unknown; begin: (fn: (tx: Sql) => Promise<void>) => Promise<void> };
+  if (typeof maybeTx.savepoint === 'function') await run(sql); else await maybeTx.begin((tx) => run(tx as unknown as Sql));
+  return covered.length;
+}
+
+/** Marks inbox items read for an adapter write, the equivalent of the typed view-bridge trigger. */
+export async function notifySubjectViewed(sql: Sql, state: ViewStateRecord): Promise<void> {
+  await sql`SELECT flightdeck_pg_notification_subject_viewed(${state.workspace_id}::uuid, ${state.viewer_actor_id}::uuid, ${state.resource_type}, ${state.resource_id}::uuid, ${state.viewed_activity_version}::bigint)`;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Operator activation
+// ---------------------------------------------------------------------------------------------------------------
+export class GenericFamilyActivationError extends Error {
+  constructor(readonly code: string, readonly detail?: unknown) { super(code); }
+}
+
+export type ActivationInput = {
+  workspaceId: string;
+  appNpub: string;
+  family?: GenericFamily;
+  /** Checksum of the approved manifest the operator reviewed (the release artefact's `checksum`). */
+  expectedManifestChecksum: string;
+  activatedBy: string;
+  /** Record a rollout baseline for every viewer that already holds App Data rows but has none, so the first request cannot re-baseline them. */
+  seedMissingRollouts?: boolean;
+  /** Run every check and step, report, then roll the transaction back. */
+  dryRun?: boolean;
+};
+
+export type ActivationReport = {
+  workspace_id: string; family: GenericFamily; app_npub: string; manifest_version: number; manifest_checksum: string;
+  already_active: boolean; generic_rows: number; typed_rows: number; typed_rows_covered: number; viewers_without_rollout: number; rollouts_seeded: number; typed_sync_rows_retired: number; dry_run: boolean;
+};
+
+/**
+ * Switches a workspace's family authority to App Data. Run by the operator, in one transaction, after the manifest is
+ * approved and the typed rows were imported through `importRows`:
+ *   approve manifest -> import rows -> activate (this) -> clients may use the generic path.
+ * Refuses when any typed row is not covered by an equal-or-newer generic watermark, when the manifest differs from the
+ * reviewed checksum, or when the legacy connection cannot reach the compiled table. It never deletes typed rows.
+ */
+class DryRunRollback extends Error { constructor(readonly report: ActivationReport) { super('dry_run'); } }
+
+export async function activateGenericFamily(sql: Sql, input: ActivationInput): Promise<ActivationReport> {
+  try {
+    return await activateInTransaction(sql, input);
+  } catch (error) {
+    if (error instanceof DryRunRollback) return error.report;
+    throw error;
+  }
+}
+
+async function activateInTransaction(sql: Sql, input: ActivationInput): Promise<ActivationReport> {
+  const family = input.family ?? 'resource_view_state';
+  const spec = FAMILIES[family];
+  return sql.begin(async (txRaw) => {
+    const tx = txRaw as unknown as Sql;
+    await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`generic-family:${input.workspaceId}:${family}`}, 7))`;
+    // New typed writers wait here; one that already decided "typed" is stopped by the fence trigger once the record commits.
+    await tx.unsafe(`LOCK TABLE ${spec.typedTable} IN SHARE ROW EXCLUSIVE MODE`);
+    const [existing] = await tx<{ app_npub: string; manifest_checksum: string }[]>`
+      SELECT app_npub, manifest_checksum FROM flightdeck_pg_family_authority WHERE workspace_id = ${input.workspaceId} AND family = ${family}`;
+    if (existing && (existing.app_npub !== input.appNpub || existing.manifest_checksum !== input.expectedManifestChecksum)) throw new GenericFamilyActivationError('authority_already_recorded_differently');
+    const [approved] = await tx<{ version: number; checksum: string }[]>`
+      SELECT version, checksum FROM nstack_app.manifests WHERE workspace_id = ${input.workspaceId} AND app_npub = ${input.appNpub} AND approved AND checksum = ${input.expectedManifestChecksum}
+      ORDER BY version DESC LIMIT 1`.catch(() => { throw new GenericFamilyActivationError('app_data_not_installed'); });
+    if (!approved) throw new GenericFamilyActivationError('manifest_checksum_not_approved');
+    const authority = await verifyAuthority(tx, input.workspaceId, family, { app_npub: input.appNpub, logical_table: spec.logicalTable, manifest_version: approved.version, manifest_checksum: approved.checksum })
+      .catch((error) => { throw error instanceof GenericFamilyUnavailableError ? new GenericFamilyActivationError('binding_or_manifest_unverified', error.reason) : error; });
+    const [privileges] = await tx<{ table_read: boolean; schema_usage: boolean; engine_usage: boolean; write_row: boolean }[]>`
+      SELECT has_table_privilege(current_user, ${authority.qualified}, 'SELECT') AS table_read,
+        has_schema_privilege(current_user, ${authority.schema}, 'USAGE') AS schema_usage,
+        has_schema_privilege(current_user, 'nstack_app', 'USAGE') AS engine_usage,
+        has_function_privilege(current_user, ${WRITE_ROW}, 'EXECUTE') AS write_row`;
+    if (!privileges?.table_read || !privileges.schema_usage || !privileges.engine_usage || !privileges.write_row) throw new GenericFamilyActivationError('legacy_role_lacks_privilege', privileges);
+    const [counts] = await tx<{ generic: number; typed: number; covered: number }[]>`
+      SELECT (SELECT count(*)::int FROM ${tx(authority.qualified)} WHERE workspace_id = ${input.workspaceId} AND deleted_at IS NULL) AS generic,
+        (SELECT count(*)::int FROM flightdeck_pg_resource_view_states WHERE workspace_id = ${input.workspaceId}) AS typed,
+        (SELECT count(*)::int FROM flightdeck_pg_resource_view_states t WHERE t.workspace_id = ${input.workspaceId} AND EXISTS (
+          SELECT 1 FROM ${tx(authority.qualified)} g WHERE g.workspace_id = t.workspace_id AND g.created_by_actor_id = t.viewer_actor_id
+            AND g.resource_type = t.resource_type AND g.resource_id = t.resource_id AND g.deleted_at IS NULL AND g.viewed_activity_version >= t.viewed_activity_version)) AS covered`;
+    if (counts!.covered !== counts!.typed) throw new GenericFamilyActivationError('typed_rows_not_imported', { typed: counts!.typed, covered: counts!.covered });
+    const [rollouts] = await tx<{ missing: number }[]>`
+      SELECT count(DISTINCT g.created_by_actor_id)::int AS missing FROM ${tx(authority.qualified)} g
+      WHERE g.workspace_id = ${input.workspaceId} AND g.deleted_at IS NULL AND NOT EXISTS (
+        SELECT 1 FROM flightdeck_pg_resource_view_state_rollouts r WHERE r.workspace_id = g.workspace_id AND r.viewer_actor_id = g.created_by_actor_id)`;
+    let seeded = 0;
+    if (input.seedMissingRollouts && rollouts!.missing) {
+      const inserted = await tx`
+        INSERT INTO flightdeck_pg_resource_view_state_rollouts (workspace_id, viewer_actor_id)
+        SELECT DISTINCT g.workspace_id, g.created_by_actor_id FROM ${tx(authority.qualified)} g
+        JOIN flightdeck_pg_workspace_memberships m ON m.workspace_id = g.workspace_id AND m.actor_id = g.created_by_actor_id
+        WHERE g.workspace_id = ${input.workspaceId} AND g.deleted_at IS NULL
+        ON CONFLICT DO NOTHING RETURNING viewer_actor_id`;
+      seeded = inserted.length;
+    }
+    // Typed sync rows of the family are retired (delete operations still pass the emit gate) so clients stop seeing a second stream.
+    const typedSync = await tx<{ row: Record<string, unknown> }[]>`
+      SELECT row FROM flightdeck_pg_record_current WHERE workspace_id = ${input.workspaceId} AND family = ${family} AND app_npub IS NULL ORDER BY id`;
+    for (const entry of typedSync) await tx`SELECT flightdeck_pg_record_emit(${input.workspaceId}::uuid, ${family}, ${tx.json(entry.row as never)}::jsonb, 'delete')`;
+    if (!existing) {
+      await tx`
+        INSERT INTO flightdeck_pg_family_authority (workspace_id, family, app_npub, logical_table, manifest_version, manifest_checksum, activated_by)
+        VALUES (${input.workspaceId}, ${family}, ${input.appNpub}, ${spec.logicalTable}, ${approved.version}, ${approved.checksum}, ${input.activatedBy})`;
+    }
+    const report: ActivationReport = {
+      workspace_id: input.workspaceId, family, app_npub: input.appNpub, manifest_version: approved.version, manifest_checksum: approved.checksum,
+      already_active: !!existing, generic_rows: counts!.generic, typed_rows: counts!.typed, typed_rows_covered: counts!.covered,
+      viewers_without_rollout: rollouts!.missing - seeded, rollouts_seeded: seeded, typed_sync_rows_retired: typedSync.length, dry_run: input.dryRun === true,
+    };
+    if (input.dryRun) throw new DryRunRollback(report);
+    return report;
+  }) as Promise<ActivationReport>;
+}

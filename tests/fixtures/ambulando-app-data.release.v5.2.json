@@ -1,0 +1,80 @@
+{
+  "format": "ambulando_app_data_manifest",
+  "contract": {
+    "id": "app-data-v5",
+    "source": "76e9762",
+    "profile": "v5.2"
+  },
+  "kind": "release",
+  "manifest_version": 1,
+  "checksum": "2aa33c758776e0cbf3c77a102ea17495b07646085f37901ce30e0a67aec9fe91",
+  "families": [
+    {
+      "family": "resource_view_state",
+      "table": "resource_view_states",
+      "typed_family": "resource_view_state",
+      "typed_table": "resource_view_states",
+      "stage": 1,
+      "activation": "activated",
+      "policy": "owner_only",
+      "gaps": []
+    }
+  ],
+  "manifest": {
+    "version": 1,
+    "app_slug": "ambulando",
+    "verbs": {},
+    "tables": {
+      "resource_view_states": {
+        "profile": "MR",
+        "key_scope": "actor",
+        "columns": {
+          "id": {
+            "type": "uuid"
+          },
+          "resource_type": {
+            "type": "text",
+            "max_len": 16,
+            "enum": [
+              "thread",
+              "task",
+              "document"
+            ],
+            "immutable": true
+          },
+          "resource_id": {
+            "type": "uuid",
+            "immutable": true
+          },
+          "scope_id": {
+            "type": "uuid"
+          },
+          "channel_id": {
+            "type": "uuid"
+          },
+          "viewed_activity_version": {
+            "type": "bigint",
+            "default": "0",
+            "monotonic": "increase"
+          }
+        },
+        "indexes": [
+          [
+            "resource_type",
+            "resource_id"
+          ]
+        ],
+        "policy": {
+          "mode": "owner_only"
+        },
+        "unique": [
+          [
+            "created_by_actor_id",
+            "resource_type",
+            "resource_id"
+          ]
+        ]
+      }
+    }
+  }
+}

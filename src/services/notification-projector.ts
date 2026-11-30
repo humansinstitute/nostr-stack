@@ -4,6 +4,7 @@ import { getDb } from '../db';
 import { enqueueAlertsInProjection } from './notification-alerts';
 import { effectiveFlightDeckPgThreadTitle } from './flightdeck-pg-thread-titles';
 import { listChannelRecipients } from './flightdeck-pg-notifications';
+import { readGenericViewedVersion, resolveGenericFamilyAuthority } from './generic-family-compat';
 import {
   type Sql, type RuleRow, asJson, CORE_SOURCE, CORE_CATEGORIES, MAX_INTAKE_ATTEMPTS, MENTION_WINDOW_SECONDS, RECIPIENT_PAGE,
   canonicalAudience, categoryDef, isUuid, lockRecipient, lockRecipients, plainText, resolveRuleMode, topCategory,
@@ -444,6 +445,8 @@ async function loadRules(tx: Sql, workspaceId: string, actorIds: string[]): Prom
 
 async function viewedVersion(tx: Sql, workspaceId: string, actorId: string, resourceType: string | null, resourceId: string | null) {
   if (!resourceType || !resourceId) return null;
+  const authority = await resolveGenericFamilyAuthority(tx, workspaceId, 'resource_view_state');
+  if (authority) return readGenericViewedVersion(tx, authority, actorId, resourceType, resourceId);
   const [row] = await tx<{ v: string }[]>`
     SELECT viewed_activity_version AS v FROM flightdeck_pg_resource_view_states
     WHERE workspace_id = ${workspaceId} AND viewer_actor_id = ${actorId} AND resource_type = ${resourceType} AND resource_id = ${resourceId}`;

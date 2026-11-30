@@ -41,7 +41,7 @@ export const BILLABLE_STORAGE_TABLES = [
 /** Service-operated state: excluded with a reason so the exclusion is explicit and reviewable. */
 export const EXCLUDED_STORAGE_TABLES: Record<string, string> = {
   // Generic namespace enforcement/recovery metadata, not application content (which remains a separately reported coverage gap).
-  workspace_app_row_policies: 'access_control', app_db_native_policies: 'access_control',
+  flightdeck_pg_family_authority: 'access_control', workspace_app_row_policies: 'access_control', app_db_native_policies: 'access_control',
   app_db_content_fences: 'access_control', app_db_native_authorities: 'access_control', app_db_native_receipts: 'queue',
   // Billing and onboarding evidence: charging for the meter's own evidence would make the bill self-referential.
   hosting_ledger: 'accounting', hosting_metering_workspaces: 'accounting', hosting_storage_snapshots: 'accounting',

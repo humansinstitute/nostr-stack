@@ -94,7 +94,8 @@ export async function approve(ctx:Context,input:any) {
     columns.push(t.policy.mode==='container'?'CHECK(container_id IS NOT NULL)':'CHECK(container_id IS NULL)');
     // Deferred so an atomic batch may swap/reorder values; the check still runs at commit.
     // Actor-keyed uniqueness is personal: it can neither collide across actors nor reveal another actor's values.
-    for(const u of t.unique??[]) columns.push(`UNIQUE(${[...t.key_scope==='actor'?['created_by_actor_id']:[],...u].map(ident).join(',')}) DEFERRABLE INITIALLY DEFERRED`);
+    // A list that already names the owner column (as the validator permits) is not given it twice.
+    for(const u of t.unique??[]) columns.push(`UNIQUE(${[...new Set([...t.key_scope==='actor'?['created_by_actor_id']:[],...u])].map(ident).join(',')}) DEFERRABLE INITIALLY DEFERRED`);
     await sql.unsafe(`CREATE TABLE ${q} (${columns.join(',')})`);
     await sql`INSERT INTO nstack_app.bindings(workspace_id,app_npub,logical_table,schema_name,physical_table,state,profile,key_scope) VALUES(${ctx.workspace},${ctx.app},${name},${r.schema_name},${name},'active',${t.profile},${t.key_scope??'global'})`;
     await sql.unsafe(`CREATE TRIGGER app_data_guard BEFORE INSERT OR UPDATE OR DELETE ON ${q} FOR EACH ROW EXECUTE FUNCTION nstack_app.guard()`);
@@ -177,7 +178,7 @@ async function readPhysical(sql:Db,r:any,name:string,key:string,owner?:string) {
  const [found]=await sql.unsafe(`SELECT nstack_app.serialize($1,$3,$4,to_jsonb(t)) AS row FROM ${q} t WHERE workspace_id=$1 AND id::text=$2${actorKeyed?' AND created_by_actor_id=$5::uuid':''}`,actorKeyed?[r.workspace_id,key,r.app_npub,name,owner!]:[r.workspace_id,key,r.app_npub,name]);
  return found?.row;
 }
-async function verifyBinding(sql:Db,ctx:Context,r:any,name:string) {
+export async function verifyBinding(sql:Db,ctx:Context,r:any,name:string) {
  const [b]=await sql`SELECT * FROM nstack_app.bindings WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND logical_table=${name}`;
  if(!b||b.state!=='active') fail('binding_unavailable',409);
  const triggers=await sql`SELECT tgname,tgenabled,tgfoid='nstack_app.guard()'::regprocedure AS guard,tgfoid='nstack_app.capture()'::regprocedure AS capture FROM pg_trigger WHERE tgrelid=${b.schema_name+'.'+b.physical_table}::regclass AND NOT tgisinternal`;
