@@ -125,8 +125,11 @@ collide and cause no existence oracle; other actors' rows are reachable only thr
 authorized queries/sync, which tie-break on `(id,created_by_actor_id)`. Their journal id
 is `<actor uuid>/<id>` with `canonical_key` `{id,actor_id}`; `row.id` stays plain. They
 cannot declare foreign keys (or be referenced) or `update_any`/`delete_any`, and cannot
-be adopted by `adoptIdentityTable`. Global-key tables still reveal key existence on
-collision by design. Re-run the (idempotent) installer before using actor keys; it adds
+be adopted by `adoptIdentityTable`. Declared `unique` lists on actor-keyed tables are compiled as
+`UNIQUE(created_by_actor_id,...)` (personal uniqueness: equal values for two actors never
+collide); a same-actor duplicate returns the generic 422 `constraint_violation` with no
+database detail. Global-key tables (and their `unique` lists) still reveal key/value
+existence on collision by design. Re-run the (idempotent) installer before using actor keys; it adds
 `bindings.key_scope DEFAULT 'global'` and replaces `capture`/`write_row`.
 
 Policies other than those listed remain gated: owner_or_grants, workspace_members, app_service_only and generic container

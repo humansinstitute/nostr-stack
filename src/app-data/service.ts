@@ -91,7 +91,8 @@ export async function approve(ctx:Context,input:any) {
     if(t.key_scope==='actor') columns.push('PRIMARY KEY(created_by_actor_id,id)');
     else columns.push('PRIMARY KEY(id)','UNIQUE(id,workspace_id,container_id)','UNIQUE(id,workspace_id,created_by_actor_id)');
     columns.push(t.policy.mode==='container'?'CHECK(container_id IS NOT NULL)':'CHECK(container_id IS NULL)');
-    for(const u of t.unique??[]) columns.push(`UNIQUE(${u.map(ident).join(',')})`);
+    // Actor-keyed uniqueness is personal: it can neither collide across actors nor reveal another actor's values.
+    for(const u of t.unique??[]) columns.push(`UNIQUE(${[...t.key_scope==='actor'?['created_by_actor_id']:[],...u].map(ident).join(',')})`);
     await sql.unsafe(`CREATE TABLE ${q} (${columns.join(',')})`);
     await sql`INSERT INTO nstack_app.bindings(workspace_id,app_npub,logical_table,schema_name,physical_table,state,profile,key_scope) VALUES(${ctx.workspace},${ctx.app},${name},${r.schema_name},${name},'active',${t.profile},${t.key_scope??'global'})`;
     await sql.unsafe(`CREATE TRIGGER app_data_guard BEFORE INSERT OR UPDATE OR DELETE ON ${q} FOR EACH ROW EXECUTE FUNCTION nstack_app.guard()`);

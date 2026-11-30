@@ -224,7 +224,7 @@ test('revoked replay redacts payload and revocation recovery resets caches; roll
 describe('application permission aliases and actor-keyed rows',()=>{
  const matrix=(over:any={})=>({version:1,app_slug:'matrix',verbs:{'matrix.task_read':'task.read','matrix.task_write':'task.update','matrix.chat_read':'channel.read','matrix.chat_write':'channel.write','matrix.doc_write':'doc.write'},tables:{
   items:{profile:'MR',columns:{id:{type:'text',max_len:128},title:{type:'text',max_len:128}},indexes:[['title']],policy:{mode:'container',read:'matrix.task_read',insert:'matrix.task_write',update_own:'matrix.task_write',update_any:'matrix.task_write',delete_own:'matrix.task_write',delete_any:'matrix.task_write'}},
-  marks:{profile:'MR',key_scope:'actor',columns:{id:{type:'text',max_len:128},note:{type:'text',max_len:64}},indexes:[['note']],policy:{mode:'container',read:'matrix.task_read',insert:'matrix.task_write',update_own:'matrix.task_write',delete_own:'matrix.task_write'}},
+  marks:{profile:'MR',key_scope:'actor',columns:{id:{type:'text',max_len:128},note:{type:'text',max_len:64}},indexes:[['note']],unique:[['note']],policy:{mode:'container',read:'matrix.task_read',insert:'matrix.task_write',update_own:'matrix.task_write',delete_own:'matrix.task_write'}},
   prefs:{profile:'MR',key_scope:'actor',columns:{id:{type:'text',max_len:128},value:{type:'text',max_len:64}},indexes:[],policy:{mode:'owner_only'}}
  },...over});
  const grant=async(actor:string,permission:string,channelId=channel.id)=>(await sql`INSERT INTO flightdeck_pg_permission_grants(workspace_id,principal_type,principal_actor_id,resource_type,resource_channel_id,permission,created_by_actor_id) VALUES(${w.id},'actor',${actors[actor].id},'channel',${channelId},${permission},${actors.owner.id}) RETURNING id`)[0].id;
@@ -310,10 +310,15 @@ describe('application permission aliases and actor-keyed rows',()=>{
   const shared=own({note:'same-mutation'});const id=shared.client_mutation_id;
   expect((await rows('marks','m1',shared,'owner')).replayed).toBe(false);
   expect((await rows('marks','m1',{...shared,client_mutation_id:id},'agent')).replayed).toBe(false);
+  // Uniqueness of an actor-keyed table is personal: the same payload is allowed for another actor, refused for the same one without database detail.
+  expect((await rows('marks','u1',own({note:'unique-note'}),'owner')).status).toBe(200);
+  expect((await rows('marks','u1',own({note:'unique-note'}),'agent')).status).toBe(200);
+  const duplicate=await rows('marks','u2',own({note:'unique-note'}),'owner');expect(duplicate).toMatchObject({status:422,code:'constraint_violation'});expect(JSON.stringify(duplicate)).not.toMatch(/unique|violates|schema|app_/i);
+  expect((await rows('marks','u2',undefined,'owner','GET')).status).toBe(404);
   // Keyset paging has a unique tie-break across equal ids and equal ordered values.
   const seen:string[]=[];let after:any;
   for(let i=0;i<10;i++){const page=await request('matrix','tables/marks/query',{limit:1,after,order:[{column:'id',direction:'asc'}]},'owner');expect(page.status).toBe(200);seen.push(...page.rows.map((r:any)=>r.id+'/'+r.created_by_actor_id));after=page.after;if(!after)break;}
-  expect(seen).toHaveLength(4);expect(new Set(seen).size).toBe(4);
+  expect(seen).toHaveLength(6);expect(new Set(seen).size).toBe(6);
   const byNote=await request('matrix','tables/marks/query',{where:[{column:'note',op:'eq',value:'same-mutation'}],order:[{column:'note',direction:'asc'}],limit:1},'owner');expect(byNote.has_more,JSON.stringify(byNote)).toBe(true);
   expect((await request('matrix','tables/marks/query',{where:[{column:'note',op:'eq',value:'same-mutation'}],order:[{column:'note',direction:'asc'}],limit:1,after:byNote.after},'owner')).rows[0].created_by_actor_id).not.toBe(byNote.rows[0].created_by_actor_id);
   // Journal and recovery keep equal ids distinct and tombstones only affect the caller's row.
