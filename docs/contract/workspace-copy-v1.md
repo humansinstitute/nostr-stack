@@ -13,7 +13,9 @@ WORKSPACE_COPY_SOURCE_URL=postgres://… WORKSPACE_COPY_DEST_URL=postgres://… 
   bun scripts/workspace-copy.ts rollback --dest <uuid> [--blob-target-dir <dir>]
 ```
 
-Object storage credentials come from the usual `STORAGE_S3_*` environment. `--blob-target-dir` writes the destination bytes
+Object storage credentials come from the usual `STORAGE_S3_*` environment, or per side from
+`WORKSPACE_COPY_SOURCE_S3_*` / `WORKSPACE_COPY_DEST_S3_*` (`ENDPOINT`, `ACCESS_KEY`, `SECRET_KEY`, `BUCKET`, `REGION`) when source and
+destination are different NStack instances. `--blob-target-dir` writes the destination bytes
 to a directory instead of S3 (rehearsals).
 
 ## Guarantees

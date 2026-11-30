@@ -34,8 +34,19 @@ export function dirBlobStore(root: string): BlobStore {
   };
 }
 
-export function s3BlobStore(): BlobStore {
-  const bucket = getStorageBucket();
+/**
+ * Object storage for one side. `WORKSPACE_COPY_<SIDE>_S3_{ENDPOINT,ACCESS_KEY,SECRET_KEY,BUCKET,REGION}` select an explicit store
+ * (needed when source and destination are different NStack instances); otherwise the process's own STORAGE_S3_* store is used.
+ */
+export function s3BlobStore(side: 'SOURCE' | 'DEST' = 'SOURCE'): BlobStore {
+  const prefix = `WORKSPACE_COPY_${side}_S3_`;
+  const bucket = process.env[`${prefix}ENDPOINT`]
+    ? new Bun.S3Client({
+      accessKeyId: process.env[`${prefix}ACCESS_KEY`], secretAccessKey: process.env[`${prefix}SECRET_KEY`],
+      bucket: process.env[`${prefix}BUCKET`] || 'superbased-storage', region: process.env[`${prefix}REGION`] || 'us-east-1',
+      endpoint: process.env[`${prefix}ENDPOINT`], virtualHostedStyle: false,
+    })
+    : getStorageBucket();
   return {
     async stat(path) {
       try { const s = await bucket.file(path).stat(); return { size: s.size }; } catch { return null; }
@@ -50,7 +61,7 @@ export function s3BlobStore(): BlobStore {
 
 const command = Bun.argv[2];
 const targetDir = args('blob-target-dir')[0];
-const targetBlobs = () => (targetDir ? dirBlobStore(targetDir) : s3BlobStore());
+const targetBlobs = () => (targetDir ? dirBlobStore(targetDir) : s3BlobStore('DEST'));
 
 /** Source and destination are explicit URLs so a rehearsal can never be pointed at the wrong database by ambient env. */
 function connect(name: 'source' | 'dest') {
@@ -72,7 +83,7 @@ try {
     if (!source || !name) throw new Error('--source and --name required');
     const report = await copyWorkspace(sourceDb!, destDb, {
       sourceWorkspaceId: source, destName: name, destOwnerNpub: args('owner')[0],
-      members: Bun.argv.includes('--owner-only') ? 'listed' : 'all', includeMemberNpubs: args('include-member'), sourceBlobs: s3BlobStore(), targetBlobs: targetBlobs(),
+      members: Bun.argv.includes('--owner-only') ? 'listed' : 'all', includeMemberNpubs: args('include-member'), sourceBlobs: s3BlobStore('SOURCE'), targetBlobs: targetBlobs(),
       dryRun: command === 'dry-run', allowMissingDestinationTables: args('allow-missing-table'), excludeTables: args('exclude-table'),
       log: (m) => console.error(m),
     });
