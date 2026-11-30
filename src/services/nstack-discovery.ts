@@ -30,6 +30,11 @@ function configuredPublicOrigin(value: string, kind: 'https' | 'wss'): string | 
   }
 }
 
+/** The generic App Data runtime is advertised only where an operator configured its runtime connection. */
+function appDataRuntimeConfigured(env: Record<string, string | undefined>): boolean {
+  return Boolean(String(env.NSTACK_APP_DATA_RUNTIME_URL || '').trim());
+}
+
 export function configuredGraspOrigin(value: string): string | null { return configuredPublicOrigin(value,'https'); }
 
 function configuredHealthUrl(value: string): string | null {
@@ -102,7 +107,7 @@ export async function buildNstackServiceDiscovery(
       endpoint: towerOrigin,
       version: getTowerBuildInfo().version || 'unknown',
       protocols: ['https', 'nip-98'],
-      capabilities: ['workspace.authenticated_discovery', 'records.sync', 'storage.private', 'flightdeck.pg', ...(inboxApiEnabled() ? ['notifications.inbox.v1'] : []), ...(agentNotificationApiEnabled() ? ['agent_notifications.v1'] : [])],
+      capabilities: ['workspace.authenticated_discovery', 'records.sync', 'storage.private', 'flightdeck.pg', ...(inboxApiEnabled() ? ['notifications.inbox.v1'] : []), ...(agentNotificationApiEnabled() ? ['agent_notifications.v1'] : []), ...(appDataRuntimeConfigured(input.env ?? process.env) ? ['app-data.v5'] : [])],
       features: { nips: [98] },
       availability: { status: 'available', checked_at: now().toISOString() },
     });

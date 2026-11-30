@@ -55,6 +55,15 @@ describe('Nstack service discovery v1', () => {
     expect(blossom.availability.status).toBe('available');
   });
 
+  test('advertises the generic App Data runtime only where an operator configured its connection', async () => {
+    const tower = async (env: Record<string, string>) => (await buildNstackServiceDiscovery({
+      config: runtimeConfig(), env, now: () => new Date('2026-10-19T00:00:00.000Z'), fetchImpl: (async () => new Response('ok')) as typeof fetch,
+    })).services.find((service) => service.id === 'tower')!;
+    expect((await tower({})).capabilities).not.toContain('app-data.v5');
+    expect((await tower({ NSTACK_APP_DATA_RUNTIME_URL: '  ' })).capabilities).not.toContain('app-data.v5');
+    expect((await tower({ NSTACK_APP_DATA_RUNTIME_URL: 'postgres://runtime@db/app' })).capabilities).toContain('app-data.v5');
+  });
+
   test('advertises only an explicit safe Autopilot HTTPS origin without claiming health', async () => {
     const runtime = runtimeConfig();
     runtime.nstack.autopilotPublicOrigin = 'https://autopilot.example.test';
