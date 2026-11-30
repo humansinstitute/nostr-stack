@@ -41,6 +41,10 @@ export class GenericFamilyUnavailableError extends Error {
   }
 }
 
+/** A revoked or missing grant must read as "authority unavailable" (503), never as an internal error or a reason to go typed. */
+const privilegeError = (error: unknown) => ['42501', '42P01', '3F000'].includes((error as { code?: string })?.code ?? '');
+export const mapPrivilege = (error: unknown): unknown => (privilegeError(error) ? new GenericFamilyUnavailableError('platform_role_privilege') : error);
+
 const WRITE_ROW = 'nstack_app.write_row(uuid,text,text,text,jsonb,bigint,uuid,uuid,boolean)';
 
 /** What the adapter relies on. A manifest that does not declare exactly this cannot be the family's authority. */
@@ -73,7 +77,11 @@ export async function resolveGenericFamilyAuthority(sql: Sql, workspaceId: strin
     SELECT app_npub, logical_table, manifest_version, manifest_checksum FROM flightdeck_pg_family_authority
     WHERE workspace_id = ${workspaceId} AND family = ${family}`;
   if (!record) return null;
-  return verifyAuthority(sql, workspaceId, family, record);
+  try {
+    return await verifyAuthority(sql, workspaceId, family, record);
+  } catch (error) {
+    throw mapPrivilege(error);
+  }
 }
 
 async function verifyAuthority(sql: Sql, workspaceId: string, family: GenericFamily, record: { app_npub: string; logical_table: string; manifest_version: number; manifest_checksum: string }): Promise<GenericFamilyAuthority> {
@@ -142,18 +150,19 @@ export function genericViewStateSource(sql: Sql, authority: GenericFamilyAuthori
   )`;
 }
 
-async function readRow(sql: Sql, authority: GenericFamilyAuthority, actorId: string, resourceType: string, resourceId: string, lock: boolean): Promise<GenericRow | undefined> {
-  const [row] = lock
-    ? await sql<GenericRow[]>`SELECT * FROM ${sql(authority.qualified)} WHERE workspace_id = ${authority.workspaceId} AND created_by_actor_id = ${actorId}
-        AND resource_type = ${resourceType} AND resource_id = ${resourceId} AND deleted_at IS NULL FOR UPDATE`
-    : await sql<GenericRow[]>`SELECT * FROM ${sql(authority.qualified)} WHERE workspace_id = ${authority.workspaceId} AND created_by_actor_id = ${actorId}
-        AND resource_type = ${resourceType} AND resource_id = ${resourceId} AND deleted_at IS NULL`;
-  return row;
+async function readRow(sql: Sql, authority: GenericFamilyAuthority, actorId: string, resourceType: string, resourceId: string): Promise<GenericRow | undefined> {
+  try {
+    const [row] = await sql<GenericRow[]>`SELECT * FROM ${sql(authority.qualified)} WHERE workspace_id = ${authority.workspaceId} AND created_by_actor_id = ${actorId}
+      AND resource_type = ${resourceType} AND resource_id = ${resourceId} AND deleted_at IS NULL`;
+    return row;
+  } catch (error) {
+    throw mapPrivilege(error);
+  }
 }
 
 /** The viewer's stored watermark, or null when they have no row (the same "unknown" the typed read returned). */
 export async function readGenericViewedVersion(sql: Sql, authority: GenericFamilyAuthority, actorId: string, resourceType: string, resourceId: string): Promise<number | null> {
-  const row = await readRow(sql, authority, actorId, resourceType, resourceId, false);
+  const row = await readRow(sql, authority, actorId, resourceType, resourceId);
   return row ? Number(row.viewed_activity_version) : null;
 }
 
@@ -179,7 +188,15 @@ async function guarded<T>(sql: Sql, fn: (sql: Sql) => Promise<T>): Promise<T> {
   return typeof tx.savepoint === 'function' ? tx.savepoint((sp) => fn(sp)) : fn(sql);
 }
 
-/** Monotonic, idempotent watermark write in the caller's transaction; the same rule the typed path applied with GREATEST. */
+/** A concurrent writer won the row: a lost insert (unique) or a lost compare-and-swap. Retried from a fresh read. */
+const lostRace = (error: unknown) => (error as { code?: string }).code === '23505' || /app_data_cas_conflict/.test(String((error as Error)?.message));
+const ATTEMPTS = 4;
+
+/**
+ * Monotonic, idempotent watermark write in the caller's transaction; the same rule the typed path applied with GREATEST.
+ * The platform connection needs only SELECT on the compiled table, so no row lock is taken: the engine's compare-and-swap
+ * is the arbiter, and a lost race is retried from a fresh read inside a savepoint so it cannot abort the caller.
+ */
 export async function markGenericViewed(
   sql: Sql, authority: GenericFamilyAuthority,
   input: { actorId: string; resource: ViewStateResource; viewedActivityVersion: number },
@@ -187,37 +204,48 @@ export async function markGenericViewed(
   const { actorId, resource, viewedActivityVersion } = input;
   const ws = authority.workspaceId;
   await sql`SELECT pg_advisory_xact_lock(hashtextextended(${`generic-view-state:${ws}:${actorId}:${resource.resource_type}:${resource.resource_id}`}, 0))`;
-  let current = await readRow(sql, authority, actorId, resource.resource_type, resource.resource_id, true);
-  if (current && Number(current.viewed_activity_version) >= viewedActivityVersion) return { state: toRecord(ws, current), changed: false };
-  const now = new Date().toISOString();
-  if (!current) {
-    const data: GenericRow = {
-      id: viewStateRowId(resource.resource_type, resource.resource_id), workspace_id: ws, container_id: null, row_version: '1',
-      created_at: now, created_by_actor_id: actorId, updated_at: now, updated_by_actor_id: actorId, deleted_at: null,
-      resource_type: resource.resource_type, resource_id: resource.resource_id, scope_id: resource.scope_id, channel_id: resource.channel_id,
-      viewed_activity_version: String(viewedActivityVersion),
-    };
-    remainingColumns(authority.definition, data);
+  for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
+    const current = await readRow(sql, authority, actorId, resource.resource_type, resource.resource_id);
+    if (current && Number(current.viewed_activity_version) >= viewedActivityVersion) return { state: toRecord(ws, current), changed: false };
+    const now = new Date().toISOString();
     try {
-      const row = await guarded(sql, (s) => writeRow(s, authority, data.id, data, '0', actorId));
+      const row = await guarded(sql, (s) => {
+        if (current) {
+          return writeRow(s, authority, current.id, {
+            row_version: String(BigInt(current.row_version) + 1n), viewed_activity_version: String(viewedActivityVersion),
+            scope_id: resource.scope_id, channel_id: resource.channel_id, updated_at: now, updated_by_actor_id: actorId, deleted_at: null,
+          }, String(current.row_version), actorId);
+        }
+        const data: GenericRow = {
+          id: viewStateRowId(resource.resource_type, resource.resource_id), workspace_id: ws, container_id: null, row_version: '1',
+          created_at: now, created_by_actor_id: actorId, updated_at: now, updated_by_actor_id: actorId, deleted_at: null,
+          resource_type: resource.resource_type, resource_id: resource.resource_id, scope_id: resource.scope_id, channel_id: resource.channel_id,
+          viewed_activity_version: String(viewedActivityVersion),
+        };
+        remainingColumns(authority.definition, data);
+        return writeRow(s, authority, data.id, data, '0', actorId);
+      });
       return { state: toRecord(ws, row), changed: true };
     } catch (error) {
-      // A native client inserted the same natural key between our read and write: continue as an update.
-      if ((error as { code?: string }).code !== '23505') throw error;
-      current = await readRow(sql, authority, actorId, resource.resource_type, resource.resource_id, true);
-      if (!current) throw error;
-      if (Number(current.viewed_activity_version) >= viewedActivityVersion) return { state: toRecord(ws, current), changed: false };
+      if (!lostRace(error)) throw mapPrivilege(error);
     }
   }
-  const row = await writeRow(sql, authority, current!.id, {
-    row_version: String(BigInt(current!.row_version) + 1n), viewed_activity_version: String(viewedActivityVersion),
-    scope_id: resource.scope_id, channel_id: resource.channel_id, updated_at: now, updated_by_actor_id: actorId, deleted_at: null,
-  }, String(current!.row_version), actorId);
-  return { state: toRecord(ws, row), changed: true };
+  throw new GenericFamilyUnavailableError('write_contention');
 }
 
 /** First-request baseline: every visible resource without a row is stored as viewed at its current activity version. */
 export async function baselineGenericViewStates(
+  sql: Sql, authority: GenericFamilyAuthority,
+  input: { actorId: string; resources: Array<ViewStateResource & { activity_version: number | string }> },
+): Promise<number> {
+  try {
+    return await baselineRows(sql, authority, input);
+  } catch (error) {
+    throw mapPrivilege(error);
+  }
+}
+
+async function baselineRows(
   sql: Sql, authority: GenericFamilyAuthority,
   input: { actorId: string; resources: Array<ViewStateResource & { activity_version: number | string }> },
 ): Promise<number> {
@@ -253,18 +281,29 @@ export async function relocateGenericViewStates(
 ): Promise<number> {
   const authority = await resolveGenericFamilyAuthority(sql, input.workspaceId);
   if (!authority) return 0;
-  const rows = await sql<{ id: string; created_by_actor_id: string; row_version: string }[]>`
-    SELECT id, created_by_actor_id, row_version::text AS row_version FROM ${sql(authority.qualified)}
+  const rows = await sql<{ id: string; created_by_actor_id: string }[]>`
+    SELECT id, created_by_actor_id FROM ${sql(authority.qualified)}
     WHERE workspace_id = ${input.workspaceId} AND resource_type = ${input.resourceType} AND resource_id = ${input.resourceId} AND deleted_at IS NULL
       AND (scope_id IS DISTINCT FROM ${input.scopeId} OR channel_id IS DISTINCT FROM ${input.channelId})
-    ORDER BY created_by_actor_id FOR UPDATE`;
-  const now = new Date().toISOString();
+    ORDER BY created_by_actor_id`.catch((error) => { throw mapPrivilege(error); });
+  let moved = 0;
   for (const row of rows) {
-    await writeRow(sql, authority, row.id, {
-      row_version: String(BigInt(row.row_version) + 1n), scope_id: input.scopeId, channel_id: input.channelId, updated_at: now, updated_by_actor_id: input.actorId,
-    }, row.row_version, row.created_by_actor_id);
+    for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
+      const [fresh] = await sql<{ row_version: string; scope_id: string; channel_id: string }[]>`
+        SELECT row_version::text AS row_version, scope_id, channel_id FROM ${sql(authority.qualified)} WHERE workspace_id = ${input.workspaceId} AND id = ${row.id} AND created_by_actor_id = ${row.created_by_actor_id}`;
+      if (!fresh || (fresh.scope_id === input.scopeId && fresh.channel_id === input.channelId)) break;
+      try {
+        await guarded(sql, (s) => writeRow(s, authority, row.id, {
+          row_version: String(BigInt(fresh.row_version) + 1n), scope_id: input.scopeId, channel_id: input.channelId, updated_at: new Date().toISOString(), updated_by_actor_id: input.actorId,
+        }, fresh.row_version, row.created_by_actor_id));
+        moved++;
+        break;
+      } catch (error) {
+        if (!lostRace(error) || attempt === ATTEMPTS - 1) throw mapPrivilege(error);
+      }
+    }
   }
-  return rows.length;
+  return moved;
 }
 
 /** Marks a viewer's unread inbox items read when the App Data watermark already covers them (writers with no trigger to fire). */
@@ -307,6 +346,13 @@ export type ActivationInput = {
   /** Checksum of the approved manifest the operator reviewed (the release artefact's `checksum`). */
   expectedManifestChecksum: string;
   activatedBy: string;
+  /**
+   * Rows the operator expects the release import to have placed in this workspace (the source/typed count from the copy or
+   * migration report). Required and never inferred: an empty typed table is not evidence that nothing needed importing.
+   */
+  expectedImportedRows: number;
+  /** After parity is proven, delete the retained typed rows in the same transaction instead of keeping them inert. */
+  retireTypedRows?: boolean;
   /** Record a rollout baseline for every viewer that already holds App Data rows but has none, so the first request cannot re-baseline them. */
   seedMissingRollouts?: boolean;
   /** Run every check and step, report, then roll the transaction back. */
@@ -315,7 +361,7 @@ export type ActivationInput = {
 
 export type ActivationReport = {
   workspace_id: string; family: GenericFamily; app_npub: string; manifest_version: number; manifest_checksum: string;
-  already_active: boolean; generic_rows: number; typed_rows: number; typed_rows_covered: number; viewers_without_rollout: number; rollouts_seeded: number; typed_sync_rows_retired: number; dry_run: boolean;
+  already_active: boolean; generic_rows: number; typed_rows: number; typed_rows_covered: number; viewers_without_rollout: number; rollouts_seeded: number; typed_sync_rows_retired: number; import_ledger_rows: number; import_migrations: string[]; typed_rows_retired: number; dry_run: boolean;
 };
 
 /**
@@ -366,6 +412,15 @@ async function activateInTransaction(sql: Sql, input: ActivationInput): Promise<
           SELECT 1 FROM ${tx(authority.qualified)} g WHERE g.workspace_id = t.workspace_id AND g.created_by_actor_id = t.viewer_actor_id
             AND g.resource_type = t.resource_type AND g.resource_id = t.resource_id AND g.deleted_at IS NULL AND g.viewed_activity_version >= t.viewed_activity_version)) AS covered`;
     if (counts!.covered !== counts!.typed) throw new GenericFamilyActivationError('typed_rows_not_imported', { typed: counts!.typed, covered: counts!.covered });
+    // Parity against the release-import ledger: the operator's expected count must equal the ledger, and every ledgered key must
+    // still be a live App Data row. Typed emptiness (a copy that excluded the family) is never accepted as proof of anything.
+    if (!Number.isSafeInteger(input.expectedImportedRows) || input.expectedImportedRows < 0) throw new GenericFamilyActivationError('expected_imported_rows_required');
+    const [ledger] = await tx<{ n: number; missing: number; migrations: string[] | null }[]>`
+      SELECT count(*)::int AS n,
+        count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM ${tx(authority.qualified)} g WHERE g.workspace_id = i.workspace_id AND (g.created_by_actor_id::text || '/' || g.id::text) = i.row_key))::int AS missing,
+        array_agg(DISTINCT i.migration_id::text) AS migrations
+      FROM nstack_app.imports i WHERE i.workspace_id = ${input.workspaceId} AND i.app_npub = ${input.appNpub} AND i.logical_table = ${spec.logicalTable}`;
+    if (ledger!.n !== input.expectedImportedRows || ledger!.missing !== 0) throw new GenericFamilyActivationError('import_ledger_mismatch', { expected: input.expectedImportedRows, ledger: ledger!.n, ledgered_rows_missing: ledger!.missing });
     const [rollouts] = await tx<{ missing: number }[]>`
       SELECT count(DISTINCT g.created_by_actor_id)::int AS missing FROM ${tx(authority.qualified)} g
       WHERE g.workspace_id = ${input.workspaceId} AND g.deleted_at IS NULL AND NOT EXISTS (
@@ -384,6 +439,10 @@ async function activateInTransaction(sql: Sql, input: ActivationInput): Promise<
     const typedSync = await tx<{ row: Record<string, unknown> }[]>`
       SELECT row FROM flightdeck_pg_record_current WHERE workspace_id = ${input.workspaceId} AND family = ${family} AND app_npub IS NULL ORDER BY id`;
     for (const entry of typedSync) await tx`SELECT flightdeck_pg_record_emit(${input.workspaceId}::uuid, ${family}, ${tx.json(entry.row as never)}::jsonb, 'delete')`;
+    let typedRetired = 0;
+    if (input.retireTypedRows) {
+      typedRetired = (await tx`DELETE FROM flightdeck_pg_resource_view_states WHERE workspace_id = ${input.workspaceId} RETURNING 1`).length;
+    }
     if (!existing) {
       await tx`
         INSERT INTO flightdeck_pg_family_authority (workspace_id, family, app_npub, logical_table, manifest_version, manifest_checksum, activated_by)
@@ -392,7 +451,7 @@ async function activateInTransaction(sql: Sql, input: ActivationInput): Promise<
     const report: ActivationReport = {
       workspace_id: input.workspaceId, family, app_npub: input.appNpub, manifest_version: approved.version, manifest_checksum: approved.checksum,
       already_active: !!existing, generic_rows: counts!.generic, typed_rows: counts!.typed, typed_rows_covered: counts!.covered,
-      viewers_without_rollout: rollouts!.missing - seeded, rollouts_seeded: seeded, typed_sync_rows_retired: typedSync.length, dry_run: input.dryRun === true,
+      viewers_without_rollout: rollouts!.missing - seeded, rollouts_seeded: seeded, typed_sync_rows_retired: typedSync.length, import_ledger_rows: ledger!.n, import_migrations: ledger!.migrations ?? [], typed_rows_retired: typedRetired, dry_run: input.dryRun === true,
     };
     if (input.dryRun) throw new DryRunRollback(report);
     return report;

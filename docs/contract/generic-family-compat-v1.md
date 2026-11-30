@@ -60,39 +60,80 @@ Once the record exists the typed table is inert history:
 - Writers that are neither the engine nor the adapter cannot write the compiled table: the engine
   guard requires the engine's owner role, and the restricted runtime role has `SELECT` only.
 
+## Legacy connection privileges (least privilege, no owner impersonation)
+
+The adapter runs on the platform connection inside the request transaction. It needs **no superuser,
+no `BYPASSRLS` and no membership in the engine roles**, only these exact grants, issued once by
+a role that may grant them (the engine owner or a superuser) to the platform role `<legacy>`:
+
+```sql
+GRANT SELECT ON flightdeck_pg_family_authority TO <legacy>;
+GRANT USAGE ON SCHEMA nstack_app, <app_schema> TO <legacy>;
+GRANT SELECT ON nstack_app.bindings, nstack_app.manifests TO <legacy>;          -- activation also reads nstack_app.imports
+GRANT SELECT ON <app_schema>.resource_view_states TO <legacy>;
+GRANT EXECUTE ON FUNCTION nstack_app.write_row(uuid,text,text,text,jsonb,bigint,uuid,uuid,boolean) TO <legacy>;
+```
+
+`write_row` is the engine's own SECURITY DEFINER writer, so the guard still sees the engine owner;
+the platform role cannot `INSERT/UPDATE/DELETE` the compiled table, cannot call any other engine
+function (`save_receipt`, `lock_authority`, …) and no session flag authorizes a write. No row lock is
+taken (that would need `UPDATE`): the engine's compare-and-swap arbitrates and a lost race
+(unique violation or CAS conflict) is retried from a fresh read inside a savepoint. The test suite
+runs the adapter under such a role and proves the refusals.
+
 ## Activation (operator, one transaction, one-way)
 
 Order:
 
-1. Install and approve the app's release manifest (`registration`, `manifest`, `manifest/approve`).
-   The release manifest checksum is the digest NStack reports from `/capabilities`
-   (`2aa33c75…fe91` for the pinned Ambulando v5.2 release).
-2. Import typed rows with provenance through `importRows` (release operation). A copy that left the
-   family out of the typed copy (`excludeTables`) imports nothing here and activates over an
-   empty typed table.
-3. `NSTACK_FAMILY_ACTIVATION_URL=… bun scripts/generic-family-activate.ts --workspace <uuid> --app-npub <npub> --manifest-checksum <sha256> --activated-by <who> [--dry-run] [--seed-missing-rollouts]`
-   run in the service's environment against the platform (legacy) connection. It locks the typed
-   table briefly, verifies manifest and binding, requires the legacy role to hold `SELECT` on the
-   compiled table and `EXECUTE` on `nstack_app.write_row`, requires every typed row to be covered
-   by an equal-or-newer App Data watermark (`typed_rows_not_imported` otherwise), retires typed
-   sync rows, then records authority (arming the fence). `--dry-run` reports and rolls back.
-4. Only then may clients use the generic path. Native clients keep routing from `/capabilities`
-   and must never switch back to typed writes on an error.
+1. Install and approve the app's release manifest (`registration`, `manifest`, `manifest/approve`)
+   on an engine that includes the actor-key unique fix. The release manifest checksum is the digest
+   NStack reports from `/capabilities` (`2aa33c75…fe91` for the pinned Ambulando v5.2 release).
+2. Import the typed rows with provenance through `importRows` (release operation, owner connection).
+3. `NSTACK_FAMILY_ACTIVATION_URL=… bun scripts/generic-family-activate.ts --workspace <uuid> --app-npub <npub> --manifest-checksum <sha256> --expect-imported-rows <n> --activated-by <who> [--dry-run] [--retire-typed-rows] [--seed-missing-rollouts]`
+   (run in the service's environment against the platform connection) in one transaction:
+   - verifies the manifest checksum, binding and manifest shape, and the grants above;
+   - **parity**: `--expect-imported-rows` is required and must equal the `nstack_app.imports` ledger
+     for this workspace/table, every ledgered key must still be a live row, and every typed row must be
+     covered by an equal-or-newer App Data watermark. A copy that *excluded* the family leaves the
+     typed table empty; that is **not** accepted as proof. State the source count (or `0` for a family
+     that truly had no rows) and the ledger must agree;
+   - retires typed sync rows; with `--retire-typed-rows` also deletes the typed rows, atomically and
+     only after parity (otherwise they are kept as inert audit history);
+   - records authority, which arms the fence. `--dry-run` runs everything and rolls back.
+4. Only then may clients use the generic path. Native clients keep routing from `/capabilities` and
+   must never switch back to typed writes on an error.
 
 Re-running with the same arguments reports `already_active`. There is no deactivation: reverting
 means a reviewed export of the App Data rows back to the typed table.
+
+## Installer and restart safety
+
+`ensureRuntimeSchema` and the bootstrap SQL only `CREATE ... IF NOT EXISTS`/`CREATE OR REPLACE` the
+authority table, fence function and trigger and never write or delete authority rows. A test re-runs
+the whole bootstrap and `ensureRuntimeSchema` on an activated workspace and asserts the authority
+row, the armed fence, typed-sync silence and every typed and App Data row are unchanged.
+
+## Derived notification state: convergence bound
+
+Typed-originated marks mark the covered inbox items read in the same transaction (the shared
+`flightdeck_pg_notification_subject_viewed`). A watermark written through the v5 routes fires no
+platform trigger, so it is folded in by `sweepRecipient`, which runs before every inbox read: list,
+changes, item read, counts, patch/bulk mutation and alert delivery for that recipient. The bound is
+therefore "no later than the recipient's next inbox read or alert dispatch"; between the native write
+and that read the item still shows unread. Born-read decisions for newly projected items read the App
+Data watermark directly. Tests cover both paths.
 
 ## Known limits
 
 - Writes that arrive through the v5 routes emit no typed outbox event, so a **typed** client on
   another device converges on its next list rather than by SSE. Adapter-originated writes still
   emit the existing `flightdeck_pg.resource_view_state.updated` event.
+- The convergence bound above is a lag, not a guarantee of immediacy, for native-originated marks.
 - Baselining a new viewer writes one App Data row per visible resource in the request transaction
   (500 rows per statement). First request for a viewer of a very large workspace is slower than the
   typed bulk insert.
-- The legacy platform connection must be able to read the compiled table and execute
-  `nstack_app.write_row`. This holds for the existing privileged connection; a least-privilege
-  platform role needs an explicit grant (activation refuses with `legacy_role_lacks_privilege`).
+- The platform role must hold the exact grants listed above; activation refuses with
+  `legacy_role_lacks_privilege`, and if the grants are later revoked the family reads as unavailable (503, reason `platform_role_privilege`).
 - `flightdeck_pg_family_authority` is a destination-owned operational record. It must not be copied
   between workspaces (workspace copy policy: exclude).
 - Engine fix required by this family: an actor-keyed table whose `unique` list already names

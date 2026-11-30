@@ -9,7 +9,7 @@ const flags = new Set<string>();
 for (let i = 2; i < process.argv.length; i++) {
   const a = process.argv[i]!;
   if (!a.startsWith('--')) throw new Error(`unexpected argument ${a}`);
-  if (['--dry-run', '--seed-missing-rollouts'].includes(a)) flags.add(a);
+  if (['--dry-run', '--seed-missing-rollouts', '--retire-typed-rows'].includes(a)) flags.add(a);
   else args.set(a, process.argv[++i] ?? '');
 }
 const need = (name: string) => { const v = args.get(name); if (!v) throw new Error(`${name} is required`); return v; };
@@ -19,7 +19,7 @@ const sql = postgres(url, { max: 1, onnotice: () => {} });
 try {
   const report = await activateGenericFamily(sql as never, {
     workspaceId: need('--workspace'), appNpub: need('--app-npub'), expectedManifestChecksum: need('--manifest-checksum'),
-    activatedBy: need('--activated-by'), family, dryRun: flags.has('--dry-run'), seedMissingRollouts: flags.has('--seed-missing-rollouts'),
+    activatedBy: need('--activated-by'), family, expectedImportedRows: Number(need('--expect-imported-rows')), retireTypedRows: flags.has('--retire-typed-rows'), dryRun: flags.has('--dry-run'), seedMissingRollouts: flags.has('--seed-missing-rollouts'),
   });
   console.log(JSON.stringify(report, null, 2));
 } finally { await sql.end(); }

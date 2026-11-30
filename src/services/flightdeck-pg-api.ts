@@ -7,6 +7,7 @@ import { inboxApiEnabled } from './notification-core';
 import {
   baselineGenericViewStates,
   genericViewStateSource,
+  mapPrivilege,
   markGenericViewed,
   notifySubjectViewed,
   relocateGenericViewStates,
@@ -8483,7 +8484,7 @@ export async function listVisibleFlightDeckPgResourceViewStates(
         AND (${input.after?.resourceType ?? null}::text IS NULL OR (v.resource_type, v.resource_id) > (${input.after?.resourceType ?? null}::text, ${input.after?.resourceId ?? null}::uuid))
       ORDER BY v.resource_type ASC, v.resource_id ASC
       LIMIT ${input.limit}
-    `;
+    `.catch((error) => { throw authority ? mapPrivilege(error) : error; });
     return { states, baselineCreated };
   };
   if (sql !== getDb()) return run(sql);
