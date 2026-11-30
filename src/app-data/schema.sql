@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS nstack_app.bindings (
  PRIMARY KEY(workspace_id,app_npub,logical_table), UNIQUE(schema_name,physical_table)
 );
 -- Additive: existing bindings keep global keys and are never reinterpreted.
+ALTER TABLE nstack_app.bindings ADD COLUMN IF NOT EXISTS bumps_access boolean NOT NULL DEFAULT false;
 ALTER TABLE nstack_app.bindings ADD COLUMN IF NOT EXISTS key_scope text NOT NULL DEFAULT 'global' CHECK(key_scope IN ('global','actor'));
 CREATE TABLE IF NOT EXISTS nstack_app.receipts (
  workspace_id uuid NOT NULL, app_npub text NOT NULL, actor_id uuid NOT NULL, client_mutation_id text NOT NULL,
@@ -79,6 +80,7 @@ DECLARE b nstack_app.bindings; r jsonb; p bigint; f text; acl jsonb; op text; k 
  op:=CASE WHEN NEW.deleted_at IS NOT NULL THEN 'delete' ELSE 'upsert' END;
  INSERT INTO public.flightdeck_pg_record_clock(workspace_id) VALUES(b.workspace_id) ON CONFLICT DO NOTHING;
  UPDATE public.flightdeck_pg_record_clock SET position=position+1 WHERE workspace_id=b.workspace_id RETURNING position INTO p;
+ IF b.bumps_access THEN UPDATE public.flightdeck_pg_record_clock SET access_revision=access_revision+1 WHERE workspace_id=b.workspace_id; END IF;
  INSERT INTO public.flightdeck_pg_record_journal(workspace_id,position,family,id,operation,row,app_npub,logical_table,canonical_key,acl_context)
  VALUES(b.workspace_id,p,f,k,op,r,b.app_npub,b.logical_table,ck,acl);
  IF op='delete' THEN DELETE FROM public.flightdeck_pg_record_current WHERE workspace_id=b.workspace_id AND family=f AND id=k;

@@ -2,7 +2,7 @@ import { nip19 } from 'nostr-tools';
 import { randomUUID } from 'crypto';
 import { authorizeFlightDeckPgOperation } from '../services/flightdeck-pg-authorization';
 import { connection,verifyRole,type Db } from './connections';
-import { additive,checks,columnSql,digest,fail,fields,ident,literal,validateManifest,value,type Manifest,type Table } from './manifest';
+import { additive,checks,columnSql,delegations,digest,fail,fields,ident,literal,validateManifest,value,type Manifest,type Table } from './manifest';
 export type Context={workspace:string;app:string;actor:string};
 const aclTables='flightdeck_pg_workspaces,flightdeck_pg_actors,flightdeck_pg_workspace_memberships,flightdeck_pg_channels,flightdeck_pg_scopes,flightdeck_pg_permission_grants,flightdeck_pg_group_memberships,flightdeck_pg_group_edges,workspace_apps';
 export async function transaction<T>(ctx:Context,ddl:boolean,fn:(sql:Db,w:any,actor:any)=>Promise<T>):Promise<T> {
@@ -125,6 +125,8 @@ export async function approve(ctx:Context,input:any) {
    const scope=t.policy.mode==='container'?'container_id':'created_by_actor_id';
    await sql.unsafe(`ALTER TABLE ${s}.${ident(name)} ADD FOREIGN KEY (${fk.columns.map(ident).join(',')},workspace_id,${scope}) REFERENCES ${s}.${ident(fk.table)}(${fk.references.map(ident).join(',')},workspace_id,${scope}) ON DELETE RESTRICT`);
   }
+  // Grants tables advance access_revision on every write, so sync clients discard rows whose authority changed.
+  for(const o of Object.values(m.tables)) if(o.policy.grants) await sql`UPDATE nstack_app.bindings SET bumps_access=true WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND logical_table=${o.policy.grants.table}`;
   await sql`UPDATE nstack_app.manifests SET approved=true WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND version=${next.version}`;
   return {manifest_version:next.version,checksum:next.checksum,approved:true};
  });
@@ -133,17 +135,26 @@ export async function approve(ctx:Context,input:any) {
 const tie=(t:Table)=>t.key_scope==='actor'?['id','created_by_actor_id']:['id'];
 const tieSql=(t:Table,index:string[])=>tie(t).filter(c=>!index.includes(c)).map(c=>','+c).join('');
 function table(m:Manifest,name:string):Table {ident(name);if(!Object.hasOwn(m.tables,name)) fail('unavailable',404);return m.tables[name];}
-/** Existing owner-to-actor delegation registered for the declared source; never granted or edited here. */
-async function delegated(sql:Db,ctx:Context,actorId:string,owner:string,access:'read'|'write') {
- if(!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(owner)) return false;
- const [r]=await sql`SELECT 1 FROM flightdeck_pg_daily_scope_agent_access WHERE workspace_id=${ctx.workspace} AND owner_actor_id=${owner} AND agent_actor_id=${actorId} AND can_read AND (${access}='read' OR can_write) AND revoked_at IS NULL`;
- return !!r;
+/** Owners whose records `actorId` may reach under the table's declared authority. Never granted or edited here:
+ * either a named legacy platform adapter, or live rows of an owner_only grants table in the same namespace
+ * (the grantor is the row's creator, so delegates cannot re-delegate and revoked/tombstoned rows deny). */
+async function delegators(sql:Db,ctx:Context,t:Table,actorId:string,access:'read'|'write',owner?:string):Promise<string[]> {
+ if(owner!==undefined&&!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(owner)) return [];
+ const p=t.policy;
+ if(p.delegation) {
+  const rows=await sql.unsafe(`SELECT owner_actor_id::text AS owner FROM ${delegations[p.delegation]} WHERE workspace_id=$1 AND agent_actor_id=$2::uuid AND can_read AND ($3='read' OR can_write) AND revoked_at IS NULL${owner?' AND owner_actor_id=$4::uuid':''} ORDER BY 1 LIMIT 1001`,owner?[ctx.workspace,actorId,access,owner]:[ctx.workspace,actorId,access]);
+  return rows.map(r=>r.owner);
+ }
+ const g=p.grants!,q=await location(sql,{workspace_id:ctx.workspace,app_npub:ctx.app},g.table);
+ const need=[g.read_column&&ident(g.read_column),access==='write'?(g.write_column?ident(g.write_column):'false'):undefined].filter(Boolean);
+ const rows=await sql.unsafe(`SELECT DISTINCT created_by_actor_id::text AS owner FROM ${q} WHERE workspace_id=$1 AND ${ident(g.grantee_column)}=$2::uuid AND deleted_at IS NULL${need.map(c=>' AND '+c).join('')}${owner?' AND created_by_actor_id=$3::uuid':''} ORDER BY 1 LIMIT 1001`,owner?[ctx.workspace,actorId,owner]:[ctx.workspace,actorId]);
+ return rows.map(r=>r.owner);
 }
 async function rowAllowed(sql:Db,ctx:Context,w:any,actor:any,t:Table,m:Manifest,row:any,op='read') {
  if(t.policy.mode==='owner_only') return row.created_by_actor_id===actor.id;
  if(t.policy.mode==='owner_or_grant') {
   const owner=row[t.policy.owner_column!];
-  return typeof owner==='string'&&(owner===actor.id||await delegated(sql,ctx,actor.id,owner,op==='read'?'read':'write'));
+  return typeof owner==='string'&&(owner===actor.id||(await delegators(sql,ctx,t,actor.id,op==='read'?'read':'write',owner)).length>0);
  }
  const own=row.created_by_actor_id===actor.id;
  const verb=t.policy[op==='read'?'read':op==='insert'?'insert':`${op}_${own?'own':'any'}` as keyof Table['policy']];
@@ -225,6 +236,8 @@ async function apply(sql:Db,ctx:Context,w:any,actor:any,r:any,op:Op) {
  const data=input.data??{};fields(data,Object.keys(t.columns).filter(c=>c!=='id'&&!t.columns[c].server));
  if(kind==='delete'&&Object.keys(data).length) fail('delete_data_forbidden');
  for(const [c,v] of Object.entries(data)) {value(t.columns[c],v);if(current&&t.columns[c].immutable&&digest(current[c])!==digest(v)) fail('immutable_column');}
+ // A grantor cannot grant themselves access: grants must name another actor.
+ if(kind!=='delete') for(const o of Object.values(r.manifest.tables)) if(o.policy.grants?.table===name&&data[o.policy.grants.grantee_column]===actor.id) fail('self_grant',422);
  const now=new Date().toISOString();
  const d:any={...data,row_version:String(BigInt(input.expected_row_version)+1n),deleted_at:kind==='delete'?now:null};
  if(kind!=='delete') Object.assign(d,rules(t,current,data,kind,now));
@@ -309,9 +322,9 @@ type Visibility=(ref:(column:string)=>string,bind:(value:any)=>string)=>string;
 async function visibility(sql:Db,ctx:Context,w:any,actor:any,t:Table,m:Manifest):Promise<Visibility> {
  if(t.policy.mode==='owner_only') return (ref,bind)=>`${ref('created_by_actor_id')}=${bind(actor.id)}::uuid`;
  if(t.policy.mode==='owner_or_grant') {
-  const owners=await sql`SELECT owner_actor_id FROM flightdeck_pg_daily_scope_agent_access WHERE workspace_id=${ctx.workspace} AND agent_actor_id=${actor.id} AND can_read AND revoked_at IS NULL ORDER BY owner_actor_id LIMIT 1001`;
+  const owners=await delegators(sql,ctx,t,actor.id,'read');
   if(owners.length>1000) fail('scope_query_limit',413);
-  const allowed=[actor.id,...owners.map(o=>o.owner_actor_id)];
+  const allowed=[actor.id,...owners];
   return (ref,bind)=>`${ref(t.policy.owner_column!)}=ANY(${bind(allowed)}::uuid[])`;
  }
  const channels=await sql`SELECT id FROM flightdeck_pg_channels WHERE workspace_id=${ctx.workspace} ORDER BY id LIMIT 1001`;

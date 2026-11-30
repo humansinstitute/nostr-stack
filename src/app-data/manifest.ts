@@ -8,7 +8,7 @@ export function fields(value: any, keys: string[]) {
   if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(k=>!keys.includes(k))) fail('invalid_fields');
 }
 export type Column = {type:'uuid'|'text'|'int'|'bigint'|'bool'|'timestamptz'|'json';nullable?:boolean;default?:any;max_len?:number;enum?:string[];max_bytes?:number;schema?:any;immutable?:boolean;monotonic?:'increase'|'decrease';transitions?:Record<string,string[]>;initial?:string[];server?:'now'|'counter'};
-export type Table = {profile:'MR'|'IH';key_scope?:'global'|'actor';columns:Record<string,Column>;indexes:string[][];unique?:string[][];foreign_keys?:{columns:string[];table:string;references:string[];on_delete:'restrict'}[];policy:{mode:'owner_only'|'container'|'owner_or_grant';owner_column?:string;delegation?:string;read?:string;insert?:string;update_own?:string;update_any?:string;delete_own?:string;delete_any?:string}};
+export type Table = {profile:'MR'|'IH';key_scope?:'global'|'actor';columns:Record<string,Column>;indexes:string[][];unique?:string[][];foreign_keys?:{columns:string[];table:string;references:string[];on_delete:'restrict'}[];policy:{mode:'owner_only'|'container'|'owner_or_grant';owner_column?:string;delegation?:string;grants?:{table:string;grantee_column:string;read_column?:string;write_column?:string};read?:string;insert?:string;update_own?:string;update_any?:string;delete_own?:string;delete_any?:string}};
 export type Manifest = {version:number;app_slug:string;verbs:Record<string,string>;tables:Record<string,Table>};
 /** Existing channel-anchored registered permissions an app verb may alias, by class. Grant-management
  * (channel.manage/grant/grants.*) and every workspace/scope-anchored permission are deliberately absent. */
@@ -55,13 +55,23 @@ export function validateManifest(m:any): asserts m is Manifest {
     for(const index of [...t.indexes,...t.unique??[]]) {
       if(!Array.isArray(index)||index.length<1||index.length>8||new Set(index).size!==index.length||index.some(c=>!t.columns[c]&&!['container_id','created_by_actor_id'].includes(c))) fail('bad_index');
     }
-    fields(t.policy,['mode','owner_column','delegation','read','insert','update_own','update_any','delete_own','delete_any']);
+    fields(t.policy,['mode','owner_column','delegation','grants','read','insert','update_own','update_any','delete_own','delete_any']);
     if(!['owner_only','container','owner_or_grant'].includes(t.policy.mode)) fail('unsupported_policy');
-    if(t.policy.mode!=='owner_or_grant'&&(t.policy.owner_column!==undefined||t.policy.delegation!==undefined)) fail('bad_policy');
+    if(t.policy.mode!=='owner_or_grant'&&(t.policy.owner_column!==undefined||t.policy.delegation!==undefined||t.policy.grants!==undefined)) fail('bad_policy');
     if(t.policy.mode==='owner_or_grant') {
-      const o=t.columns[t.policy.owner_column as string];
-      // Delegation is read from an existing registered source; no verbs, grants or foreign keys are involved.
-      if(!o||o.type!=='uuid'||o.nullable||!o.immutable||!Object.hasOwn(delegations,t.policy.delegation as string)||t.key_scope==='actor'||t.foreign_keys?.length||Object.keys(t.policy).some(k=>!['mode','owner_column','delegation'].includes(k))||Object.values(m.tables).some(x=>x.foreign_keys?.some(fk=>fk.table===name))) fail('bad_owner_or_grant_policy');
+      const p=t.policy,o=t.columns[p.owner_column as string];
+      // Exactly one authority: a named legacy platform adapter, or an app-owned grants table in this namespace.
+      if(!o||o.type!=='uuid'||o.nullable||!o.immutable||(p.delegation===undefined)===(p.grants===undefined)||t.key_scope==='actor'||t.foreign_keys?.length||Object.keys(p).some(k=>!['mode','owner_column','delegation','grants'].includes(k))||Object.values(m.tables).some(x=>x.foreign_keys?.some(fk=>fk.table===name))) fail('bad_owner_or_grant_policy');
+      if(p.delegation!==undefined&&!Object.hasOwn(delegations,p.delegation)) fail('bad_owner_or_grant_policy');
+      if(p.grants!==undefined) {
+        fields(p.grants,['table','grantee_column','read_column','write_column']);
+        const g=m.tables[p.grants.table],col=(c?:string)=>c===undefined?undefined:g?.columns?.[c];
+        // Grants live in an owner_only table, so only the grantor (its creator) can issue or revoke them: delegates cannot re-delegate, and a self-grant is refused at write time.
+        if(!g||p.grants.table===name||g.profile!=='MR'||g.policy?.mode!=='owner_only'||g.foreign_keys?.length) fail('bad_grants_table');
+        const who=col(p.grants.grantee_column);
+        if(!who||who.type!=='uuid'||who.nullable||!who.immutable||(p.grants.read_column===undefined&&p.grants.write_column===undefined)) fail('bad_grants_table');
+        for(const c of [p.grants.read_column,p.grants.write_column]) if(c!==undefined&&(col(c)?.type!=='bool'||col(c)?.nullable)) fail('bad_grants_table');
+      }
     }
     if(t.policy.mode==='container') {
       if(!t.policy.read||!t.policy.insert) fail('policy_verbs_required');

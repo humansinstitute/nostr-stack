@@ -170,22 +170,36 @@ Actor predicates are not exposed by v5 yet.
 
 ### Personal delegated records (`owner_or_grant`)
 
-`policy: {mode:'owner_or_grant', owner_column, delegation}` (no verbs, null container). The
-owner column must be a non-null immutable uuid column holding the owner actor id.
-`delegation` names an entry of a closed engine registry of **existing** owner-to-actor
-delegation sources; currently `daily_scope` (`flightdeck_pg_daily_scope_agent_access`,
-the same table the Daily Scope routes use). An actor may read a row when it is the owner or
-holds a non-revoked delegation with `can_read`; insert/update/delete additionally need
-`can_write`, and an insert's owner column must name the caller or a delegating owner.
-Workspace-level `daily_note.*` grants, group membership or workspace roles confer nothing.
-`created_by_actor_id` keeps the writer (provenance), `updated_by_actor_id` the latest
-writer. Queries and sync resolve delegating owners into the SQL predicate. The installer
-attaches the platform `fd_record_reset` trigger to the delegation table so every
-delegation change advances `access_revision` (clients reset and discard delegated rows),
-and adds the table to the authority lock. Foreign keys to/from these tables and actor
-key scope are refused. This does not create, edit or revoke delegations; those remain on
-the Daily Scope routes. Note `unique` lists include tombstones, so applications that
-need re-creation of a deleted unique value should update rather than delete.
+`policy: {mode:'owner_or_grant', owner_column, <authority>}` (no verbs, null container). The
+owner column is a non-null immutable uuid column holding the owner actor id. Exactly one
+authority is declared. An actor may read a row when it is the owner or holds a live grant
+from that owner with read access; insert/update/delete need write access, and an insert's
+owner column must name the caller or a granting owner. `created_by_actor_id` keeps the
+writer (provenance) and `updated_by_actor_id` the latest writer. Queries and sync resolve
+granting owners into the SQL predicate. Foreign keys to/from these tables and actor key
+scope are refused. Unique lists include tombstones, so applications that need to
+re-create a deleted unique value should update rather than delete.
+
+**Generic, app-owned authority** `grants:{table,grantee_column,read_column?,write_column?}`:
+`table` is another table in the same manifest that must be `MR`, `owner_only` and free of
+foreign keys; `grantee_column` is a non-null immutable uuid column and the optional flags
+are non-null bool columns (at least one flag). A live (non-tombstoned) grants row whose
+**creator** is the owner and whose grantee is the caller authorizes access; with no
+`read_column` existence implies read, and write needs a true `write_column`. Because the
+grants table is owner-only, only a grantor can issue or revoke (tombstone) their own
+grants: delegates cannot re-delegate, a grant written by someone else never reaches the
+owner's data, and a self-grant is refused (`self_grant` 422). The engine marks grants
+tables `bumps_access`, so each write advances `access_revision` and sync clients reset and
+discard delegated rows. Grants rows are only visible to their grantor. Delegations are
+single-level and non-transitive, so no cycles exist.
+
+**Legacy compatibility adapter** `delegation:'daily_scope'` maps to the existing
+`flightdeck_pg_daily_scope_agent_access` rows (can_read/can_write, revoked_at) that the Daily
+Scope routes manage. It exists only so migrated Daily Scope data keeps its current authority
+during migration; it is a closed named registry, not a pattern for new workflows. The
+installer attaches the platform `fd_record_reset` trigger to that table (delegation changes
+advance `access_revision`) and adds it to the authority lock. The engine never creates,
+edits or revokes those delegations.
 
 ### Atomic batches and declarative column rules
 

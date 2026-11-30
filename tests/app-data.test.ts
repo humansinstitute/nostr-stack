@@ -481,5 +481,59 @@ describe('application permission aliases and actor-keyed rows',()=>{
   expect(await batch([row('e4','update','1',{parent_id:'missing'})])).toMatchObject({status:422,code:'foreign_key_unavailable'});
   const cleared=await batch([row('e4','update','1',{parent_id:null})]);expect(cleared.status).toBe(200);expect(cleared.results[0].row.parent_id).toBeNull();
  });
+
+ test('owner_or_grant with an app-owned grants table: grantor-only issuance, no re-delegation or self-grant, tombstone revocation resets sync',async()=>{
+  const [{manifest:active}]=await sql`SELECT manifest FROM nstack_app.manifests WHERE workspace_id=${w.id} AND app_npub=${npub('matrix')} AND approved ORDER BY version DESC LIMIT 1`;
+  const shares=()=>({profile:'MR',columns:{id:{type:'text',max_len:128},grantee_actor_id:{type:'uuid',immutable:true},can_read:{type:'bool'},can_write:{type:'bool'}},indexes:[],policy:{mode:'owner_only'}});
+  const entries=()=>({profile:'MR',columns:{id:{type:'text',max_len:128},owner_actor_id:{type:'uuid',immutable:true},body:{type:'text',max_len:256}},indexes:[['owner_actor_id']],policy:{mode:'owner_or_grant',owner_column:'owner_actor_id',grants:{table:'shares',grantee_column:'grantee_actor_id',read_column:'can_read',write_column:'can_write'}}});
+  const stage=(version:number,tables:any)=>request('matrix','manifest',{expected_manifest_version:version-1,manifest:{...structuredClone(active),version,tables:{...structuredClone(active.tables),...tables}}},'owner','PUT');
+  const v=active.version+1;
+  const mutate=(f:(s:any,e:any)=>void)=>{const s=shares(),e=entries();f(s,e);return {shares:s,entries:e};};
+  for(const f of [
+   (s:any,e:any)=>{s.policy={mode:'container',read:'matrix.task_read',insert:'matrix.task_write'}},
+   (s:any)=>{s.columns.grantee_actor_id.nullable=true},(s:any)=>{delete s.columns.grantee_actor_id.immutable},
+   (s:any,e:any)=>{delete e.policy.grants.read_column;delete e.policy.grants.write_column},
+   (s:any,e:any)=>{e.policy.grants.table='entries'},(s:any,e:any)=>{e.policy.grants.table='absent'},
+   (s:any,e:any)=>{e.policy.delegation='daily_scope'},(s:any,e:any)=>{e.policy.grants.read_column='grantee_actor_id'},
+   (s:any,e:any)=>{s.foreign_keys=[{columns:['id'],table:'items',references:['id'],on_delete:'restrict'}]},
+   (s:any,e:any)=>{e.policy.grants.extra=1},
+  ]) expect((await stage(v,mutate(f))).status).toBe(400);
+  expect((await stage(v,mutate(()=>{}))).status).toBe(200);expect((await request('matrix','manifest/approve',{manifest_version:v})).status).toBe(200);
+  const [binding]=await sql`SELECT bumps_access FROM nstack_app.bindings WHERE workspace_id=${w.id} AND app_npub=${npub('matrix')} AND logical_table='shares'`;expect(binding.bumps_access).toBe(true);
+  const [other]=await sql`SELECT bumps_access FROM nstack_app.bindings WHERE workspace_id=${w.id} AND app_npub=${npub('matrix')} AND logical_table='entries'`;expect(other.bumps_access).toBe(false);
+  const call=(table:string,key:string,actor:string,data?:any,v='0',method='POST')=>request('matrix',`tables/${table}/rows/${key}`,data===undefined?undefined:{client_mutation_id:randomUUID(),expected_row_version:v,data},actor,method);
+  const entry=(key:string,actor:string,owner:string,body:string,v='0',method='POST')=>call('entries',key,actor,method==='PATCH'?{body}:{owner_actor_id:actors[owner].id,body},v,method);
+  const share=(key:string,actor:string,grantee:string,read:boolean,write:boolean,v='0',method='POST')=>call('shares',key,actor,method==='PATCH'?{can_read:read,can_write:write}:{grantee_actor_id:actors[grantee].id,can_read:read,can_write:write},v,method);
+  const read=(table:string,key:string,actor:string)=>call(table,key,actor,undefined,'0','GET');
+  const list=async(actor:string)=>(await request('matrix','tables/entries/query',{},actor)).rows.map((r:any)=>r.id);
+  const missing=await read('entries','absent','member');
+  expect((await entry('e1','owner','owner','mine')).status).toBe(200);
+  expect(await read('entries','e1','agent')).toEqual(missing);
+  // Self-grant refused; a grant by a non-owner never reaches the owner's records and delegates cannot re-delegate.
+  expect(await share('self','owner','owner',true,true)).toMatchObject({status:422,code:'self_grant'});
+  expect((await share('m1','member','agent',true,true)).status).toBe(200);
+  expect(await read('entries','e1','agent')).toEqual(missing);
+  expect((await share('s1','owner','agent',true,false)).status).toBe(200);
+  expect((await read('entries','e1','agent')).row.body).toBe('mine');expect(await list('agent')).toEqual(['e1']);
+  expect((await entry('e1','agent','owner','x','1','PATCH')).status).toBe(404);
+  expect((await share('re','agent','member',true,true)).status).toBe(200);
+  expect(await read('entries','e1','member')).toEqual(missing);expect(await list('member')).toEqual([]);
+  // Grant rows themselves are private to the grantor.
+  expect(await read('shares','s1','agent')).toEqual(missing);expect((await read('shares','s1','owner')).row.grantee_actor_id).toBe(actors.agent.id);
+  // Upgrade the same grant to write; provenance and immutable owner hold.
+  expect((await share('s1','owner','agent',true,true,'1','PATCH')).row.row_version).toBe('2');
+  const edited=await entry('e1','agent','owner','agent edit','1','PATCH');expect(edited.row).toMatchObject({body:'agent edit',created_by_actor_id:actors.owner.id,updated_by_actor_id:actors.agent.id});
+  expect((await entry('e2','agent','owner','by agent')).row).toMatchObject({created_by_actor_id:actors.agent.id,owner_actor_id:actors.owner.id});
+  expect((await entry('e3','agent','reader','forged')).status).toBe(404);
+  // Revocation by tombstone: neutral denial immediately and cached sync state must reset.
+  const first=await request('matrix','sync',{limit:1},'agent');expect(first.has_more).toBe(true);
+  const revoked=await request('matrix','tables/shares/rows/s1',{client_mutation_id:randomUUID(),expected_row_version:'2'},'owner','DELETE');expect(revoked.row.deleted_at).toBeTruthy();
+  expect(await read('entries','e1','agent')).toEqual(missing);expect(await list('agent')).toEqual([]);
+  expect(await request('matrix','sync',{limit:1,cursor:first.cursor},'agent')).toMatchObject({reset_required:true,rows:[]});
+  expect((await entry('e1','agent','owner','again','2','PATCH')).status).toBe(404);
+  expect((await read('entries','e1','owner')).row.body).toBe('agent edit');
+  // A fresh grant id restores access.
+  expect((await share('s2','owner','agent',true,false)).status).toBe(200);expect(await list('agent')).toEqual(['e1','e2']);
+ });
 });
 });
