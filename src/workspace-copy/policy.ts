@@ -66,6 +66,8 @@ export const EXCLUDED_TABLES: Readonly<Record<string, string>> = {
   [P + 'app_blossom_publications']: EXTERNAL, [P + 'app_storage_objects']: EXTERNAL, [P + 'drive_shares']: EXTERNAL,
   [P + 'feed_cursors']: EXTERNAL, [P + 'feed_mutations']: RECEIPT,
   [P + 'hosted_signups']: EXTERNAL,
+  // Destination-owned activation record that names which family is generic-authoritative there; never inherited from a source.
+  [P + 'family_authority']: 'destination-owned activation record for a generic-authoritative family; set only by the operator in the destination',
   [P + 'thread_pin_mutations']: RECEIPT, [P + 'private_preference_mutations']: RECEIPT, [P + 'scope_order_mutations']: RECEIPT,
   [P + 'channel_move_previews']: RECEIPT, [P + 'channel_move_receipts']: RECEIPT,
   [P + 'member_removal_previews']: RECEIPT, [P + 'workspace_member_removals']: RECEIPT,

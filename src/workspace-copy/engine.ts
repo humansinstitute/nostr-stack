@@ -261,6 +261,10 @@ async function runCopy(src: Tx, dst: Tx, options: CopyOptions, log: (m: string) 
   if (existingDest && existingDest.metadata?.copy_provenance?.source_workspace_id !== srcId) {
     throw new Error('destination workspace id exists but was not created by a copy of this source; refusing');
   }
+  if (existingDest && Boolean(existingDest.metadata?.copy_provenance?.preserve_entity_ids) !== Boolean(options.preserveEntityIds)) {
+    // A repeat in the other id mode would insert a second, differently addressed copy of every entity beside the first.
+    throw new Error('the destination copy was made in the other entity-id mode; roll it back before switching --preserve-entity-ids');
+  }
   if (options.preserveEntityIds) {
     // Unchanged ids would collide with, or silently alias, anything else living in the destination database.
     const [{ others }] = await dst`SELECT count(*)::int AS others FROM flightdeck_pg_workspaces WHERE id <> ${destId}`;
@@ -425,7 +429,7 @@ async function runCopy(src: Tx, dst: Tx, options: CopyOptions, log: (m: string) 
 
   // ---- destination workspace row, registration, actors ----
   const provenance = {
-    source_workspace_id: srcId, run_id, source_name: sourceWs.name, copied_at: new Date().toISOString(),
+    source_workspace_id: srcId, run_id, source_name: sourceWs.name, copied_at: new Date().toISOString(), preserve_entity_ids: Boolean(options.preserveEntityIds),
     note: 'test copy; the original workspace is never written by this workspace',
   };
   const [ownerJson] = await jsonRows(src, `SELECT * FROM flightdeck_pg_actors WHERE id = $1`, [sourceOwner.id]);
@@ -635,6 +639,7 @@ async function runCopy(src: Tx, dst: Tx, options: CopyOptions, log: (m: string) 
   // ---- reference audits ----
   await dst.unsafe(`CREATE TEMP TABLE wc_srcids (id uuid PRIMARY KEY, tbl text NOT NULL) ON COMMIT DROP`);
   await dst.unsafe(`CREATE TEMP TABLE wc_ids_in (id uuid) ON COMMIT DROP`);
+  await dst.unsafe(`INSERT INTO wc_srcids VALUES ($1, 'public.flightdeck_pg_workspaces') ON CONFLICT DO NOTHING`, [srcId]);
   for (const info of srcTables) {
     if (!info.hasWorkspaceId || !SINGLE_UUID_ID(info)) continue;
     await streamRows(src, dst, `SELECT id FROM ${full(info.table)} WHERE workspace_id = '${srcId}'`, 'wc_ids_in');
@@ -642,8 +647,7 @@ async function runCopy(src: Tx, dst: Tx, options: CopyOptions, log: (m: string) 
     await dst.unsafe(`TRUNCATE wc_ids_in`);
   }
   const { toExcluded, unmapped } = await auditReferences(dst, copied, destId);
-  // With preserved ids a source id inside content is the intended, still-valid reference (the destination holds that same entity).
-  if (!options.preserveEntityIds) for (const u of unmapped) failures.push(`${u.table}.${u.column}: ${u.rows} rows still contain a source id that should have been remapped`);
+  for (const u of unmapped) failures.push(`${u.table}.${u.column}: ${u.rows} rows still contain a source id that should have been remapped`);
 
   // ---- relationship check: no destination foreign key may dangle ----
   for (const info of copied) {
@@ -734,14 +738,17 @@ async function auditReferences(tx: Tx, copied: TableInfo[], dest: string) {
   const unmapped: Array<{ table: string; column: string; rows: number }> = [];
   for (const info of copied) {
     for (const col of info.columns.filter((c) => isTextual(c) && !NO_REMAP_TEXT_COLUMNS.has(c.name))) {
-      const rows = await tx.unsafe(`SELECT x.tbl, count(DISTINCT s.ctid)::int AS n, bool_or(EXISTS (SELECT 1 FROM wc_idmap i WHERE i.old = x.id)) AS unmapped
+      const rows = await tx.unsafe(`SELECT x.tbl, count(DISTINCT s.ctid)::int AS n,
+          CASE WHEN EXISTS (SELECT 1 FROM wc_idmap i WHERE i.old = x.id AND i.new <> i.old) THEN 'unmapped'
+               WHEN EXISTS (SELECT 1 FROM wc_idmap i WHERE i.old = x.id) THEN 'kept' ELSE 'excluded' END AS state
         FROM ${full(info.table)} s CROSS JOIN LATERAL regexp_matches(s.${q(col.name)}::text, '(${UUID_RE})', 'g') m
         JOIN wc_srcids x ON x.id = lower(m[1])::uuid WHERE s.workspace_id = $1
-        ${info.columns.some((c) => c.name === 'metadata' && c.type === 'jsonb') ? `AND NOT (s.metadata ? '${SIGNED_ROW_MARKER}')` : ''} GROUP BY x.tbl`, [dest]);
+        ${info.columns.some((c) => c.name === 'metadata' && c.type === 'jsonb') ? `AND NOT (s.metadata ? '${SIGNED_ROW_MARKER}')` : ''} GROUP BY x.tbl, 3`, [dest]);
       for (const r of rows) {
+        if (r.state === 'kept') continue; // preserved entity id: the destination holds that same entity, the reference is valid
         // Signed rows and immutable tables intentionally keep their original references; they are reported, not failed.
         const intentional = VERBATIM_TABLES.has(info.table) || col.name === 'metadata' || col.name === 'body';
-        (r.unmapped && !intentional ? unmapped : toExcluded)
+        (r.state === 'unmapped' && !intentional ? unmapped : toExcluded)
           .push({ table: info.table, column: `${col.name} -> ${r.tbl.replace('public.flightdeck_pg_', '')}`, rows: r.n });
       }
     }

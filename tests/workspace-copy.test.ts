@@ -386,6 +386,11 @@ suite('workspace copy', () => {
     expect(await sourceDigest()).toBe(before);
     // A destination that already holds any other workspace is refused rather than aliased.
     await expect(copyWorkspace(dst, src, { ...options({ destName: 'Elsewhere', preserveEntityIds: true }), sourceWorkspaceId: destId })).rejects.toThrow('otherwise empty destination');
+    // Repeating in the other id mode would duplicate every entity beside the first copy, so it is refused until rollback.
+    await expect(copyWorkspace(src, dst, options({ destName: 'Winns Preserved' }))).rejects.toThrow('other entity-id mode');
     await rollbackWorkspaceCopy(dst, destId, targetBlobs);
+    await copyWorkspace(src, dst, options({ destName: 'Winns Preserved' }));
+    await expect(copyWorkspace(src, dst, options({ destName: 'Winns Preserved', preserveEntityIds: true }))).rejects.toThrow('other entity-id mode');
+    await rollbackWorkspaceCopy(dst, (await dst`SELECT id FROM flightdeck_pg_workspaces WHERE name = 'Winns Preserved'`)[0].id, targetBlobs);
   });
 });
