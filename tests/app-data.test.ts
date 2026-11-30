@@ -375,7 +375,8 @@ describe('application permission aliases and actor-keyed rows',()=>{
   // State machine: forbidden jumps are refused, allowed ones commit; counters bump once per accepted write.
   expect(await batch([op('c3','update','1',{state:'done'})])).toMatchObject({status:409,code:'invalid_transition'});
   expect((await batch([op('c3','update','1',{state:'doing'})])).status).toBe(200);
-  expect((await batch([op('c3','update','2',{state:'todo'}),op('c3','update','3',{state:'doing'})])).status).toBe(200);
+  expect(await batch([op('c3','update','2',{state:'todo'}),op('c3','update','3',{state:'doing'})])).toMatchObject({status:400,code:'duplicate_batch_key'});
+  expect((await batch([op('c3','update','2',{state:'todo'})])).status).toBe(200);expect((await batch([op('c3','update','3',{state:'doing'})])).status).toBe(200);
   expect((await get('c3')).row).toMatchObject({state:'doing',edits:4,row_version:'4'});
   // Monotonic bigint, including values above 2^53, never moves backwards.
   expect((await batch([op('c3','update','4',{progress:'9007199254740993'})])).status).toBe(200);
@@ -441,6 +442,44 @@ describe('application permission aliases and actor-keyed rows',()=>{
   expect(await request('matrix','sync',{limit:1,cursor:first.cursor},'agent')).toMatchObject({reset_required:true,rows:[]});
   expect((await put('own','owner',{body:'again'},'agent','2','PATCH')).status).toBe(404);
   expect((await get('own','owner')).row.body).toBe('agent edit');
+ });
+
+ test('batch duplicate keys, exact timestamp monotonicity, nullable reset, initial/default, counter overflow and explicit-null foreign keys',async()=>{
+  const [{manifest:active}]=await sql`SELECT manifest FROM nstack_app.manifests WHERE workspace_id=${w.id} AND app_npub=${npub('matrix')} AND approved ORDER BY version DESC LIMIT 1`;
+  const edge=()=>({profile:'MR',columns:{id:{type:'text',max_len:128},ts:{type:'timestamptz',nullable:true,monotonic:'increase'},st:{type:'text',max_len:4,enum:['a','b'],initial:['a'],default:'a'},cnt:{type:'int',server:'counter'},parent_id:{type:'text',max_len:128,nullable:true}},indexes:[],foreign_keys:[{columns:['parent_id'],table:'board',references:['id'],on_delete:'restrict'}],
+   policy:{mode:'container',read:'matrix.task_read',insert:'matrix.task_write',update_own:'matrix.task_write',update_any:'matrix.task_write',delete_own:'matrix.task_write',delete_any:'matrix.task_write'}});
+  const bad=edge();bad.columns.st.default='b';
+  const stage=(t:any)=>request('matrix','manifest',{expected_manifest_version:active.version,manifest:{...structuredClone(active),version:active.version+1,tables:{...structuredClone(active.tables),edge:t}}},'owner','PUT');
+  expect((await stage(bad)).status).toBe(400);
+  expect((await stage(edge())).status).toBe(200);expect((await request('matrix','manifest/approve',{manifest_version:active.version+1})).status).toBe(200);
+  const row=(key:string,kind:string,v:string,data?:any)=>({table:'edge',key,kind,expected_row_version:v,data,container_id:channel.id});
+  const batch=(ops:any[])=>request('matrix','batch',{client_mutation_id:randomUUID(),ops});
+  const get=(table:string,key:string)=>request('matrix',`tables/${table}/rows/${key}`,undefined,'owner','GET');
+  const [clock0]=await sql`SELECT position::text FROM flightdeck_pg_record_clock WHERE workspace_id=${w.id}`;
+  const [receipts0]=await sql`SELECT count(*)::int AS n FROM nstack_app.receipts WHERE workspace_id=${w.id}`;
+  expect(await batch([row('e1','insert','0',{ts:'2026-01-01T00:00:00.000002Z'}),row('e1','update','1',{st:'b'})])).toMatchObject({status:400,code:'duplicate_batch_key'});
+  expect((await get('edge','e1')).status).toBe(404);
+  expect((await sql`SELECT position::text FROM flightdeck_pg_record_clock WHERE workspace_id=${w.id}`)[0]).toEqual(clock0);
+  expect((await sql`SELECT count(*)::int AS n FROM nstack_app.receipts WHERE workspace_id=${w.id}`)[0]).toEqual(receipts0);
+  // Default initial state applies; microsecond decreases and clearing are refused, equal instants in another zone are not decreases.
+  const created=await batch([row('e1','insert','0',{ts:'2026-01-01T00:00:00.000002Z'}),row('e2','insert','0',{})]);expect(created.status,JSON.stringify(created)).toBe(200);
+  expect(created.results[1].row).toMatchObject({st:'a',ts:null});
+  expect(await batch([row('e1','update','1',{ts:'2026-01-01T00:00:00.000001Z'})])).toMatchObject({status:409,code:'monotonic_violation'});
+  expect(await batch([row('e1','update','1',{ts:null})])).toMatchObject({status:409,code:'monotonic_violation'});
+  expect((await batch([row('e1','update','1',{ts:'2026-01-01T01:00:00.000002+01:00'})])).status).toBe(200);
+  expect(await batch([row('e1','update','2',{ts:'2026-01-01T00:00:00.0000014Z'})])).toMatchObject({status:409,code:'monotonic_violation'});
+  expect((await batch([row('e1','update','2',{ts:'2026-01-01T00:00:00.000003Z'})])).status).toBe(200);
+  expect((await batch([row('e2','update','1',{ts:'2026-01-01T00:00:00Z'})])).status).toBe(200);
+  expect(await batch([row('e3','insert','0',{st:'b'})])).toMatchObject({status:422,code:'invalid_initial_state'});
+  // Counter overflow is a neutral conflict, not a database error.
+  await sql.begin(async tx=>{await tx.unsafe('SET LOCAL ROLE nstack_app_owner');const [reg]=await tx`SELECT schema_name FROM nstack_app.registrations WHERE workspace_id=${w.id} AND app_npub=${npub('matrix')}`;await tx.unsafe(`UPDATE "${reg.schema_name}".edge SET cnt=2147483647,row_version=row_version+1 WHERE id='e2'`);});
+  expect(await batch([row('e2','update','3',{st:'b'})])).toMatchObject({status:409,code:'counter_overflow'});
+  // An explicit null clears a foreign key instead of silently keeping the old parent.
+  expect((await batch([{table:'board',key:'p1',kind:'insert',expected_row_version:'0',container_id:channel.id,data:{state:'todo',position:900,progress:'0'}}])).status).toBe(200);
+  expect((await batch([row('e4','insert','0',{parent_id:'p1'})])).status).toBe(200);
+  expect((await get('edge','e4')).row.parent_id).toBe('p1');
+  expect(await batch([row('e4','update','1',{parent_id:'missing'})])).toMatchObject({status:422,code:'foreign_key_unavailable'});
+  const cleared=await batch([row('e4','update','1',{parent_id:null})]);expect(cleared.status).toBe(200);expect(cleared.results[0].row.parent_id).toBeNull();
  });
 });
 });

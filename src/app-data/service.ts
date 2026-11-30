@@ -182,19 +182,33 @@ const mutationId=(v:any)=>typeof v==='string'&&keyPattern.test(v);
 const expectedVersion=(v:any)=>versionPattern.test(String(v))&&BigInt(v)<=9223372036854775806n;
 /** Rolls the enclosing transaction back while carrying the neutral CAS conflict to the caller. */
 class BatchConflict extends Error{constructor(public payload:any){super('batch_conflict');}}
-const decimal=(v:any)=>typeof v==='number'?BigInt(v):typeof v==='string'&&/^-?\d+$/.test(v)?BigInt(v):BigInt(Date.parse(v));
+/** Exact ordering key: integers as-is, timestamps as whole microseconds (Postgres precision, rounded half up). */
+const decimal=(v:any)=>{
+ if(typeof v==='number') return BigInt(v);
+ if(typeof v==='string'&&/^-?\d+$/.test(v)) return BigInt(v);
+ const m=/^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d(?::?\d\d)?)$/.exec(String(v));
+ if(!m) fail('bad_timestamp');
+ const zone=m![3]==='Z'?'Z':m![3].length===3?m![3]+':00':m![3].includes(':')?m![3]:m![3].slice(0,3)+':'+m![3].slice(3);
+ const frac=(m![2]??'').padEnd(7,'0');
+ return BigInt(Date.parse(m![1]+zone))*1000n+BigInt(frac.slice(0,6))+(frac[6]>='5'?1n:0n);
+};
 /** Declarative column rules, enforced by the sole engine writer inside the serialized transaction. */
 function rules(t:Table,current:any,data:any,kind:'insert'|'update'|'delete',now:string) {
  const out:any={};
  for(const [c,d] of Object.entries(t.columns)) {
   if(d.server==='now') {out[c]=now;continue;}
-  if(d.server==='counter') {out[c]=d.type==='bigint'?String(BigInt(current?.[c]??0)+1n):Number(current?.[c]??0)+1;continue;}
+  if(d.server==='counter') {
+   const next=BigInt(current?.[c]??0)+1n;
+   if(next>(d.type==='bigint'?9223372036854775807n:2147483647n)) fail('counter_overflow',409);
+   out[c]=d.type==='bigint'?String(next):Number(next);continue;
+  }
   if(!(c in data)) continue;
   const v=data[c];
   if(kind==='insert') {if(d.initial&&!d.initial.includes(v)) fail('invalid_initial_state',422);continue;}
   const old=current[c];
   if(d.transitions&&v!==old&&!(d.transitions[old]??[]).includes(v)) fail('invalid_transition',409);
-  if(d.monotonic&&v!==null&&old!==null&&old!==undefined&&(d.monotonic==='increase'?decimal(v)<decimal(old):decimal(v)>decimal(old))) fail('monotonic_violation',409);
+  // A monotonic value may be set once but never cleared or moved backwards.
+  if(d.monotonic&&old!==null&&old!==undefined&&(v===null||(d.monotonic==='increase'?decimal(v)<decimal(old):decimal(v)>decimal(old)))) fail('monotonic_violation',409);
  }
  return out;
 }
@@ -222,7 +236,7 @@ async function apply(sql:Db,ctx:Context,w:any,actor:any,r:any,op:Op) {
  if(Buffer.byteLength(JSON.stringify(d))>262144) fail('row_too_large',413);
  // Validate parent visibility as well as the database-enforced same-container/owner FK.
  if(kind!=='delete') for(const fk of t.foreign_keys??[]) {
-  const parentKey=data[fk.columns[0]]??current?.[fk.columns[0]]??d[fk.columns[0]];
+  const parentKey=fk.columns[0] in d?d[fk.columns[0]]:current?.[fk.columns[0]];
   if(parentKey===null) continue;
   const parent=await readPhysical(sql,r,fk.table,parentKey);
   if(!parent||parent.deleted_at||!await rowAllowed(sql,ctx,w,actor,r.manifest.tables[fk.table],r.manifest,parent)) fail('foreign_key_unavailable',422);
@@ -261,6 +275,8 @@ export async function batch(ctx:Context,input:any) {
   if(!['insert','update','delete'].includes(o.kind)||typeof o.table!=='string'||!/^[a-z][a-z0-9_]*$/.test(o.table)||typeof o.key!=='string'||!keyPattern.test(o.key)||!expectedVersion(o.expected_row_version)) fail('bad_batch');
   return {table:o.table,key:o.key,kind:o.kind,input:{expected_row_version:o.expected_row_version,data:o.data,container_id:o.container_id}};
  });
+ // A repeated row would make a reported conflict version transient; one operation per row keeps every reported version canonical.
+ if(new Set(ops.map(o=>o.table+'\0'+o.key)).size!==ops.length) fail('duplicate_batch_key');
  try {
   return await transaction(ctx,false,async(sql,w,actor)=>{
    const r=await active(sql,ctx);

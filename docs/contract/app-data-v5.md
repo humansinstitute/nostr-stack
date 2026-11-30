@@ -192,8 +192,9 @@ need re-creation of a deleted unique value should update rather than delete.
 POST `batch` with `{client_mutation_id, ops:[{table,key,kind:insert|update|delete,
 expected_row_version,data?,container_id?}]}` applies 1-100 operations in order inside
 one transaction with the same per-operation authorization, validation, CAS, foreign key
-and journal behaviour as single writes; later operations see earlier ones (including
-two writes to one row). One immutable receipt covers the whole batch. Any CAS conflict
+and journal behaviour as single writes; later operations see earlier ones (for example a
+child inserted after its parent). A `(table,key)` may appear once per batch
+(`duplicate_batch_key` 400), so every reported conflict version is canonical. One immutable receipt covers the whole batch. Any CAS conflict
 returns 409 `{conflict,failed_index,table,key,row_version,row}` (the current row only if
 readable) and rolls back every operation, receipt and journal entry; any denial is the
 neutral 404. Replay re-checks current membership and read authority per row and
@@ -204,11 +205,12 @@ generic 422 and roll everything back. Existing tables' constraints are unchanged
 
 New columns may declare server-enforced rules (changing rules on an existing column is
 `non_additive`): `monotonic: increase|decrease` (int, bigint, timestamptz; equal values
-allowed; bigint compared exactly), `transitions: {from:[to,...]}` on enum text columns
+allowed; bigint exact; timestamps compared in whole microseconds, rounded half up like
+Postgres; once non-null a value can never be cleared), `transitions: {from:[to,...]}` on enum text columns
 (unchanged value always allowed; otherwise `invalid_transition` 409), `initial: [...]`
-on insert (`invalid_initial_state` 422), and server-owned `server: now` (timestamptz,
+on insert (`invalid_initial_state` 422; a declared `default` must be one of them), and server-owned `server: now` (timestamptz,
 set on every insert/update) or `server: counter` (int/bigint, 1 on insert and +1 per
-accepted update). Server columns cannot be supplied by clients, nullable, defaulted or
+accepted update; `counter_overflow` 409 at the type maximum). Server columns cannot be supplied by clients, nullable, defaulted or
 combined with other rules. Rules run in the sole engine writer under the per-app
 serialization lock; the runtime role has no direct DML, so they cannot be bypassed.
 

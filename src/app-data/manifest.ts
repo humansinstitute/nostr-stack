@@ -83,6 +83,7 @@ function rule(d:Column) {
   for(const [from,to] of Object.entries(d.transitions)) if(!states!.includes(from)||!Array.isArray(to)||to.length>states!.length||to.some(x=>!states!.includes(x))) fail('bad_transitions');
  }
  if(d.initial!==undefined&&(!d.enum||!Array.isArray(d.initial)||!d.initial.length||d.initial.some(x=>!d.enum!.includes(x)))) fail('bad_initial');
+ if(d.initial&&'default' in d&&!d.initial.includes(d.default as string)) fail('bad_initial');
 }
 export function value(d:Column,v:any) {
   if(v===null) {if(!d.nullable) fail('null_forbidden');return;}
