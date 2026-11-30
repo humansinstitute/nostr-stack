@@ -121,7 +121,7 @@ export async function approve(ctx:Context,input:any) {
   }
   // All tables exist before scoped foreign keys are installed; no forward-reference ordering hazard.
   for(const [name,t] of Object.entries(m.tables)) if(!prior?.manifest.tables[name]) for(const fk of t.foreign_keys??[]) {
-   const target=m.tables[fk.table];if(target.policy.mode!==t.policy.mode) fail('foreign_key_policy_mismatch');
+   const target=m.tables[fk.table];if(target.policy.mode!==t.policy.mode||t.policy.mode==='owner_or_grant') fail('foreign_key_policy_mismatch');
    const scope=t.policy.mode==='container'?'container_id':'created_by_actor_id';
    await sql.unsafe(`ALTER TABLE ${s}.${ident(name)} ADD FOREIGN KEY (${fk.columns.map(ident).join(',')},workspace_id,${scope}) REFERENCES ${s}.${ident(fk.table)}(${fk.references.map(ident).join(',')},workspace_id,${scope}) ON DELETE RESTRICT`);
   }
@@ -133,8 +133,18 @@ export async function approve(ctx:Context,input:any) {
 const tie=(t:Table)=>t.key_scope==='actor'?['id','created_by_actor_id']:['id'];
 const tieSql=(t:Table,index:string[])=>tie(t).filter(c=>!index.includes(c)).map(c=>','+c).join('');
 function table(m:Manifest,name:string):Table {ident(name);if(!Object.hasOwn(m.tables,name)) fail('unavailable',404);return m.tables[name];}
+/** Existing owner-to-actor delegation registered for the declared source; never granted or edited here. */
+async function delegated(sql:Db,ctx:Context,actorId:string,owner:string,access:'read'|'write') {
+ if(!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(owner)) return false;
+ const [r]=await sql`SELECT 1 FROM flightdeck_pg_daily_scope_agent_access WHERE workspace_id=${ctx.workspace} AND owner_actor_id=${owner} AND agent_actor_id=${actorId} AND can_read AND (${access}='read' OR can_write) AND revoked_at IS NULL`;
+ return !!r;
+}
 async function rowAllowed(sql:Db,ctx:Context,w:any,actor:any,t:Table,m:Manifest,row:any,op='read') {
  if(t.policy.mode==='owner_only') return row.created_by_actor_id===actor.id;
+ if(t.policy.mode==='owner_or_grant') {
+  const owner=row[t.policy.owner_column!];
+  return typeof owner==='string'&&(owner===actor.id||await delegated(sql,ctx,actor.id,owner,op==='read'?'read':'write'));
+ }
  const own=row.created_by_actor_id===actor.id;
  const verb=t.policy[op==='read'?'read':op==='insert'?'insert':`${op}_${own?'own':'any'}` as keyof Table['policy']];
  return typeof verb==='string'&&!!m.verbs[verb]&&await permission(sql,ctx,w,m.verbs[verb],row.container_id);
@@ -192,7 +202,8 @@ function rules(t:Table,current:any,data:any,kind:'insert'|'update'|'delete',now:
 async function apply(sql:Db,ctx:Context,w:any,actor:any,r:any,op:Op) {
  const {table:name,key,kind,input}=op,t=table(r.manifest,name);await verifyBinding(sql,ctx,r,name);
  const current=await readPhysical(sql,r,name,key,actor.id);
- const scope=current??{created_by_actor_id:actor.id,container_id:input.container_id??null};
+ const ownerColumn=t.policy.owner_column;
+ const scope=current??{created_by_actor_id:actor.id,container_id:input.container_id??null,...ownerColumn?{[ownerColumn]:input.data?.[ownerColumn]}:{}};
  if(!await rowAllowed(sql,ctx,w,actor,t,r.manifest,scope,kind==='update'?'update':kind==='delete'?'delete':'insert')) fail('unavailable',404);
  if(current&&!await rowAllowed(sql,ctx,w,actor,t,r.manifest,current)) fail('unavailable',404);
  if((current?.row_version??'0')!==String(input.expected_row_version)||kind==='insert'&&current||kind!=='insert'&&!current||current?.deleted_at) return {conflict:true,table:name,key,row_version:current?.row_version??'0',row:current??null};
@@ -277,13 +288,21 @@ export async function batch(ctx:Context,input:any) {
   });
  } catch(e) {if(e instanceof BatchConflict) return e.payload;throw e;}
 }
-async function visibility(sql:Db,ctx:Context,w:any,actor:any,t:Table,m:Manifest):Promise<{clause:string;params:any[]}> {
- if(t.policy.mode==='owner_only') return {clause:'created_by_actor_id=$1::uuid',params:[actor.id]};
+type Visibility=(ref:(column:string)=>string,bind:(value:any)=>string)=>string;
+/** Resolves current authority into a SQL predicate; `ref` maps a system column to the table or journal-row expression. */
+async function visibility(sql:Db,ctx:Context,w:any,actor:any,t:Table,m:Manifest):Promise<Visibility> {
+ if(t.policy.mode==='owner_only') return (ref,bind)=>`${ref('created_by_actor_id')}=${bind(actor.id)}::uuid`;
+ if(t.policy.mode==='owner_or_grant') {
+  const owners=await sql`SELECT owner_actor_id FROM flightdeck_pg_daily_scope_agent_access WHERE workspace_id=${ctx.workspace} AND agent_actor_id=${actor.id} AND can_read AND revoked_at IS NULL ORDER BY owner_actor_id LIMIT 1001`;
+  if(owners.length>1000) fail('scope_query_limit',413);
+  const allowed=[actor.id,...owners.map(o=>o.owner_actor_id)];
+  return (ref,bind)=>`${ref(t.policy.owner_column!)}=ANY(${bind(allowed)}::uuid[])`;
+ }
  const channels=await sql`SELECT id FROM flightdeck_pg_channels WHERE workspace_id=${ctx.workspace} ORDER BY id LIMIT 1001`;
  if(channels.length>1000) fail('scope_query_limit',413);
  const allowed=[];
  for(const c of channels) if(await permission(sql,ctx,w,m.verbs[t.policy.read!],c.id)) allowed.push(c.id);
- return {clause:'container_id=ANY($1::uuid[])',params:[allowed]};
+ return (ref,bind)=>`${ref('container_id')}=ANY(${bind(allowed)}::uuid[])`;
 }
 async function saveCursor(sql:Db,ctx:Context,actor:any,state:any) {
  const [r]=await sql`SELECT nstack_app.save_cursor(${ctx.workspace},${ctx.app},${actor.id},${sql.json(state)}) AS token`;return r.token;
@@ -308,8 +327,9 @@ export async function query(ctx:Context,name:string,input:any) {
   const indexes=[tie(t),...t.indexes.map(i=>[...i,...tie(t).filter(c=>!i.includes(c))])];
   const used=[...new Set([...where.map((f:any)=>f.column),column])];
   if(!indexes.some(i=>{const eq=equality.filter(c=>c!==column);return eq.every(c=>i.slice(0,eq.length).includes(c))&&i[eq.length]===column&&used.every(c=>[...eq,column].includes(c));})) fail('index_required');
-  const vis=await visibility(sql,ctx,w,actor,t,r.manifest),params=vis.params,clauses=[vis.clause,'workspace_id=$2::uuid','deleted_at IS NULL'];params.push(ctx.workspace);
+  const vis=await visibility(sql,ctx,w,actor,t,r.manifest),params:any[]=[];
   const bind=(v:any)=>{params.push(v);return '$'+params.length;};
+  const clauses=[vis(ident,bind),`workspace_id=${bind(ctx.workspace)}::uuid`,'deleted_at IS NULL'];
   for(const f of where) {
    const q=ident(f.column),d=t.columns[f.column];
    if(f.op==='is_null'){if(typeof f.value!=='boolean') fail('bad_filter');clauses.push(q+(f.value?' IS NULL':' IS NOT NULL'));continue;}
@@ -352,9 +372,7 @@ export async function sync(ctx:Context,input:any) {
   const bind=(v:any)=>{params.push(v);return '$'+params.length;};
   for(const [name,t] of Object.entries(r.manifest.tables)) {
    const vis=await visibility(sql,ctx,w,actor,t,r.manifest);
-   const p=bind(vis.params[0]);
-   const predicate=vis.clause.replace('created_by_actor_id=$1::uuid',`(row->>'created_by_actor_id')::uuid=${p}::uuid`).replace('container_id=ANY($1::uuid[])',`(row->>'container_id')::uuid=ANY(${p}::uuid[])`);
-   clauses.push(`(logical_table=${bind(name)} AND ${predicate})`);
+   clauses.push(`(logical_table=${bind(name)} AND ${vis(c=>`(row->>'${ident(c).slice(1,-1)}')::uuid`,bind)})`);
   }
   let found:any[];
   if(state.kind==='snapshot') {

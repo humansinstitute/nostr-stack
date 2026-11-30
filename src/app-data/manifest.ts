@@ -8,12 +8,14 @@ export function fields(value: any, keys: string[]) {
   if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(k=>!keys.includes(k))) fail('invalid_fields');
 }
 export type Column = {type:'uuid'|'text'|'int'|'bigint'|'bool'|'timestamptz'|'json';nullable?:boolean;default?:any;max_len?:number;enum?:string[];max_bytes?:number;schema?:any;immutable?:boolean;monotonic?:'increase'|'decrease';transitions?:Record<string,string[]>;initial?:string[];server?:'now'|'counter'};
-export type Table = {profile:'MR'|'IH';key_scope?:'global'|'actor';columns:Record<string,Column>;indexes:string[][];unique?:string[][];foreign_keys?:{columns:string[];table:string;references:string[];on_delete:'restrict'}[];policy:{mode:'owner_only'|'container';read?:string;insert?:string;update_own?:string;update_any?:string;delete_own?:string;delete_any?:string}};
+export type Table = {profile:'MR'|'IH';key_scope?:'global'|'actor';columns:Record<string,Column>;indexes:string[][];unique?:string[][];foreign_keys?:{columns:string[];table:string;references:string[];on_delete:'restrict'}[];policy:{mode:'owner_only'|'container'|'owner_or_grant';owner_column?:string;delegation?:string;read?:string;insert?:string;update_own?:string;update_any?:string;delete_own?:string;delete_any?:string}};
 export type Manifest = {version:number;app_slug:string;verbs:Record<string,string>;tables:Record<string,Table>};
 /** Existing channel-anchored registered permissions an app verb may alias, by class. Grant-management
  * (channel.manage/grant/grants.*) and every workspace/scope-anchored permission are deliberately absent. */
 export const readAliases=['channel.read','task.read','doc.read','file.read','audio_note.read'];
 export const writeAliases=['channel.write','task.create','task.update','task.comment','comment.create','doc.write','file.write','audio_note.write'];
+/** Closed registry of existing owner-to-actor delegation sources (read by the engine, never written). */
+export const delegations:Record<string,string>={daily_scope:'flightdeck_pg_daily_scope_agent_access'};
 const system = ['workspace_id','row_version','created_at','updated_at','created_by_actor_id','updated_by_actor_id','deleted_at','container_id'];
 export const literal = (v:any):string => v===null?'NULL':typeof v==='boolean'?(v?'TRUE':'FALSE'):typeof v==='number'&&Number.isFinite(v)?String(v):typeof v==='object'?`'${JSON.stringify(v).replaceAll("'","''")}'::jsonb`:`'${String(v).replaceAll("'","''")}'`;
 function schema(s:any, depth=0) {
@@ -53,8 +55,14 @@ export function validateManifest(m:any): asserts m is Manifest {
     for(const index of [...t.indexes,...t.unique??[]]) {
       if(!Array.isArray(index)||index.length<1||index.length>8||new Set(index).size!==index.length||index.some(c=>!t.columns[c]&&!['container_id','created_by_actor_id'].includes(c))) fail('bad_index');
     }
-    fields(t.policy,['mode','read','insert','update_own','update_any','delete_own','delete_any']);
-    if(!['owner_only','container'].includes(t.policy.mode)) fail('unsupported_policy');
+    fields(t.policy,['mode','owner_column','delegation','read','insert','update_own','update_any','delete_own','delete_any']);
+    if(!['owner_only','container','owner_or_grant'].includes(t.policy.mode)) fail('unsupported_policy');
+    if(t.policy.mode!=='owner_or_grant'&&(t.policy.owner_column!==undefined||t.policy.delegation!==undefined)) fail('bad_policy');
+    if(t.policy.mode==='owner_or_grant') {
+      const o=t.columns[t.policy.owner_column as string];
+      // Delegation is read from an existing registered source; no verbs, grants or foreign keys are involved.
+      if(!o||o.type!=='uuid'||o.nullable||!o.immutable||!Object.hasOwn(delegations,t.policy.delegation as string)||t.key_scope==='actor'||t.foreign_keys?.length||Object.keys(t.policy).some(k=>!['mode','owner_column','delegation'].includes(k))||Object.values(m.tables).some(x=>x.foreign_keys?.some(fk=>fk.table===name))) fail('bad_owner_or_grant_policy');
+    }
     if(t.policy.mode==='container') {
       if(!t.policy.read||!t.policy.insert) fail('policy_verbs_required');
       for(const [op,v] of Object.entries(t.policy)) if(op!=='mode'&&(!m.verbs[v!]||!(op==='read'?readAliases:writeAliases).includes(m.verbs[v!]))) fail('bad_policy_verb');

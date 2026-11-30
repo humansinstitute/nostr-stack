@@ -399,5 +399,48 @@ describe('application permission aliases and actor-keyed rows',()=>{
    expect((await request('matrix','manifest',{expected_manifest_version:2,manifest:x},'owner','PUT')).status).toBe(400);
   }
  });
+
+ test('owner_or_grant: owner or existing registered delegation only, immutable owner, revocation resets sync, no escalation from workspace grants',async()=>{
+  const [{manifest:active}]=await sql`SELECT manifest FROM nstack_app.manifests WHERE workspace_id=${w.id} AND app_npub=${npub('matrix')} AND approved ORDER BY version DESC LIMIT 1`;
+  const daily=()=>({profile:'MR',columns:{id:{type:'text',max_len:128},owner_actor_id:{type:'uuid',immutable:true},note_date:{type:'text',max_len:10},body:{type:'text',max_len:256}},indexes:[['owner_actor_id','note_date']],unique:[['owner_actor_id','note_date']],policy:{mode:'owner_or_grant',owner_column:'owner_actor_id',delegation:'daily_scope'}});
+  const next=(table:any)=>({...structuredClone(active),version:active.version+1,tables:{...structuredClone(active.tables),daily:table}});
+  for(const patch of [(t:any)=>{t.columns.owner_actor_id.nullable=true},(t:any)=>{delete t.columns.owner_actor_id.immutable},(t:any)=>{t.policy.delegation='workspace_members'},(t:any)=>{t.policy.read='matrix.task_read'},(t:any)=>{t.policy.owner_column='note_date'},(t:any)=>{t.key_scope='actor'},(t:any)=>{t.foreign_keys=[{columns:['id'],table:'items',references:['id'],on_delete:'restrict'}]}]){
+   const t=daily();patch(t);expect((await request('matrix','manifest',{expected_manifest_version:active.version,manifest:next(t)},'owner','PUT')).status).toBe(400);
+  }
+  expect((await request('matrix','manifest',{expected_manifest_version:active.version,manifest:next(daily())},'owner','PUT')).status).toBe(200);
+  expect((await request('matrix','manifest/approve',{manifest_version:active.version+1})).status).toBe(200);
+  const put=(key:string,owner:string,data:any,actor:string,v='0',method='POST')=>request('matrix',`tables/daily/rows/${key}`,{client_mutation_id:randomUUID(),expected_row_version:v,data:{owner_actor_id:actors[owner].id,...data}},actor,method);
+  const get=(key:string,actor:string)=>request('matrix',`tables/daily/rows/${key}`,undefined,actor,'GET');
+  const list=async(actor:string)=>(await request('matrix','tables/daily/query',{},actor)).rows.map((r:any)=>r.id);
+  const missing=await get('nothing','member');
+  expect((await put('own','owner',{note_date:'2026-11-30',body:'mine'},'owner')).status).toBe(200);
+  // No delegation, including a workspace-level daily_note grant: neutral denial for read, write and forged owner.
+  await sql`INSERT INTO flightdeck_pg_permission_grants(workspace_id,principal_type,principal_actor_id,resource_type,permission,created_by_actor_id) VALUES(${w.id},'actor',${actors.agent.id},'workspace','daily_note.write',${actors.owner.id})`;
+  expect(await get('own','agent')).toEqual(missing);expect(await get('own','member')).toEqual(missing);
+  expect((await put('forged','owner',{note_date:'2026-12-01',body:'x'},'agent')).status).toBe(404);
+  expect((await put('own','owner',{body:'x'},'agent','1','PATCH')).status).toBe(404);
+  expect(await list('agent')).toEqual([]);
+  // Read-only delegation reads but cannot write; delegation to another actor does not apply to this one.
+  await sql`INSERT INTO flightdeck_pg_daily_scope_agent_access(workspace_id,owner_actor_id,agent_actor_id,can_read,can_write,created_by_actor_id,updated_by_actor_id) VALUES(${w.id},${actors.owner.id},${actors.agent.id},true,false,${actors.owner.id},${actors.owner.id})`;
+  expect((await get('own','agent')).row.body).toBe('mine');expect(await get('own','member')).toEqual(missing);
+  expect(await list('agent')).toEqual(['own']);expect(await list('member')).toEqual([]);
+  expect((await put('own','owner',{body:'x'},'agent','1','PATCH')).status).toBe(404);
+  const snapshot=await request('matrix','sync',{limit:200},'agent');expect(snapshot.rows.filter((r:any)=>r.logical_table==='daily').map((r:any)=>r.id)).toEqual(['own']);
+  // Write delegation lets the agent write for that owner only, with provenance preserved and the owner immutable.
+  await sql`UPDATE flightdeck_pg_daily_scope_agent_access SET can_write=true WHERE workspace_id=${w.id} AND owner_actor_id=${actors.owner.id} AND agent_actor_id=${actors.agent.id}`;
+  const edited=await put('own','owner',{body:'agent edit'},'agent','1','PATCH');expect(edited.row,JSON.stringify(edited)).toMatchObject({body:'agent edit',created_by_actor_id:actors.owner.id,updated_by_actor_id:actors.agent.id});
+  const made=await put('by-agent','owner',{note_date:'2026-12-02',body:'new'},'agent');expect(made.row).toMatchObject({created_by_actor_id:actors.agent.id,owner_actor_id:actors.owner.id});
+  expect((await get('by-agent','owner')).row.body).toBe('new');
+  expect((await put('other','member',{note_date:'2026-12-03',body:'x'},'agent')).status).toBe(404);
+  expect((await request('matrix','tables/daily/rows/own',{client_mutation_id:randomUUID(),expected_row_version:'2',data:{owner_actor_id:actors.agent.id}},'agent','PATCH')).code).toBe('immutable_column');
+  expect((await put('dup','owner',{note_date:'2026-11-30',body:'dup'},'owner')).status).toBe(422);
+  // Revocation: reads become neutral denials and an existing sync cursor must reset.
+  const first=await request('matrix','sync',{limit:1},'agent');expect(first.has_more).toBe(true);
+  await sql`UPDATE flightdeck_pg_daily_scope_agent_access SET revoked_at=now() WHERE workspace_id=${w.id} AND owner_actor_id=${actors.owner.id} AND agent_actor_id=${actors.agent.id}`;
+  expect(await get('own','agent')).toEqual(missing);expect(await list('agent')).toEqual([]);
+  expect(await request('matrix','sync',{limit:1,cursor:first.cursor},'agent')).toMatchObject({reset_required:true,rows:[]});
+  expect((await put('own','owner',{body:'again'},'agent','2','PATCH')).status).toBe(404);
+  expect((await get('own','owner')).row.body).toBe('agent edit');
+ });
 });
 });

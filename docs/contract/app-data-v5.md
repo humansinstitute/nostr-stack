@@ -168,6 +168,25 @@ reused mutation ID returns 409. Receipts currently have no expiry (exceeding the
 seven-day minimum). Rejected attempts produce no receipt or journal entry.
 Actor predicates are not exposed by v5 yet.
 
+### Personal delegated records (`owner_or_grant`)
+
+`policy: {mode:'owner_or_grant', owner_column, delegation}` (no verbs, null container). The
+owner column must be a non-null immutable uuid column holding the owner actor id.
+`delegation` names an entry of a closed engine registry of **existing** owner-to-actor
+delegation sources; currently `daily_scope` (`flightdeck_pg_daily_scope_agent_access`,
+the same table the Daily Scope routes use). An actor may read a row when it is the owner or
+holds a non-revoked delegation with `can_read`; insert/update/delete additionally need
+`can_write`, and an insert's owner column must name the caller or a delegating owner.
+Workspace-level `daily_note.*` grants, group membership or workspace roles confer nothing.
+`created_by_actor_id` keeps the writer (provenance), `updated_by_actor_id` the latest
+writer. Queries and sync resolve delegating owners into the SQL predicate. The installer
+attaches the platform `fd_record_reset` trigger to the delegation table so every
+delegation change advances `access_revision` (clients reset and discard delegated rows),
+and adds the table to the authority lock. Foreign keys to/from these tables and actor
+key scope are refused. This does not create, edit or revoke delegations; those remain on
+the Daily Scope routes. Note `unique` lists include tombstones, so applications that
+need re-creation of a deleted unique value should update rather than delete.
+
 ### Atomic batches and declarative column rules
 
 POST `batch` with `{client_mutation_id, ops:[{table,key,kind:insert|update|delete,
