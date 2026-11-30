@@ -39,6 +39,7 @@ export async function adoptIdentityTable(sql:Db,target:AdoptionTarget) {
  if(!b) fail('compiled_binding_required',409);
  if(b.migration_id===target.migration_id&&b.schema_name===target.schema&&b.physical_table===target.table)return {replayed:true,report};
  if(b.migration_id||b.state!=='active')fail('binding_migration_conflict',409);
+ if(b.key_scope==='actor')fail('actor_key_adoption_requires_release',409);
  // Target must have exactly the same columns and constraints as the approved compiled table.
  const expected=await sql`SELECT column_name,data_type,is_nullable FROM information_schema.columns WHERE table_schema=${b.schema_name} AND table_name=${b.physical_table} ORDER BY ordinal_position`;
  const observed=report.columns.map(({column_name,data_type,is_nullable})=>({column_name,data_type,is_nullable}));

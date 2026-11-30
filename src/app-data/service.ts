@@ -47,10 +47,17 @@ export async function stage(ctx:Context,input:any) {
   if(same) {if(same.checksum!==h) fail('manifest_version_reused',409);return {manifest_version:m.version,checksum:h,approved:same.approved};}
   const [last]=await sql`SELECT version,manifest FROM nstack_app.manifests WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} ORDER BY version DESC LIMIT 1`;
   if((last?.version??0)!==input.expected_manifest_version||m.version!==(last?.version??0)+1) fail('manifest_conflict',409);
-  additive(last?.manifest,m);
+  additive(last?.manifest,m);await aliasesRegistered(sql,m);
   await sql`INSERT INTO nstack_app.manifests(workspace_id,app_npub,version,checksum,manifest) VALUES(${ctx.workspace},${ctx.app},${m.version},${h},${sql.json(m as any)})`;
   return {manifest_version:m.version,checksum:h,approved:false};
  });
+}
+/** Verbs may only alias permissions that are registered as channel-anchored in this deployment. */
+async function aliasesRegistered(sql:Db,m:Manifest) {
+ const wanted=[...new Set(Object.values(m.verbs))];
+ if(!wanted.length) return;
+ const known=await sql`SELECT permission FROM flightdeck_pg_permission_definitions WHERE resource_type='channel' AND permission=ANY(${wanted}::text[])`;
+ if(known.length!==wanted.length) fail('unregistered_verb_alias',422);
 }
 async function registered(sql:Db,ctx:Context) {
  const [r]=await sql`SELECT * FROM nstack_app.registrations WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app}`;
@@ -71,7 +78,7 @@ export async function approve(ctx:Context,input:any) {
   if(next.approved) return {manifest_version:next.version,checksum:next.checksum,approved:true};
   const [prior]=await sql`SELECT manifest,version FROM nstack_app.manifests WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND approved ORDER BY version DESC LIMIT 1`;
   if((prior?.version??0)!==next.version-1) fail('approval_order_conflict',409);
-  validateManifest(next.manifest);additive(prior?.manifest,next.manifest);
+  validateManifest(next.manifest);additive(prior?.manifest,next.manifest);await aliasesRegistered(sql,next.manifest);
   const m:Manifest=next.manifest,s=ident(r.schema_name);
   if(!prior) await sql.unsafe(`CREATE SCHEMA ${s} AUTHORIZATION nstack_app_owner`);
   for(const [name,t] of Object.entries(m.tables)) {
@@ -81,17 +88,18 @@ export async function approve(ctx:Context,input:any) {
     const columns=Object.entries(t.columns).map(([c,d])=>columnSql(c,d)+(checks(c,d)?' '+checks(c,d):''));
     columns.push(`workspace_id uuid NOT NULL CHECK(workspace_id=${literal(ctx.workspace)}::uuid)`,`container_id uuid`,`row_version bigint NOT NULL CHECK(row_version>=1)`,`created_at timestamptz NOT NULL`,`created_by_actor_id uuid NOT NULL`,`deleted_at timestamptz`);
     if(t.profile==='MR') columns.push('updated_at timestamptz NOT NULL','updated_by_actor_id uuid NOT NULL');
-    columns.push('PRIMARY KEY(id)','UNIQUE(id,workspace_id,container_id)','UNIQUE(id,workspace_id,created_by_actor_id)');
+    if(t.key_scope==='actor') columns.push('PRIMARY KEY(created_by_actor_id,id)');
+    else columns.push('PRIMARY KEY(id)','UNIQUE(id,workspace_id,container_id)','UNIQUE(id,workspace_id,created_by_actor_id)');
     columns.push(t.policy.mode==='container'?'CHECK(container_id IS NOT NULL)':'CHECK(container_id IS NULL)');
     for(const u of t.unique??[]) columns.push(`UNIQUE(${u.map(ident).join(',')})`);
     await sql.unsafe(`CREATE TABLE ${q} (${columns.join(',')})`);
-    await sql`INSERT INTO nstack_app.bindings(workspace_id,app_npub,logical_table,schema_name,physical_table,state,profile) VALUES(${ctx.workspace},${ctx.app},${name},${r.schema_name},${name},'active',${t.profile})`;
+    await sql`INSERT INTO nstack_app.bindings(workspace_id,app_npub,logical_table,schema_name,physical_table,state,profile,key_scope) VALUES(${ctx.workspace},${ctx.app},${name},${r.schema_name},${name},'active',${t.profile},${t.key_scope??'global'})`;
     await sql.unsafe(`CREATE TRIGGER app_data_guard BEFORE INSERT OR UPDATE OR DELETE ON ${q} FOR EACH ROW EXECUTE FUNCTION nstack_app.guard()`);
     await sql.unsafe(`ALTER TABLE ${q} ENABLE ALWAYS TRIGGER app_data_guard`);
     await sql.unsafe(`CREATE TRIGGER app_data_capture AFTER INSERT OR UPDATE ON ${q} FOR EACH ROW EXECUTE FUNCTION nstack_app.capture(${literal(t.policy.mode)})`);
     await sql.unsafe(`ALTER TABLE ${q} ENABLE ALWAYS TRIGGER app_data_capture`);
     await sql.unsafe(`GRANT USAGE ON SCHEMA ${s} TO nstack_app_runtime; GRANT SELECT ON ${q} TO nstack_app_runtime`);
-    await sql.unsafe(`CREATE INDEX ON ${q}(created_by_actor_id,id)`);
+    if(t.key_scope!=='actor') await sql.unsafe(`CREATE INDEX ON ${q}(created_by_actor_id,id)`);
     if(t.policy.mode==='container') await sql.unsafe(`CREATE INDEX ON ${q}(container_id,id)`);
    } else {
     for(const [c,d] of Object.entries(t.columns)) {
@@ -107,7 +115,7 @@ export async function approve(ctx:Context,input:any) {
      }
     }
    }
-   for(const index of t.indexes) if(!old?.indexes.some(i=>digest(i)===digest(index))) await sql.unsafe(`CREATE INDEX ${ident('ix_'+digest([name,index]).slice(0,24))} ON ${q}(${index.map(ident).join(',')}${index.at(-1)==='id'?'':',id'})`);
+   for(const index of t.indexes) if(!old?.indexes.some(i=>digest(i)===digest(index))) await sql.unsafe(`CREATE INDEX ${ident('ix_'+digest([name,index]).slice(0,24))} ON ${q}(${index.map(ident).join(',')}${tieSql(t,index)})`);
   }
   // All tables exist before scoped foreign keys are installed; no forward-reference ordering hazard.
   for(const [name,t] of Object.entries(m.tables)) if(!prior?.manifest.tables[name]) for(const fk of t.foreign_keys??[]) {
@@ -119,6 +127,9 @@ export async function approve(ctx:Context,input:any) {
   return {manifest_version:next.version,checksum:next.checksum,approved:true};
  });
 }
+/** Stable tie-break columns appended after the declared index (unique across actors for actor-keyed tables). */
+const tie=(t:Table)=>t.key_scope==='actor'?['id','created_by_actor_id']:['id'];
+const tieSql=(t:Table,index:string[])=>tie(t).filter(c=>!index.includes(c)).map(c=>','+c).join('');
 function table(m:Manifest,name:string):Table {ident(name);if(!Object.hasOwn(m.tables,name)) fail('unavailable',404);return m.tables[name];}
 async function rowAllowed(sql:Db,ctx:Context,w:any,actor:any,t:Table,m:Manifest,row:any,op='read') {
  if(t.policy.mode==='owner_only') return row.created_by_actor_id===actor.id;
@@ -131,9 +142,12 @@ async function location(sql:Db,r:any,name:string) {
  if(!b) fail('unavailable',404);
  return `${ident(b.schema_name)}.${ident(b.physical_table)}`;
 }
-async function readPhysical(sql:Db,r:any,name:string,key:string) {
+async function readPhysical(sql:Db,r:any,name:string,key:string,owner?:string) {
  const q=await location(sql,r,name);
- const [found]=await sql.unsafe(`SELECT nstack_app.serialize($1,$3,$4,to_jsonb(t)) AS row FROM ${q} t WHERE workspace_id=$1 AND id::text=$2`,[r.workspace_id,key,r.app_npub,name]);
+ // Actor-keyed tables address only the caller's own row for a plain id.
+ const actorKeyed=r.manifest.tables[name]?.key_scope==='actor';
+ if(actorKeyed&&!owner) fail('unavailable',404);
+ const [found]=await sql.unsafe(`SELECT nstack_app.serialize($1,$3,$4,to_jsonb(t)) AS row FROM ${q} t WHERE workspace_id=$1 AND id::text=$2${actorKeyed?' AND created_by_actor_id=$5::uuid':''}`,actorKeyed?[r.workspace_id,key,r.app_npub,name,owner!]:[r.workspace_id,key,r.app_npub,name]);
  return found?.row;
 }
 async function verifyBinding(sql:Db,ctx:Context,r:any,name:string) {
@@ -145,7 +159,7 @@ async function verifyBinding(sql:Db,ctx:Context,r:any,name:string) {
 export async function read(ctx:Context,name:string,key:string) {
  return transaction(ctx,false,async(sql,w,actor)=>{
   const r=await active(sql,ctx),t=table(r.manifest,name);await verifyBinding(sql,ctx,r,name);
-  const row=await readPhysical(sql,r,name,key);
+  const row=await readPhysical(sql,r,name,key,actor.id);
   if(!row||row.deleted_at||!await rowAllowed(sql,ctx,w,actor,t,r.manifest,row)) fail('unavailable',404);
   return {row};
  });
@@ -160,11 +174,11 @@ export async function mutate(ctx:Context,name:string,key:string,input:any,kind:'
   const [receipt]=await sql`SELECT * FROM nstack_app.receipts WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND actor_id=${actor.id} AND client_mutation_id=${input.client_mutation_id}`;
   if(receipt) {
    if(receipt.request_sha256!==h) fail('mutation_id_reused',409);
-   const now=await readPhysical(sql,r,name,key);
+   const now=await readPhysical(sql,r,name,key,actor.id);
    if(!now||!await rowAllowed(sql,ctx,w,actor,t,r.manifest,now)) return {status:'committed',client_mutation_id:input.client_mutation_id,replayed:true,unavailable:true};
    return {...receipt.result,replayed:true};
   }
-  const current=await readPhysical(sql,r,name,key);
+  const current=await readPhysical(sql,r,name,key,actor.id);
   const scope=current??{created_by_actor_id:actor.id,container_id:input.container_id??null};
   if(!await rowAllowed(sql,ctx,w,actor,t,r.manifest,scope,kind==='update'?'update':kind==='delete'?'delete':'insert')) fail('unavailable',404);
   if(current&&!await rowAllowed(sql,ctx,w,actor,t,r.manifest,current)) fail('unavailable',404);
@@ -222,7 +236,7 @@ export async function query(ctx:Context,name:string,input:any) {
   if(!t.columns[column]||t.columns[column].nullable||!['asc','desc'].includes(dir)||['json','bool'].includes(t.columns[column].type)) fail('bad_order');
   const equality:string[]=[];
   for(const f of where) {fields(f,['column','op','value']);if(!t.columns[f.column]||!['eq','neq','is_null','in','lt','lte','gt','gte','prefix'].includes(f.op)) fail('bad_filter');if(f.op==='eq') equality.push(f.column);}
-  const indexes=[['id'],...t.indexes.map(i=>i.at(-1)==='id'?i:[...i,'id'])];
+  const indexes=[tie(t),...t.indexes.map(i=>[...i,...tie(t).filter(c=>!i.includes(c))])];
   const used=[...new Set([...where.map((f:any)=>f.column),column])];
   if(!indexes.some(i=>{const eq=equality.filter(c=>c!==column);return eq.every(c=>i.slice(0,eq.length).includes(c))&&i[eq.length]===column&&used.every(c=>[...eq,column].includes(c));})) fail('index_required');
   const vis=await visibility(sql,ctx,w,actor,t,r.manifest),params=vis.params,clauses=[vis.clause,'workspace_id=$2::uuid','deleted_at IS NULL'];params.push(ctx.workspace);
@@ -241,14 +255,15 @@ export async function query(ctx:Context,name:string,input:any) {
    if(state.kind!=='query'||state.fingerprint!==fingerprint) fail('cursor_query_mismatch');
    if(state.version!==r.version) fail('reset_required',409);
    const comparison=dir==='asc'?'>':'<';
-   clauses.push(column==='id'?`id ${comparison} ${bind(state.id)}`:`(${ident(column)},id) ${comparison} (${bind(state.value)},${bind(state.id)})`);
+   const tupleCols=[...column==='id'?[]:[column],...tie(t)],tupleVals=[...column==='id'?[]:[state.value],state.id,...t.key_scope==='actor'?[state.actor]:[]];
+   clauses.push(tupleCols.length===1?`${ident(tupleCols[0])} ${comparison} ${bind(tupleVals[0])}`:`(${tupleCols.map(ident).join(',')}) ${comparison} (${tupleVals.map(bind).join(',')})`);
   }
-  const q=`SELECT nstack_app.serialize(workspace_id,${bind(ctx.app)},${bind(name)},to_jsonb(t)) AS row FROM ${await location(sql,r,name)} t WHERE ${clauses.join(' AND ')} ORDER BY ${ident(column)} ${dir},id ${dir} LIMIT ${bind(limit+1)}`;
+  const q=`SELECT nstack_app.serialize(workspace_id,${bind(ctx.app)},${bind(name)},to_jsonb(t)) AS row FROM ${await location(sql,r,name)} t WHERE ${clauses.join(' AND ')} ORDER BY ${ident(column)} ${dir},${tie(t).map(c=>c+' '+dir).join(',')} LIMIT ${bind(limit+1)}`;
   const found=await sql.unsafe(q,params),rows:any[]=[];let bytes=0;
   for(const f of found.slice(0,limit)){bytes+=Buffer.byteLength(JSON.stringify(f.row));if(bytes>1_000_000)break;rows.push(f.row);}
   if(found.length&&!rows.length) fail('row_too_large',413);
   const more=found.length>rows.length,last=rows.at(-1);
-  const after=more?await saveCursor(sql,ctx,actor,{kind:'query',fingerprint,version:r.version,id:last.id,value:last[column]}):null;
+  const after=more?await saveCursor(sql,ctx,actor,{kind:'query',fingerprint,version:r.version,id:last.id,actor:last.created_by_actor_id,value:last[column]}):null;
   return {rows,after,has_more:more};
  });
 }

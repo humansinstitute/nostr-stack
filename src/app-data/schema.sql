@@ -18,6 +18,8 @@ CREATE TABLE IF NOT EXISTS nstack_app.bindings (
  migration_id uuid, profile text NOT NULL CHECK(profile IN ('MR','IH')),
  PRIMARY KEY(workspace_id,app_npub,logical_table), UNIQUE(schema_name,physical_table)
 );
+-- Additive: existing bindings keep global keys and are never reinterpreted.
+ALTER TABLE nstack_app.bindings ADD COLUMN IF NOT EXISTS key_scope text NOT NULL DEFAULT 'global' CHECK(key_scope IN ('global','actor'));
 CREATE TABLE IF NOT EXISTS nstack_app.receipts (
  workspace_id uuid NOT NULL, app_npub text NOT NULL, actor_id uuid NOT NULL, client_mutation_id text NOT NULL,
  request_sha256 text NOT NULL, result jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),
@@ -66,22 +68,25 @@ DECLARE c record; m jsonb; BEGIN
  RETURN r||jsonb_build_object('row_version',r->>'row_version');
 END $$;
 CREATE OR REPLACE FUNCTION nstack_app.capture() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,nstack_app AS $$
-DECLARE b nstack_app.bindings; r jsonb; p bigint; f text; acl jsonb; op text; BEGIN
+DECLARE b nstack_app.bindings; r jsonb; p bigint; f text; acl jsonb; op text; k text; ck jsonb; BEGIN
  IF TG_OP='UPDATE' AND to_jsonb(NEW)=to_jsonb(OLD) THEN RETURN NEW; END IF;
  SELECT * INTO STRICT b FROM nstack_app.bindings WHERE schema_name=TG_TABLE_SCHEMA AND physical_table=TG_TABLE_NAME;
  r:=nstack_app.serialize(b.workspace_id,b.app_npub,b.logical_table,to_jsonb(NEW)); f:='app:'||b.app_npub||':'||b.logical_table;
+ -- Actor-keyed tables journal under '<actor uuid>/<id>' ('/' cannot occur in a key), so equal ids stay distinct.
+ k:=CASE WHEN b.key_scope='actor' THEN NEW.created_by_actor_id::text||'/'||(r->>'id') ELSE r->>'id' END;
+ ck:=CASE WHEN b.key_scope='actor' THEN jsonb_build_object('id',r->'id','actor_id',r->'created_by_actor_id') ELSE jsonb_build_object('id',r->'id') END;
  acl:=jsonb_build_object('policy_mode',TG_ARGV[0],'owner_actor_id',NEW.created_by_actor_id,'container_id',NEW.container_id);
  op:=CASE WHEN NEW.deleted_at IS NOT NULL THEN 'delete' ELSE 'upsert' END;
  INSERT INTO public.flightdeck_pg_record_clock(workspace_id) VALUES(b.workspace_id) ON CONFLICT DO NOTHING;
  UPDATE public.flightdeck_pg_record_clock SET position=position+1 WHERE workspace_id=b.workspace_id RETURNING position INTO p;
  INSERT INTO public.flightdeck_pg_record_journal(workspace_id,position,family,id,operation,row,app_npub,logical_table,canonical_key,acl_context)
- VALUES(b.workspace_id,p,f,r->>'id',op,r,b.app_npub,b.logical_table,jsonb_build_object('id',r->'id'),acl);
- IF op='delete' THEN DELETE FROM public.flightdeck_pg_record_current WHERE workspace_id=b.workspace_id AND family=f AND id=r->>'id';
+ VALUES(b.workspace_id,p,f,k,op,r,b.app_npub,b.logical_table,ck,acl);
+ IF op='delete' THEN DELETE FROM public.flightdeck_pg_record_current WHERE workspace_id=b.workspace_id AND family=f AND id=k;
  ELSE INSERT INTO public.flightdeck_pg_record_current(workspace_id,family,id,row,app_npub,logical_table,canonical_key,acl_context,position)
- VALUES(b.workspace_id,f,r->>'id',r,b.app_npub,b.logical_table,jsonb_build_object('id',r->'id'),acl,p)
+ VALUES(b.workspace_id,f,k,r,b.app_npub,b.logical_table,ck,acl,p)
  ON CONFLICT(workspace_id,family,id) DO UPDATE SET row=EXCLUDED.row,acl_context=EXCLUDED.acl_context,position=EXCLUDED.position; END IF;
  INSERT INTO public.flightdeck_pg_record_heads(workspace_id,family,id,operation,position,bytes,context)
- VALUES(b.workspace_id,f,r->>'id',op,p,octet_length(r::text),acl)
+ VALUES(b.workspace_id,f,k,op,p,octet_length(r::text),acl)
  ON CONFLICT(workspace_id,family,id) DO UPDATE SET operation=EXCLUDED.operation,position=EXCLUDED.position,bytes=EXCLUDED.bytes,context=EXCLUDED.context;
  RETURN NEW;
 END $$;
@@ -98,7 +103,7 @@ DECLARE b nstack_app.bindings; q text; r jsonb; names text; values_sql text; upd
    EXECUTE format('INSERT INTO %s (%s) SELECT %s RETURNING to_jsonb(%I.*)',q,names,values_sql,b.physical_table) USING d INTO r;
  ELSE
    SELECT string_agg(format('%I=(jsonb_populate_record(NULL::%s,$1)).%I',key,q,key),',' ORDER BY key) INTO updates FROM jsonb_object_keys(d) key WHERE key NOT IN ('id','workspace_id','created_at','created_by_actor_id','container_id');
-   EXECUTE format('UPDATE %s SET %s WHERE id::text=$2 AND workspace_id=$3 AND row_version=$4 AND deleted_at IS NULL RETURNING to_jsonb(%I.*)',q,updates,b.physical_table) USING d,k,w,v INTO r;
+   EXECUTE format('UPDATE %s SET %s WHERE id::text=$2 AND workspace_id=$3 AND row_version=$4 AND deleted_at IS NULL AND (%L<>''actor'' OR created_by_actor_id=$5) RETURNING to_jsonb(%I.*)',q,updates,b.key_scope,b.physical_table) USING d,k,w,v,actor INTO r;
    IF r IS NULL THEN RAISE EXCEPTION 'app_data_cas_conflict'; END IF;
  END IF;
  RETURN nstack_app.serialize(w,a,t,r);

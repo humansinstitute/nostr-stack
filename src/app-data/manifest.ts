@@ -8,8 +8,12 @@ export function fields(value: any, keys: string[]) {
   if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(k=>!keys.includes(k))) fail('invalid_fields');
 }
 export type Column = {type:'uuid'|'text'|'int'|'bigint'|'bool'|'timestamptz'|'json';nullable?:boolean;default?:any;max_len?:number;enum?:string[];max_bytes?:number;schema?:any;immutable?:boolean};
-export type Table = {profile:'MR'|'IH';columns:Record<string,Column>;indexes:string[][];unique?:string[][];foreign_keys?:{columns:string[];table:string;references:string[];on_delete:'restrict'}[];policy:{mode:'owner_only'|'container';read?:string;insert?:string;update_own?:string;update_any?:string;delete_own?:string;delete_any?:string}};
-export type Manifest = {version:number;app_slug:string;verbs:Record<string,'file.read'|'file.write'>;tables:Record<string,Table>};
+export type Table = {profile:'MR'|'IH';key_scope?:'global'|'actor';columns:Record<string,Column>;indexes:string[][];unique?:string[][];foreign_keys?:{columns:string[];table:string;references:string[];on_delete:'restrict'}[];policy:{mode:'owner_only'|'container';read?:string;insert?:string;update_own?:string;update_any?:string;delete_own?:string;delete_any?:string}};
+export type Manifest = {version:number;app_slug:string;verbs:Record<string,string>;tables:Record<string,Table>};
+/** Existing channel-anchored registered permissions an app verb may alias, by class. Grant-management
+ * (channel.manage/grant/grants.*) and every workspace/scope-anchored permission are deliberately absent. */
+export const readAliases=['channel.read','task.read','doc.read','file.read','audio_note.read'];
+export const writeAliases=['channel.write','task.create','task.update','task.comment','comment.create','doc.write','file.write','audio_note.write'];
 const system = ['workspace_id','row_version','created_at','updated_at','created_by_actor_id','updated_by_actor_id','deleted_at','container_id'];
 export const literal = (v:any):string => v===null?'NULL':typeof v==='boolean'?(v?'TRUE':'FALSE'):typeof v==='number'&&Number.isFinite(v)?String(v):typeof v==='object'?`'${JSON.stringify(v).replaceAll("'","''")}'::jsonb`:`'${String(v).replaceAll("'","''")}'`;
 function schema(s:any, depth=0) {
@@ -24,12 +28,14 @@ export function validateManifest(m:any): asserts m is Manifest {
   if(!Number.isSafeInteger(m.version)||m.version<1||!/^[a-z][a-z0-9_]{0,31}$/.test(m.app_slug)) fail('bad_manifest');
   fields(m.verbs,Object.keys(m.verbs??{}));
   if(Object.keys(m.verbs).length>64) fail('too_many_verbs');
-  for(const [v,alias] of Object.entries(m.verbs)) if(!v.startsWith(m.app_slug+'.')||!/^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$/.test(v)||!['file.read','file.write'].includes(alias as string)) fail('bad_verb');
+  for(const [v,alias] of Object.entries(m.verbs)) if(!v.startsWith(m.app_slug+'.')||!/^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$/.test(v)||![...readAliases,...writeAliases].includes(alias as string)) fail('bad_verb');
   fields(m.tables,Object.keys(m.tables??{}));
   if(Object.keys(m.tables).length<1||Object.keys(m.tables).length>100) fail('table_limit');
   for(const [name,t] of Object.entries(m.tables) as [string,Table][]) {
-    ident(name); fields(t,['profile','columns','indexes','unique','foreign_keys','policy']);
+    ident(name); fields(t,['profile','key_scope','columns','indexes','unique','foreign_keys','policy']);
     if(!['MR','IH'].includes(t.profile)) fail('unsupported_profile');
+    if(t.key_scope!==undefined&&!['global','actor'].includes(t.key_scope)) fail('bad_key_scope');
+    if(t.key_scope==='actor'&&(t.foreign_keys?.length||t.policy?.update_any||t.policy?.delete_any||Object.values(m.tables).some(o=>o!==t&&o.foreign_keys?.some(fk=>fk.table===name)))) fail('actor_key_scope_unsupported');
     fields(t.columns,Object.keys(t.columns??{}));
     if(Object.keys(t.columns).length>64-system.length||!t.columns.id||!['uuid','text'].includes(t.columns.id.type)||t.columns.id.nullable||'default' in t.columns.id) fail('bad_columns');
     for(const [c,d] of Object.entries(t.columns)) {
@@ -50,7 +56,7 @@ export function validateManifest(m:any): asserts m is Manifest {
     if(!['owner_only','container'].includes(t.policy.mode)) fail('unsupported_policy');
     if(t.policy.mode==='container') {
       if(!t.policy.read||!t.policy.insert) fail('policy_verbs_required');
-      for(const [op,v] of Object.entries(t.policy)) if(op!=='mode'&&(!m.verbs[v!]||m.verbs[v!]!==(op==='read'?'file.read':'file.write'))) fail('bad_policy_verb');
+      for(const [op,v] of Object.entries(t.policy)) if(op!=='mode'&&(!m.verbs[v!]||!(op==='read'?readAliases:writeAliases).includes(m.verbs[v!]))) fail('bad_policy_verb');
     }
     for(const fk of t.foreign_keys??[]) {
       fields(fk,['columns','table','references','on_delete']);
@@ -73,7 +79,7 @@ export function additive(old:Manifest|undefined,m:Manifest) {
   if(old.app_slug!==m.app_slug) fail('non_additive',409);
   for(const [v,a] of Object.entries(old.verbs)) if(m.verbs[v]!==a) fail('non_additive',409);
   for(const [n,t] of Object.entries(old.tables)) {
-    const next=m.tables[n];if(!next||t.profile!==next.profile||digest(t.policy)!==digest(next.policy)||digest(t.unique??[])!==digest(next.unique??[])||digest(t.foreign_keys??[])!==digest(next.foreign_keys??[])) fail('non_additive',409);
+    const next=m.tables[n];if(!next||t.profile!==next.profile||(t.key_scope??'global')!==(next.key_scope??'global')||digest(t.policy)!==digest(next.policy)||digest(t.unique??[])!==digest(next.unique??[])||digest(t.foreign_keys??[])!==digest(next.foreign_keys??[])) fail('non_additive',409);
     for(const index of t.indexes) if(!next.indexes.some(i=>digest(i)===digest(index))) fail('non_additive',409);
     for(const [c,d] of Object.entries(t.columns)) {
       const nd=next.columns[c];if(!nd) fail('non_additive',409);

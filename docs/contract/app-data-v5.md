@@ -102,9 +102,34 @@ same-namespace single-id foreign keys with `on_delete: restrict`. Foreign keys
 include workspace plus container/owner scope. Parent readability and tombstones
 are checked before writes. Unsupported grammar is rejected, never ignored.
 
-Policies are `owner_only` and `container`. Declared verbs currently map to the
-existing file.read/file.write PG authority; arbitrary new grant verbs,
-owner_or_grants, workspace_members, app_service_only and generic container
+Policies are `owner_only` and `container`. Declared verbs are aliases of
+**existing registered channel-anchored permissions** (additive; manifests using
+file.read/file.write are unchanged). Read class: `channel.read`, `task.read`,
+`doc.read`, `file.read`, `audio_note.read`. Write class: `channel.write`,
+`task.create`, `task.update`, `task.comment`, `comment.create`, `doc.write`,
+`file.write`, `audio_note.write`. `policy.read` must alias the read class and
+insert/update/delete verbs the write class. Grant-management (`channel.manage`,
+`channel.grant`, `channel.grants.*`) and workspace/scope permissions are refused
+(`bad_verb`). Staging and approval also require each alias to exist as a channel
+resource in `flightdeck_pg_permission_definitions` (`unregistered_verb_alias`).
+An alias only names which existing grant is checked on the row's container
+channel at request time; it creates or widens no grant, and revocation/other-channel
+grants deny neutrally. Because a write-class alias is chosen per operation, a manager
+approving a manifest should review which grant each operation needs.
+
+Optional `table.key_scope` is `global` (default, the existing physical `PRIMARY KEY(id)`)
+or `actor`. Actor-keyed tables (new tables only; changing the scope of an existing table
+is `non_additive`) use `PRIMARY KEY(created_by_actor_id,id)`. The URL key is the plain id
+and always addresses the caller's own row, so equal ids from different actors never
+collide and cause no existence oracle; other actors' rows are reachable only through
+authorized queries/sync, which tie-break on `(id,created_by_actor_id)`. Their journal id
+is `<actor uuid>/<id>` with `canonical_key` `{id,actor_id}`; `row.id` stays plain. They
+cannot declare foreign keys (or be referenced) or `update_any`/`delete_any`, and cannot
+be adopted by `adoptIdentityTable`. Global-key tables still reveal key existence on
+collision by design. Re-run the (idempotent) installer before using actor keys; it adds
+`bindings.key_scope DEFAULT 'global'` and replaces `capture`/`write_row`.
+
+Policies other than those listed remain gated: owner_or_grants, workspace_members, app_service_only and generic container
 membership modes remain gated. Approval does not create grants. The actor must
 be a current member; existing PG group/grant decisions are reused. The candidate
 does not claim untested delegation parity.

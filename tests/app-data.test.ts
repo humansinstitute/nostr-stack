@@ -53,7 +53,7 @@ beforeAll(async()=>{
  [channel]=await sql`INSERT INTO flightdeck_pg_channels(workspace_id,scope_id,name,kind,created_by_actor_id) VALUES(${w.id},${scope.id},'Shared','channel',${actors.owner.id}) RETURNING *`;
  await sql`INSERT INTO flightdeck_pg_permission_grants(workspace_id,principal_type,principal_actor_id,resource_type,permission,created_by_actor_id) VALUES(${w.id},'actor',${actors.owner.id},'workspace','workspace.manage',${actors.owner.id})`;
  for(const s of ['owner','agent']) for(const p of ['file.read','file.write','channel.read'])await sql`INSERT INTO flightdeck_pg_permission_grants(workspace_id,principal_type,principal_actor_id,resource_type,resource_channel_id,permission,created_by_actor_id) VALUES(${w.id},'actor',${actors[s].id},'channel',${channel.id},${p},${actors.owner.id})`;
- for(const label of apps)await sql`INSERT INTO workspace_apps(workspace_owner_npub,app_npub,app_name,created_by_npub) VALUES(${npub('owner')},${npub(label)},${label},${npub('owner')})`;
+ for(const label of [...apps,'matrix'])await sql`INSERT INTO workspace_apps(workspace_owner_npub,app_npub,app_name,created_by_npub) VALUES(${npub('owner')},${npub(label)},${label},${npub('owner')})`;
 },90000);
 afterAll(async()=>{await closeAppData();await sql.end();});
 for(const label of apps)test(`${label}: independent registration, staged schema, CRUD, CAS, receipts, evolution and sync`,async()=>{
@@ -219,5 +219,123 @@ test('revoked replay redacts payload and revocation recovery resets caches; roll
  const recovery=await request('notes','sync',{cursor:synced.cursor},'agent');expect(recovery.reset_required).toBe(true);
  await sql`DELETE FROM flightdeck_pg_workspace_memberships WHERE workspace_id=${w.id} AND actor_id=${actors.agent.id}`;
  expect((await request('notes','tables/records/rows/revoke',body,'agent')).status).toBe(404);
+});
+
+describe('application permission aliases and actor-keyed rows',()=>{
+ const matrix=(over:any={})=>({version:1,app_slug:'matrix',verbs:{'matrix.task_read':'task.read','matrix.task_write':'task.update','matrix.chat_read':'channel.read','matrix.chat_write':'channel.write','matrix.doc_write':'doc.write'},tables:{
+  items:{profile:'MR',columns:{id:{type:'text',max_len:128},title:{type:'text',max_len:128}},indexes:[['title']],policy:{mode:'container',read:'matrix.task_read',insert:'matrix.task_write',update_own:'matrix.task_write',update_any:'matrix.task_write',delete_own:'matrix.task_write',delete_any:'matrix.task_write'}},
+  marks:{profile:'MR',key_scope:'actor',columns:{id:{type:'text',max_len:128},note:{type:'text',max_len:64}},indexes:[['note']],policy:{mode:'container',read:'matrix.task_read',insert:'matrix.task_write',update_own:'matrix.task_write',delete_own:'matrix.task_write'}},
+  prefs:{profile:'MR',key_scope:'actor',columns:{id:{type:'text',max_len:128},value:{type:'text',max_len:64}},indexes:[],policy:{mode:'owner_only'}}
+ },...over});
+ const grant=async(actor:string,permission:string,channelId=channel.id)=>(await sql`INSERT INTO flightdeck_pg_permission_grants(workspace_id,principal_type,principal_actor_id,resource_type,resource_channel_id,permission,created_by_actor_id) VALUES(${w.id},'actor',${actors[actor].id},'channel',${channelId},${permission},${actors.owner.id}) RETURNING id`)[0].id;
+ const revoke=(id:string)=>sql`UPDATE flightdeck_pg_permission_grants SET revoked_at=now() WHERE id=${id}`;
+ const rows=(table:string,key:string,body:any,actor:string,method='POST')=>request('matrix',`tables/${table}/rows/${key}`,body,actor,method);
+ test('manifest rejects aliases outside the registered channel-resource classes and wrong-class policy verbs',async()=>{
+  expect((await request('matrix','registration',{})).status).toBe(200);
+  for(const alias of ['channel.manage','channel.grant','channel.grants.manage','workspace.manage','org_data.write','scope.manage','daily_note.write','invented.permission']){
+   const m:any=matrix();m.verbs['matrix.task_write']=alias;
+   expect(await request('matrix','manifest',{expected_manifest_version:0,manifest:m},'owner','PUT'),alias).toMatchObject({status:400,code:'bad_verb'});
+  }
+  const writeAsRead:any=matrix();writeAsRead.tables.items.policy.read='matrix.task_write';
+  expect(await request('matrix','manifest',{expected_manifest_version:0,manifest:writeAsRead},'owner','PUT')).toMatchObject({status:400,code:'bad_policy_verb'});
+  const readAsWrite:any=matrix();readAsWrite.tables.items.policy.insert='matrix.task_read';
+  expect(await request('matrix','manifest',{expected_manifest_version:0,manifest:readAsWrite},'owner','PUT')).toMatchObject({status:400,code:'bad_policy_verb'});
+  for(const bad of [{foreign_keys:[{columns:['id'],table:'items',references:['id'],on_delete:'restrict'}]},{policy:{mode:'container',read:'matrix.task_read',insert:'matrix.task_write',update_any:'matrix.task_write'}},{key_scope:'tenant'}]){
+   const m:any=matrix();Object.assign(m.tables.marks,bad);
+   expect((await request('matrix','manifest',{expected_manifest_version:0,manifest:m},'owner','PUT')).status).toBe(400);
+  }
+ });
+ test('alias must exist in the deployed channel permission registry',async()=>{
+  const [def]=await sql`SELECT permission,resource_type,description FROM flightdeck_pg_permission_definitions WHERE permission='doc.write'`;
+  const saved=await sql`SELECT * FROM flightdeck_pg_permission_grants WHERE permission='doc.write'`;expect(saved).toHaveLength(0);
+  await sql`DELETE FROM flightdeck_pg_permission_definitions WHERE permission='doc.write'`;
+  try{expect(await request('matrix','manifest',{expected_manifest_version:0,manifest:matrix()},'owner','PUT')).toMatchObject({status:422,code:'unregistered_verb_alias'});}
+  finally{await sql`INSERT INTO flightdeck_pg_permission_definitions(permission,resource_type,description) VALUES(${def.permission},${def.resource_type},${def.description})`;}
+  expect((await request('matrix','manifest',{expected_manifest_version:0,manifest:matrix()},'owner','PUT')).approved).toBe(false);
+  expect((await request('matrix','manifest/approve',{manifest_version:1})).status).toBe(200);
+ });
+ test('positive/negative authorization matrix reuses existing grants, never grants or escalates, and revocation is neutral',async()=>{
+  const [other]=await sql`INSERT INTO flightdeck_pg_channels(workspace_id,scope_id,name,kind,created_by_actor_id) VALUES(${w.id},${scope.id},'Other','channel',${actors.owner.id}) RETURNING *`;
+  await sql`INSERT INTO flightdeck_pg_workspace_memberships(workspace_id,actor_id,role,created_by_actor_id) VALUES(${w.id},${actors.agent.id},'member',${actors.owner.id}) ON CONFLICT DO NOTHING`;
+  actors.reader=await resolveOrCreateFlightDeckPgActor(npub('reader'),'human',{sql});
+  await sql`INSERT INTO flightdeck_pg_workspace_memberships(workspace_id,actor_id,role,created_by_actor_id) VALUES(${w.id},${actors.reader.id},'member',${actors.owner.id})`;
+  const [grantsBefore]=await sql`SELECT count(*)::int AS n FROM flightdeck_pg_permission_grants WHERE workspace_id=${w.id}`;
+  const body=(data:any,v='0',cid=channel.id)=>({client_mutation_id:randomUUID(),expected_row_version:v,data,container_id:cid});
+  // No grant at all: member is denied identically to a missing row, outsider likewise.
+  const missing=await rows('items','absent',undefined,'member','GET');
+  expect((await rows('items','a',body({title:'x'}),'member')).status).toBe(404);
+  expect((await rows('items','a',body({title:'x'}),'outsider')).status).toBe(404);
+  // Only task.read: can read but not write; doc.write is a different permission and does not satisfy task.update.
+  const readGrant=await grant('member','task.read');await grant('member','doc.write');
+  expect((await rows('items','a',body({title:'x'}),'member')).status).toBe(404);
+  // Writer holds task.update only (no task.read): write allowed, read verb still denied.
+  const writeGrant=await grant('agent','task.update');
+  const created=await rows('items','a',body({title:'Shared'}),'agent');expect(created.status,JSON.stringify(created)).toBe(200);
+  expect(await rows('items','a',undefined,'agent','GET')).toEqual(missing);
+  expect((await rows('items','a',undefined,'member','GET')).row.title).toBe('Shared');
+  expect((await request('matrix','tables/items/query',{},'member')).rows.map((r:any)=>r.id)).toEqual(['a']);
+  // Authority is per channel: neither grant extends to another channel.
+  expect((await rows('items','b',body({title:'x'},'0',other.id),'agent')).status).toBe(404);
+  expect((await request('matrix','tables/items/query',{},'member')).rows.every((r:any)=>r.container_id===channel.id)).toBe(true);
+  // channel.read alias is read class: holding only it cannot satisfy the task.read policy.
+  await grant('reader','channel.read');expect((await rows('items','a',undefined,'reader','GET')).status).toBe(404);
+  // Read-only member cannot mutate or delete another actor's row.
+  expect((await rows('items','a',body({title:'edit'},'1'),'member','PATCH')).status).toBe(404);
+  expect((await rows('items','a',{client_mutation_id:randomUUID(),expected_row_version:'1'},'member','DELETE')).status).toBe(404);
+  // Revocation takes effect immediately, replay is acknowledged without payload, and denial is neutral.
+  const replay=body({title:'Replay'});expect((await rows('items','r',replay,'agent')).status).toBe(200);
+  await revoke(writeGrant);
+  expect((await rows('items','a',body({title:'edit'},'1'),'agent','PATCH')).status).toBe(404);
+  expect(await rows('items','r',replay,'agent')).toMatchObject({replayed:true,unavailable:true});
+  await revoke(readGrant);
+  expect(await rows('items','a',undefined,'member','GET')).toEqual(missing);
+  expect((await request('matrix','tables/items/query',{},'member')).rows).toEqual([]);
+  expect((await request('matrix','sync',{},'member')).rows.filter((r:any)=>r.logical_table==='items')).toEqual([]);
+  // Approval and alias mapping created no grants.
+  const [grantsAfter]=await sql`SELECT count(*)::int AS n FROM flightdeck_pg_permission_grants WHERE workspace_id=${w.id}`;
+  expect(grantsAfter.n-grantsBefore.n).toBe(4);
+ });
+ test('actor-keyed rows: equal ids are separate per actor, CAS/receipts/journal/queries stay isolated and neutral',async()=>{
+  await grant('owner','task.read');await grant('owner','task.update');await grant('agent','task.read');await grant('agent','task.update');
+  const own=(data:any,v='0')=>({client_mutation_id:randomUUID(),expected_row_version:v,data,container_id:channel.id});
+  const a=await rows('marks','thread-1',own({note:'owner'}),'owner');expect(a.status,JSON.stringify(a)).toBe(200);
+  const b=await rows('marks','thread-1',own({note:'agent'}),'agent');expect(b.status,JSON.stringify(b)).toBe(200);
+  expect(a.row.created_by_actor_id).toBe(actors.owner.id);expect(b.row.created_by_actor_id).toBe(actors.agent.id);
+  expect((await rows('marks','thread-1',undefined,'owner','GET')).row.note).toBe('owner');
+  expect((await rows('marks','thread-1',undefined,'agent','GET')).row.note).toBe('agent');
+  expect((await rows('marks','thread-1',own({note:'dup'}),'agent')).status).toBe(409);
+  const edited=await rows('marks','thread-1',own({note:'agent2'},'1'),'agent','PATCH');expect(edited.row.row_version).toBe('2');
+  expect((await rows('marks','thread-1',undefined,'owner','GET')).row).toMatchObject({note:'owner',row_version:'1'});
+  // The same mutation id is scoped per actor and never replays across actors.
+  const shared=own({note:'same-mutation'});const id=shared.client_mutation_id;
+  expect((await rows('marks','m1',shared,'owner')).replayed).toBe(false);
+  expect((await rows('marks','m1',{...shared,client_mutation_id:id},'agent')).replayed).toBe(false);
+  // Keyset paging has a unique tie-break across equal ids and equal ordered values.
+  const seen:string[]=[];let after:any;
+  for(let i=0;i<10;i++){const page=await request('matrix','tables/marks/query',{limit:1,after,order:[{column:'id',direction:'asc'}]},'owner');expect(page.status).toBe(200);seen.push(...page.rows.map((r:any)=>r.id+'/'+r.created_by_actor_id));after=page.after;if(!after)break;}
+  expect(seen).toHaveLength(4);expect(new Set(seen).size).toBe(4);
+  const byNote=await request('matrix','tables/marks/query',{where:[{column:'note',op:'eq',value:'same-mutation'}],order:[{column:'note',direction:'asc'}],limit:1},'owner');expect(byNote.has_more,JSON.stringify(byNote)).toBe(true);
+  expect((await request('matrix','tables/marks/query',{where:[{column:'note',op:'eq',value:'same-mutation'}],order:[{column:'note',direction:'asc'}],limit:1,after:byNote.after},'owner')).rows[0].created_by_actor_id).not.toBe(byNote.rows[0].created_by_actor_id);
+  // Journal and recovery keep equal ids distinct and tombstones only affect the caller's row.
+  const sync=await request('matrix','sync',{limit:200},'owner');
+  const marks=sync.rows.filter((r:any)=>r.logical_table==='marks'&&r.id.endsWith('/thread-1'));expect(marks.map((r:any)=>r.id).sort()).toEqual([actors.agent.id+'/thread-1',actors.owner.id+'/thread-1'].sort());
+  expect(marks[0].canonical_key).toMatchObject({id:'thread-1'});
+  const gone=await rows('marks','thread-1',{client_mutation_id:randomUUID(),expected_row_version:'2'},'agent','DELETE');expect(gone.row.deleted_at).toBeTruthy();
+  expect((await rows('marks','thread-1',undefined,'owner','GET')).row.note).toBe('owner');
+  const delta=await request('matrix','sync',{cursor:sync.cursor},'owner');expect(delta.rows.some((r:any)=>r.operation==='delete'&&r.id===actors.agent.id+'/thread-1')).toBe(true);
+  // Owner-only actor-keyed rows: neutral isolation between actors using the same id.
+  expect((await rows('prefs','theme',{client_mutation_id:randomUUID(),expected_row_version:'0',data:{value:'dark'}},'owner')).status).toBe(200);
+  expect((await rows('prefs','theme',{client_mutation_id:randomUUID(),expected_row_version:'0',data:{value:'light'}},'agent')).row.value).toBe('light');
+  expect((await rows('prefs','theme',undefined,'member','GET')).status).toBe(404);
+  expect((await request('matrix','tables/prefs/query',{},'agent')).rows.map((r:any)=>r.value)).toEqual(['light']);
+  // Existing global-key tables retain primary key id and are not reinterpreted.
+  const [schemaRow]=await sql`SELECT schema_name FROM nstack_app.registrations WHERE workspace_id=${w.id} AND app_npub=${npub('matrix')}`;
+  const pk=async(t:string)=>(await sql`SELECT pg_get_constraintdef(oid) AS d FROM pg_constraint WHERE conrelid=${schemaRow.schema_name+'.'+t}::regclass AND contype='p'`)[0].d;
+  expect(await pk('items')).toBe('PRIMARY KEY (id)');expect(await pk('marks')).toBe('PRIMARY KEY (created_by_actor_id, id)');
+  const [bindings]=await sql`SELECT array_agg(logical_table||':'||key_scope ORDER BY logical_table) AS b FROM nstack_app.bindings WHERE app_npub=${npub('matrix')}`;expect(bindings.b).toEqual(['items:global','marks:actor','prefs:actor']);
+  // key_scope cannot change after adoption of the table.
+  const flipped:any=matrix({version:2});flipped.tables.marks.key_scope='global';
+  expect((await request('matrix','manifest',{expected_manifest_version:1,manifest:flipped},'owner','PUT')).status).toBe(409);
+ });
 });
 });
