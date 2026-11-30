@@ -123,8 +123,11 @@ export async function approve(ctx:Context,input:any) {
   // All tables exist before scoped foreign keys are installed; no forward-reference ordering hazard.
   for(const [name,t] of Object.entries(m.tables)) if(!prior?.manifest.tables[name]) for(const fk of t.foreign_keys??[]) {
    const target=m.tables[fk.table];if(target.policy.mode!==t.policy.mode||t.policy.mode==='owner_or_grant') fail('foreign_key_policy_mismatch');
-   const scope=t.policy.mode==='container'?'container_id':'created_by_actor_id';
-   await sql.unsafe(`ALTER TABLE ${s}.${ident(name)} ADD FOREIGN KEY (${fk.columns.map(ident).join(',')},workspace_id,${scope}) REFERENCES ${s}.${ident(fk.table)}(${fk.references.map(ident).join(',')},workspace_id,${scope}) ON DELETE RESTRICT`);
+   // Actor-keyed references are always scoped to the owning actor, so a child can only reference its own actor's parent.
+   const scope=t.policy.mode==='container'&&t.key_scope!=='actor'?'container_id':'created_by_actor_id';
+   // Actor-keyed parents are keyed (created_by_actor_id,id) inside a per-registration schema; they carry no (id,workspace_id,scope) unique.
+   const wsCol=t.key_scope==='actor'?'':',workspace_id';
+   await sql.unsafe(`ALTER TABLE ${s}.${ident(name)} ADD FOREIGN KEY (${fk.columns.map(ident).join(',')}${wsCol},${scope}) REFERENCES ${s}.${ident(fk.table)}(${fk.references.map(ident).join(',')}${wsCol},${scope}) ON DELETE RESTRICT`);
   }
   // Grants tables advance access_revision on every write, so sync clients discard rows whose authority changed.
   for(const o of Object.values(m.tables)) if(o.policy.grants) await sql`UPDATE nstack_app.bindings SET bumps_access=true WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND logical_table=${o.policy.grants.table}`;
@@ -249,10 +252,15 @@ async function apply(sql:Db,ctx:Context,w:any,actor:any,r:any,op:Op) {
  if(t.profile==='MR') Object.assign(d,{updated_at:now,updated_by_actor_id:actor.id});
  if(Buffer.byteLength(JSON.stringify(d))>262144) fail('row_too_large',413);
  // Validate parent visibility as well as the database-enforced same-container/owner FK.
+ // Actor-scoped references restrict parent removal: tombstone the caller's live children first (same atomic batch).
+ if(kind==='delete'&&t.key_scope==='actor') for(const [child,ct] of Object.entries(r.manifest.tables)) for(const fk of ct.foreign_keys??[]) if(fk.table===name&&ct.key_scope==='actor') {
+  const [live]=await sql.unsafe(`SELECT 1 FROM ${await location(sql,r,child)} WHERE workspace_id=$1 AND ${ident(fk.columns[0])}=$2 AND created_by_actor_id=$3::uuid AND deleted_at IS NULL LIMIT 1`,[ctx.workspace,key,actor.id]);
+  if(live) fail('foreign_key_in_use',409);
+ }
  if(kind!=='delete') for(const fk of t.foreign_keys??[]) {
   const parentKey=fk.columns[0] in d?d[fk.columns[0]]:current?.[fk.columns[0]];
   if(parentKey===null) continue;
-  const parent=await readPhysical(sql,r,fk.table,parentKey);
+  const parent=await readPhysical(sql,r,fk.table,parentKey,actor.id);
   if(!parent||parent.deleted_at||!await rowAllowed(sql,ctx,w,actor,r.manifest.tables[fk.table],r.manifest,parent)) fail('foreign_key_unavailable',422);
  }
  const [written]=await sql`SELECT nstack_app.write_row(${ctx.workspace},${ctx.app},${name},${key},${sql.json(d)},${String(input.expected_row_version)}::bigint,${actor.id},${scope.container_id},${kind==='delete'}) AS row`;

@@ -311,6 +311,20 @@ production cursor cleanup and namespace snapshots above the configured ceiling.
 These remain migration gates; this candidate does not claim full parity with the
 existing large-workspace bounded snapshot system.
 
+## Actor-scoped references
+
+`key_scope:'actor'` tables may declare the ordinary `foreign_keys` entry (single column
+to the parent `id`, `on_delete:'restrict'`) **only to another actor-keyed table** in the
+same manifest (mixed global/actor references remain `actor_key_scope_unsupported`). The
+reference is always scoped to the owning actor: the engine installs
+`FOREIGN KEY (col, created_by_actor_id) REFERENCES parent(id, created_by_actor_id)`, so
+a child can never reference another actor's parent even when plain ids collide, and the
+service additionally requires the caller's own live parent (`422 foreign_key_unavailable`).
+Removing a parent while the same actor still has live children is refused
+(`409 foreign_key_in_use`); tombstone the children first, in the same atomic `batch`
+(subscription + state creation and child-first removal are all-or-nothing). Cross-actor
+children never block another actor. No app-specific table, route or enum is involved.
+
 ## Migration tooling and rehearsal boundary
 
 `bun scripts/app-data-preflight.ts <target.json>` uses an explicitly supplied

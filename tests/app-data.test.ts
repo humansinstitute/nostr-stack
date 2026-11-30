@@ -723,4 +723,64 @@ describe('real-volume snapshot recovery',()=>{
   await expect(sql`SELECT nstack_app.save_snapshot(${w.id},${npub('notes')},${actors.agent.id},(SELECT jsonb_agg(i) FROM generate_series(1,10001) i))`).rejects.toBeDefined();
  });
 });
+describe('actor-scoped references between actor-keyed tables',()=>{
+ const label='refs';
+ const op=(table:string,key:string,kind:string,v:string,data?:any)=>({table,key,kind,expected_row_version:v,...data?{data}:{}});
+ const batch=(ops:any[],actor='owner')=>request(label,'batch',{client_mutation_id:randomUUID(),ops},actor);
+ const manifest=(fk=true)=>({version:1,app_slug:label,verbs:{},tables:{
+  subscriptions:{profile:'MR',key_scope:'actor',columns:{id:{type:'text',max_len:128},url:{type:'text',max_len:256}},indexes:[],policy:{mode:'owner_only'}},
+  states:{profile:'MR',key_scope:'actor',columns:{id:{type:'text',max_len:128},subscription_id:{type:'text',max_len:128},seen:{type:'int'}},indexes:[],
+   ...fk?{foreign_keys:[{columns:['subscription_id'],table:'subscriptions',references:['id'],on_delete:'restrict'}]}:{},policy:{mode:'owner_only'}}}});
+ beforeAll(async()=>{
+  await sql`INSERT INTO workspace_apps(workspace_owner_npub,app_npub,app_name,created_by_npub) VALUES(${npub('owner')},${npub(label)},${label},${npub('owner')})`;
+  expect((await request(label,'registration',{})).status).toBe(200);
+  expect((await request(label,'manifest',{expected_manifest_version:0,manifest:manifest()},'owner','PUT')).status).toBe(200);
+  expect((await request(label,'manifest/approve',{manifest_version:1})).status).toBe(200);
+ });
+ test('mixed global/actor references and cross-table scope escapes stay rejected at validation',async()=>{
+  const mixed:any=manifest();mixed.tables.states.key_scope=undefined;
+  expect((await request(label,'manifest',{expected_manifest_version:1,manifest:mixed},'owner','PUT')).status).toBe(400);
+  const reverse:any=manifest();reverse.tables.subscriptions.key_scope=undefined;
+  expect((await request(label,'manifest',{expected_manifest_version:1,manifest:reverse},'owner','PUT')).status).toBe(400);
+ });
+ test('database enforces a same-actor composite reference; plain ids collide freely across actors',async()=>{
+  const [reg]=await sql`SELECT schema_name FROM nstack_app.registrations WHERE workspace_id=${w.id} AND app_npub=${npub(label)}`;
+  const [fk]=await sql`SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conrelid=(${reg.schema_name+'.states'})::regclass AND contype='f'`;
+  expect(fk.def).toBe('FOREIGN KEY (subscription_id, created_by_actor_id) REFERENCES '+reg.schema_name+'.subscriptions(id, created_by_actor_id) ON DELETE RESTRICT');
+  const mk=(table:string,key:string,data:any,actor='owner')=>request(label,`tables/${table}/rows/${key}`,{client_mutation_id:randomUUID(),expected_row_version:'0',data},actor);
+  // Missing parent and another actor's parent with the same plain id are both unavailable.
+  expect((await mk('states','st-x',{subscription_id:'feed',seen:1})).status).toBe(422);
+  expect((await mk('subscriptions','feed',{url:'https://agent.example/feed'},'agent')).status).toBe(200);
+  expect(await mk('states','st-x',{subscription_id:'feed',seen:1})).toMatchObject({status:422,code:'foreign_key_unavailable'});
+  expect((await mk('subscriptions','feed',{url:'https://owner.example/feed'})).status).toBe(200);
+  expect((await mk('states','st-x',{subscription_id:'feed',seen:1})).status).toBe(200);
+  expect((await mk('states','st-x',{subscription_id:'feed',seen:7},'agent')).status).toBe(200);
+  // The physical constraint backs the service check: a forged cross-actor image is refused by the database itself.
+  const ownerSql=postgres(process.env.NSTACK_APP_DATA_PROVISIONER_URL!,{max:1,onnotice:()=>{}});
+  try{await expect(ownerSql.unsafe(`INSERT INTO ${reg.schema_name}.states(id,workspace_id,created_by_actor_id,updated_by_actor_id,subscription_id,seen,row_version,created_at,updated_at) VALUES('forged',$1,$2,$2,'only-agent-has',1,1,now(),now())`,[w.id,actors.owner.id])).rejects.toMatchObject({code:'23503'});}finally{await ownerSql.end();}
+ });
+ test('subscription and state are created atomically; a failing op leaves neither',async()=>{
+  const ok=await batch([op('subscriptions','atomic','insert','0',{url:'https://a.example'}),op('states','atomic-state','insert','0',{subscription_id:'atomic',seen:0})]);
+  expect(ok.status,JSON.stringify(ok)).toBe(200);expect(ok.results).toHaveLength(2);
+  const bad=await batch([op('subscriptions','rolled-back','insert','0',{url:'https://b.example'}),op('states','orphan','insert','0',{subscription_id:'does-not-exist',seen:0})]);
+  expect(bad).toMatchObject({status:422,code:'foreign_key_unavailable'});
+  expect((await request(label,'tables/subscriptions/rows/rolled-back',undefined,'owner','GET')).status).toBe(404);
+ });
+ test('removing a subscription is restricted while live state references it, and atomic when children go first',async()=>{
+  expect(await request(label,'tables/subscriptions/rows/atomic',{client_mutation_id:randomUUID(),expected_row_version:'1'},'owner','DELETE')).toMatchObject({status:409,code:'foreign_key_in_use'});
+  // Another actor's same-id live child does not block this actor, and this actor's deletion never touches theirs.
+  const gone=await batch([op('states','atomic-state','delete','1'),op('subscriptions','atomic','delete','1')]);expect(gone.status,JSON.stringify(gone)).toBe(200);
+  expect(await request(label,'tables/states/rows/new-ref',{client_mutation_id:randomUUID(),expected_row_version:'0',data:{subscription_id:'atomic',seen:0}})).toMatchObject({status:422,code:'foreign_key_unavailable'});
+  // A failed ordering (parent first) rolls the whole batch back and both rows stay live.
+  expect((await batch([op('subscriptions','pair','insert','0',{url:'https://p.example'}),op('states','pair-state','insert','0',{subscription_id:'pair',seen:0})])).status).toBe(200);
+  expect((await batch([op('subscriptions','pair','delete','1'),op('states','pair-state','delete','1')])).code).toBe('foreign_key_in_use');
+  expect((await request(label,'tables/states/rows/pair-state',undefined,'owner','GET')).row.deleted_at).toBeNull();
+  expect((await request(label,'tables/subscriptions/rows/pair',undefined,'owner','GET')).row.deleted_at).toBeNull();
+ });
+ test('both families recover through sync with actor-qualified canonical keys',async()=>{
+  const sync=await request(label,'sync',{limit:200},'agent');expect(sync.status).toBe(200);
+  expect(sync.rows.map((r:any)=>r.logical_table+':'+r.row.id).sort()).toEqual(['states:st-x','subscriptions:feed']);
+  expect(sync.rows.every((r:any)=>r.canonical_key.actor_id===actors.agent.id&&r.row.created_by_actor_id===actors.agent.id)).toBe(true);
+ });
+});
 });

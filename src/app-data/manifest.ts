@@ -37,7 +37,10 @@ export function validateManifest(m:any): asserts m is Manifest {
     ident(name); fields(t,['profile','key_scope','columns','indexes','unique','foreign_keys','policy']);
     if(!['MR','IH'].includes(t.profile)) fail('unsupported_profile');
     if(t.key_scope!==undefined&&!['global','actor'].includes(t.key_scope)) fail('bad_key_scope');
-    if(t.key_scope==='actor'&&(t.foreign_keys?.length||t.policy?.update_any||t.policy?.delete_any||Object.values(m.tables).some(o=>o!==t&&o.foreign_keys?.some(fk=>fk.table===name)))) fail('actor_key_scope_unsupported');
+    // Actor-keyed rows may reference only other actor-keyed tables (the reference is scoped to the same actor);
+    // a mixed global/actor reference has no single owner scope and stays unsupported.
+    if(t.key_scope==='actor'&&(t.policy?.update_any||t.policy?.delete_any)) fail('actor_key_scope_unsupported');
+    for(const fk of Array.isArray(t.foreign_keys)?t.foreign_keys:[]) {const target=m.tables?.[fk?.table];if(target&&(target.key_scope==='actor')!==(t.key_scope==='actor')) fail('actor_key_scope_unsupported');}
     fields(t.columns,Object.keys(t.columns??{}));
     if(Object.keys(t.columns).length>64-system.length||!t.columns.id||!['uuid','text'].includes(t.columns.id.type)||t.columns.id.nullable||'default' in t.columns.id) fail('bad_columns');
     for(const [c,d] of Object.entries(t.columns)) {
