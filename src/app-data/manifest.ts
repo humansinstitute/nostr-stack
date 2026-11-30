@@ -1,0 +1,96 @@
+import { nativeDigest, nativeIdentifier } from '../services/app-db-native';
+import { AppDbError } from '../services/app-db';
+import Ajv from 'ajv';
+export const fail = (code: string, status = 400): never => { throw new AppDbError(code,status,code); };
+export const ident = nativeIdentifier;
+export const digest = nativeDigest;
+export function fields(value: any, keys: string[]) {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(k=>!keys.includes(k))) fail('invalid_fields');
+}
+export type Column = {type:'uuid'|'text'|'int'|'bigint'|'bool'|'timestamptz'|'json';nullable?:boolean;default?:any;max_len?:number;enum?:string[];max_bytes?:number;schema?:any;immutable?:boolean};
+export type Table = {profile:'MR'|'IH';columns:Record<string,Column>;indexes:string[][];unique?:string[][];foreign_keys?:{columns:string[];table:string;references:string[];on_delete:'restrict'}[];policy:{mode:'owner_only'|'container';read?:string;insert?:string;update_own?:string;update_any?:string;delete_own?:string;delete_any?:string}};
+export type Manifest = {version:number;app_slug:string;verbs:Record<string,'file.read'|'file.write'>;tables:Record<string,Table>};
+const system = ['workspace_id','row_version','created_at','updated_at','created_by_actor_id','updated_by_actor_id','deleted_at','container_id'];
+export const literal = (v:any):string => v===null?'NULL':typeof v==='boolean'?(v?'TRUE':'FALSE'):typeof v==='number'&&Number.isFinite(v)?String(v):typeof v==='object'?`'${JSON.stringify(v).replaceAll("'","''")}'::jsonb`:`'${String(v).replaceAll("'","''")}'`;
+function schema(s:any, depth=0) {
+  fields(s,['type','properties','required','enum','minLength','maxLength','minimum','maximum','items','maxItems','additionalProperties']);
+  if (depth>4 || !['object','array','string','number','integer','boolean','null'].includes(s.type)) fail('bad_json_schema');
+  if(s.type==='object') {if(s.additionalProperties!==false) fail('json_schema_must_be_closed');for(const child of Object.values(s.properties??{})) schema(child,depth+1);}
+  if(s.type==='array') {if(!Number.isSafeInteger(s.maxItems)||s.maxItems<0||s.maxItems>1000||!s.items) fail('unbounded_json_array');schema(s.items,depth+1);}
+  try {new Ajv({strict:true}).compile(s);} catch {fail('bad_json_schema');}
+}
+export function validateManifest(m:any): asserts m is Manifest {
+  fields(m,['version','app_slug','verbs','tables']);
+  if(!Number.isSafeInteger(m.version)||m.version<1||!/^[a-z][a-z0-9_]{0,31}$/.test(m.app_slug)) fail('bad_manifest');
+  fields(m.verbs,Object.keys(m.verbs??{}));
+  if(Object.keys(m.verbs).length>64) fail('too_many_verbs');
+  for(const [v,alias] of Object.entries(m.verbs)) if(!v.startsWith(m.app_slug+'.')||!/^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$/.test(v)||!['file.read','file.write'].includes(alias as string)) fail('bad_verb');
+  fields(m.tables,Object.keys(m.tables??{}));
+  if(Object.keys(m.tables).length<1||Object.keys(m.tables).length>100) fail('table_limit');
+  for(const [name,t] of Object.entries(m.tables) as [string,Table][]) {
+    ident(name); fields(t,['profile','columns','indexes','unique','foreign_keys','policy']);
+    if(!['MR','IH'].includes(t.profile)) fail('unsupported_profile');
+    fields(t.columns,Object.keys(t.columns??{}));
+    if(Object.keys(t.columns).length>64-system.length||!t.columns.id||!['uuid','text'].includes(t.columns.id.type)||t.columns.id.nullable||'default' in t.columns.id) fail('bad_columns');
+    for(const [c,d] of Object.entries(t.columns)) {
+      ident(c);if(system.includes(c)) fail('reserved_column');
+      fields(d,['type','nullable','default','max_len','enum','max_bytes','schema','immutable']);
+      if(!['uuid','text','int','bigint','bool','timestamptz','json'].includes(d.type)) fail('unsupported_type');
+      if(d.nullable!==undefined&&typeof d.nullable!=='boolean'||d.immutable!==undefined&&typeof d.immutable!=='boolean') fail('bad_column');
+      if(d.type==='text'&&(!Number.isSafeInteger(d.max_len)||d.max_len!<1||d.max_len!>32768)) fail('bad_text_bound');
+      if(d.enum&& (d.type!=='text'||!Array.isArray(d.enum)||d.enum.length<1||d.enum.length>256||new Set(d.enum).size!==d.enum.length||d.enum.some(e=>typeof e!=='string'||e.length>d.max_len!))) fail('bad_enum');
+      if(d.type==='json') {if(!Number.isSafeInteger(d.max_bytes)||d.max_bytes!<1||d.max_bytes!>65536) fail('bad_json_bound');schema(d.schema);}
+      if('default' in d) value(d,d.default);
+    }
+    if(!Array.isArray(t.indexes)||t.indexes.length>16|| (t.unique?.length??0)>16 ||(t.foreign_keys?.length??0)>16) fail('index_limit');
+    for(const index of [...t.indexes,...t.unique??[]]) {
+      if(!Array.isArray(index)||index.length<1||index.length>8||new Set(index).size!==index.length||index.some(c=>!t.columns[c]&&!['container_id','created_by_actor_id'].includes(c))) fail('bad_index');
+    }
+    fields(t.policy,['mode','read','insert','update_own','update_any','delete_own','delete_any']);
+    if(!['owner_only','container'].includes(t.policy.mode)) fail('unsupported_policy');
+    if(t.policy.mode==='container') {
+      if(!t.policy.read||!t.policy.insert) fail('policy_verbs_required');
+      for(const [op,v] of Object.entries(t.policy)) if(op!=='mode'&&(!m.verbs[v!]||m.verbs[v!]!==(op==='read'?'file.read':'file.write'))) fail('bad_policy_verb');
+    }
+    for(const fk of t.foreign_keys??[]) {
+      fields(fk,['columns','table','references','on_delete']);
+      if(fk.on_delete!=='restrict'||!Array.isArray(fk.columns)||!Array.isArray(fk.references)||fk.columns.length!==1||fk.references.length!==1||fk.references[0]!=='id'||!m.tables[fk.table]||fk.columns.some(c=>!t.columns[c])||t.columns[fk.columns[0]].type!==m.tables[fk.table].columns.id.type) fail('bad_foreign_key');
+    }
+  }
+}
+export function value(d:Column,v:any) {
+  if(v===null) {if(!d.nullable) fail('null_forbidden');return;}
+  if(d.type==='text'&&(typeof v!=='string'||v.length>d.max_len!||v.includes('\0')||d.enum&&!d.enum.includes(v))) fail('bad_text');
+  if(d.type==='uuid'&&(typeof v!=='string'||!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(v))) fail('bad_uuid');
+  if(d.type==='int'&&(!Number.isInteger(v)||v< -2147483648||v>2147483647)) fail('bad_int');
+  if(d.type==='bigint'&&(typeof v!=='string'||! /^-?(0|[1-9][0-9]{0,18})$/.test(v)||BigInt(v)<-9223372036854775808n||BigInt(v)>9223372036854775807n)) fail('bad_bigint');
+  if(d.type==='bool'&&typeof v!=='boolean') fail('bad_bool');
+  if(d.type==='timestamptz'&&(typeof v!=='string'||!/^\d{4}-\d\d-\d\dT.*(?:Z|[+-]\d\d:\d\d)$/.test(v)||!Number.isFinite(Date.parse(v)))) fail('bad_timestamp');
+  if(d.type==='json'&&(Buffer.byteLength(JSON.stringify(v))>d.max_bytes!||!new Ajv({strict:true}).compile(d.schema)(v))) fail('bad_json');
+}
+export function additive(old:Manifest|undefined,m:Manifest) {
+  if(!old) return;
+  if(old.app_slug!==m.app_slug) fail('non_additive',409);
+  for(const [v,a] of Object.entries(old.verbs)) if(m.verbs[v]!==a) fail('non_additive',409);
+  for(const [n,t] of Object.entries(old.tables)) {
+    const next=m.tables[n];if(!next||t.profile!==next.profile||digest(t.policy)!==digest(next.policy)||digest(t.unique??[])!==digest(next.unique??[])||digest(t.foreign_keys??[])!==digest(next.foreign_keys??[])) fail('non_additive',409);
+    for(const index of t.indexes) if(!next.indexes.some(i=>digest(i)===digest(index))) fail('non_additive',409);
+    for(const [c,d] of Object.entries(t.columns)) {
+      const nd=next.columns[c];if(!nd) fail('non_additive',409);
+      const base=(x:Column)=>({...x,max_len:undefined,max_bytes:undefined,enum:undefined});
+      if(digest(base(d))!==digest(base(nd))||(nd.max_len??0)<(d.max_len??0)||(nd.max_bytes??0)<(d.max_bytes??0)||d.enum&&(!nd.enum||d.enum.some(e=>!nd.enum!.includes(e)))||!d.enum&&nd.enum) fail('non_additive',409);
+    }
+    for(const [c,d] of Object.entries(next.columns)) if(!t.columns[c]&&!d.nullable&&!('default' in d)) fail('new_column_needs_default',409);
+  }
+}
+export function columnSql(c:string,d:Column) {
+  const q=ident(c), type={uuid:'uuid',text:'text COLLATE "C"',int:'integer',bigint:'bigint',bool:'boolean',timestamptz:'timestamptz',json:'jsonb'}[d.type];
+  return `${q} ${type}${d.nullable?'':' NOT NULL'}${'default' in d?' DEFAULT '+literal(d.default):''}`;
+}
+export function checks(c:string,d:Column) {
+  const q=ident(c),parts=[];
+  if(d.type==='text') {parts.push(`length(${q})<=${d.max_len}`);if(d.enum) parts.push(`${q} IN (${d.enum.map(literal).join(',')})`);}
+  if(d.type==='json') parts.push(`octet_length(${q}::text)<=${d.max_bytes}`);
+  if(c==='id'&&d.type==='text') parts.push(`${q} ~ '^[A-Za-z0-9._:-]{1,128}$'`);
+  return parts.length?`CHECK (${parts.join(' AND ')})`:'';
+}

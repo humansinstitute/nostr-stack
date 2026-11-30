@@ -1,3 +1,4 @@
+import { appDataRouter } from './routes/app-data';
 import { appRowsV1Router } from './routes/app-rows-v1';
 import { nappletRouter } from './routes/napplets';
 import { registeredAppStorageRouter } from './routes/registered-app-storage';
@@ -122,9 +123,10 @@ export function createApp(options: CreateAppOptions = {}) {
 
   // Shared exhaustion boundary applies to all UUID PG/Drive/WApp mutations. Reads, export and payments remain accessible.
   const hostedWriteBoundary: import('hono').MiddlewareHandler = async (c, next) => {
+    const appDataRead = c.req.method === 'POST' && /^\/api\/v5\/workspaces\/[^/]+\/apps\/[^/]+\/(sync|tables\/[^/]+\/query)$/.test(c.req.path);
     const appRowsRead = c.req.method === 'POST'
       && /^\/api\/v4\/flightdeck-pg\/workspaces\/[^/]+\/apps\/[^/]+\/rows-v1\/[^/]+\/(status|read|query|grants)$/.test(c.req.path);
-    if (!['GET','HEAD','OPTIONS'].includes(c.req.method) && !appRowsRead) {
+    if (!['GET','HEAD','OPTIONS'].includes(c.req.method) && !appRowsRead && !appDataRead) {
       if (!/^[0-9a-f-]{36}$/i.test(c.req.param('workspaceId')!)) return c.json({error:'Invalid workspace UUID'},400);
       const auth = await requireNip98AuthResolved(c);
       if (auth instanceof Response) return auth;
@@ -136,6 +138,8 @@ export function createApp(options: CreateAppOptions = {}) {
   app.use('/api/v4/flightdeck-pg/workspaces/:workspaceId/*', hostedWriteBoundary);
   app.use('/api/v4/flightdeck-pg/workspaces/:workspaceId', hostedWriteBoundary);
   app.use('/api/v4/wapp-activity/workspaces/:workspaceId/*', hostedWriteBoundary);
+  app.use('/api/v5/workspaces/:workspaceId/*', hostedWriteBoundary);
+  app.route('/api/v5/workspaces', appDataRouter);
   app.route('/api/v4/hosting-billing', hostingBillingRouter);
   app.route('/api/v4/onboarding', onboardingRouter);
   app.route('/api/v4/agent-holds', agentHoldsRouter);

@@ -17,6 +17,8 @@ export function recordVisibility(workspaceId: string, actorId: string, viewer: {
       return decision.allowed;
     }
     async function visible(e: RecordEntry): Promise<boolean> {
+      // Generic families are visible only through their manifest policy and v5 cursors.
+      if (e.family.startsWith('app:')) return false;
       const r = e.row;
       if (['scope_order','thread_pin','personal_pin'].includes(e.family)) return r.actor_id === actorId;
       // A lifecycle tombstone carries identifiers only. Current grants still

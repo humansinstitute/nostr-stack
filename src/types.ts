@@ -1,3 +1,4 @@
+export type { Manifest as AppDataManifest, Table as AppDataTable, Column as AppDataColumn } from './app-data/manifest';
 export type { CollectionRef as ManagedStorageCollectionRef, CollectionMetadata as ManagedStorageCollectionMetadata } from './managed-storage/collections-contract';
 // ---- Space learning API ----
 

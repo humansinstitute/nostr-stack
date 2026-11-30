@@ -1,0 +1,12 @@
+const base='/api/v5/workspaces/{workspaceId}/apps/{appNpub}';
+const params=[{name:'workspaceId',in:'path',required:true,schema:{type:'string',format:'uuid'}},{name:'appNpub',in:'path',required:true,schema:{type:'string',pattern:'^npub1'}}];
+const operation=(summary:string,body?:string,extra:any[]=[])=>({tags:['App Data'],summary,description:body??'NIP-98 signer identity; current workspace membership and app registration required.',security:[{nip98:[]}],parameters:[...params,...extra],...(body?{requestBody:{required:true,content:{'application/json':{schema:{type:'object'},description:body}}}}:{}),responses:{200:{description:'Success'},400:{description:'Invalid bounded input'},401:{description:'Invalid NIP-98 authentication or payload hash'},402:{description:'Hosting write blocked'},404:{description:'unavailable (neutral denial)'},409:{description:'CAS, manifest or cursor conflict'},422:{description:'Constraint violation'},503:{description:'Roles, guards or App Data configuration unavailable'}}});
+const table={name:'table',in:'path',required:true,schema:{type:'string'}},key={name:'key',in:'path',required:true,schema:{type:'string'}};
+export const appDataPaths={
+ [base+'/registration']:{post:operation('Register exact workspace/app namespace','Workspace manager only; requires enabled existing app registration.')},
+ [base+'/manifest']:{put:operation('Stage declarative manifest','{expected_manifest_version,manifest}; closed bounded grammar in docs/contract/app-data-v5.md; no SQL.')},
+ [base+'/manifest/approve']:{post:operation('Approve and compile staged manifest','{manifest_version}; workspace.manage required.')},
+ [base+'/tables/{table}/rows/{key}']:{get:operation('Read currently authorized row',undefined,[table,key]),post:operation('Create row with CAS and receipt','{client_mutation_id,expected_row_version:0,data,container_id?}',[table,key]),patch:operation('Update row with CAS and receipt','{client_mutation_id,expected_row_version,data}',[table,key]),delete:operation('Tombstone row with CAS and receipt','{client_mutation_id,expected_row_version}; DELETE payload hash mandatory.',[table,key])},
+ [base+'/tables/{table}/query']:{post:operation('Run index-bounded keyset query','{where?:[{column,op,value}],order?:[{column,direction}],after?,limit?}; maximum 200 rows.',[table])},
+ [base+'/sync']:{post:operation('Recover through bounded snapshot and shared journal','{cursor?,limit?}; opaque actor/app-bound cursors, access_changed reset, 24-hour cursor expiry.')},
+};

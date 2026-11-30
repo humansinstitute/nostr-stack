@@ -1,0 +1,46 @@
+import { createHash } from 'crypto';
+import { Hono } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
+import { requireNip98AuthResolved } from '../auth';
+import { AppDbError } from '../services/app-db';
+import * as service from '../app-data/service';
+export const appDataRouter=new Hono();
+appDataRouter.use('*',bodyLimit({maxSize:1_000_000,onError:c=>c.json({code:'request_too_large'},413)}));
+appDataRouter.all('/:workspaceId/apps/:appNpub/*',async c=>{
+ if(c.req.method==='DELETE') {
+  try {
+   const event=JSON.parse(Buffer.from((c.req.header('authorization')??'').slice(6),'base64').toString());
+   const tags=event.tags.filter((t:any)=>Array.isArray(t)&&t[0]==='payload');
+   const hash=createHash('sha256').update(await c.req.raw.clone().text()).digest('hex');
+   if(tags.length!==1||tags[0][1]!==hash)return c.json({code:'invalid_auth'},401);
+  }catch{return c.json({code:'invalid_auth'},401);}
+ }
+ const auth=await requireNip98AuthResolved(c);if(auth instanceof Response)return auth;
+ const ctx={workspace:c.req.param('workspaceId'),app:c.req.param('appNpub'),actor:auth.signerNpub};
+ const suffix=c.req.path.split(`/apps/${ctx.app}/`)[1],method=c.req.method;
+ try {
+  const body=['GET','HEAD'].includes(method)?{}:await c.req.json();
+  let result:any;
+  if(suffix==='registration'&&method==='POST')result=await service.registration(ctx);
+  else if(suffix==='manifest'&&method==='PUT')result=await service.stage(ctx,body);
+  else if(suffix==='manifest/approve'&&method==='POST')result=await service.approve(ctx,body);
+  else if(suffix==='sync'&&method==='POST')result=await service.sync(ctx,body);
+  else {
+   const match=/^tables\/([a-z][a-z0-9_]*)\/(query|rows(?:\/([^/]+))?)$/.exec(suffix??'');
+   if(!match)return c.json({code:'unavailable'},404);
+   const [,table,action,key]=match;
+   if(action==='query'&&method==='POST')result=await service.query(ctx,table,body);
+   else if(key&&method==='GET')result=await service.read(ctx,table,decodeURIComponent(key));
+   else if(key&&['POST','PATCH','DELETE'].includes(method))result=await service.mutate(ctx,table,decodeURIComponent(key),body,method==='POST'?'insert':method==='PATCH'?'update':'delete');
+   else return c.json({code:'unavailable'},404);
+  }
+  return c.json(result,result.conflict?409:200);
+ }catch(e:any){
+  if(e instanceof AppDbError)return c.json({code:e.code},e.status as any);
+  if(e instanceof SyntaxError)return c.json({code:'invalid_json'},400);
+  if(['23503','23505','23514','23502','22P02','22007','22003'].includes(e.code))return c.json({code:'constraint_violation'},422);
+  // Do not reveal catalog identifiers or SQL text from database errors.
+  console.error('[app-data]',e.code??e.name);
+  return c.json({code:'app_data_unavailable'},503);
+ }
+});

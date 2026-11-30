@@ -1,0 +1,236 @@
+# App Data v5 candidate
+
+This opt-in candidate implements a bounded part of the frozen NStack App Data
+1.0.0 agreement. It is working software, **not clearance to migrate a production
+family**. Existing native-v1 (including Goals), app-db and rows-v1 routes retain
+their contracts. No real data is adopted by installing this feature.
+
+## Installation and roles
+
+Run `bun scripts/app-data-install.ts` with an explicitly supplied
+`NSTACK_APP_DATA_INSTALL_URL` using a reviewed database migration identity. This
+is a release operation, separate from normal runtime migrations. It installs
+metadata under `nstack_app` and adds nullable normalized metadata columns/indexes
+to the existing record journal/current tables. It does not enumerate, copy or
+change app rows, existing manifests or bindings.
+
+Two dedicated roles are created without login credentials:
+
+- `nstack_app_owner`: non-superuser schema owner/provisioner, no platform table
+  ownership; owns compiled tables and fixed engine functions.
+- `nstack_app_runtime`: non-owner, non-superuser; SELECT on approved authority and
+  compiled tables and EXECUTE on fixed write/receipt/cursor functions. It has no
+  direct app DML, DDL, platform DML or membership in the owner role. This is
+  stricter than granting general table DML to the request connection.
+
+Configure separate reviewed login connections through
+`NSTACK_APP_DATA_PROVISIONER_URL` and `NSTACK_APP_DATA_RUNTIME_URL`. Credentials
+are supplied externally; do not put them in manifests or client applications.
+The installer deliberately does not choose passwords or enable role logins.
+A deployment operator must provision those credentials. Every request verifies
+the actual database role, not an example environment setting.
+
+A platform-owned `nstack_app.lock_authority()` function takes fixed SHARE locks
+on the existing authority tables, with no arguments or returned data. It is
+SECURITY DEFINER with `search_path=pg_catalog`, revoked from PUBLIC and executable
+only by the dedicated roles. This preserves the native authorization
+serialization pattern without granting either role platform mutation rights.
+The namespace owner cannot replace this platform-owned function. This coarse
+locking is a candidate scalability limit; long transactions can delay revocation.
+
+The remaining platform/legacy connection is unchanged. Moving the whole service
+away from its existing privileged database connection is a separate deployment
+and compatibility gate. The new roles do not prove that the whole legacy server
+is least privilege.
+
+## Interface
+
+All routes use `/api/v5/workspaces/{workspace UUID}/apps/{canonical app npub}/`.
+NIP-98 authenticates the actual signer. POST, PUT, PATCH and JSON DELETE bodies
+must be hashed; v5 explicitly checks DELETE payload binding in addition to the
+existing verifier. Storage bytes and existing v4 routes are unchanged.
+
+1. Register the enabled app using the existing v4 workspace app registration
+   contract. A workspace manager then POSTs `{}` to v5 `registration` to approve
+   the **exact workspace/app pair**. Owner-level registration alone grants no v5
+   namespace. The routing app need not equal the data app.
+2. PUT `manifest` with `{expected_manifest_version, manifest}`.
+3. POST `manifest/approve` with `{manifest_version}` as a current
+   `workspace.manage` principal. Every change currently requires approval.
+
+The namespace schema is deterministically allocated from the workspace/app pair,
+checked against the live schema catalogue, and never aliases a `wapp_*` schema.
+Schema approval and its checksum ledger commit atomically.
+
+Example manifest:
+
+```json
+{
+  "version": 1,
+  "app_slug": "inventory",
+  "verbs": {
+    "inventory.read": "file.read",
+    "inventory.write": "file.write"
+  },
+  "tables": {
+    "items": {
+      "profile": "MR",
+      "columns": {
+        "id": {"type": "text", "max_len": 128},
+        "title": {"type": "text", "max_len": 256},
+        "state": {"type": "text", "max_len": 16, "enum": ["new"]}
+      },
+      "indexes": [["title"]],
+      "policy": {
+        "mode": "container",
+        "read": "inventory.read",
+        "insert": "inventory.write",
+        "update_own": "inventory.write",
+        "update_any": "inventory.write",
+        "delete_own": "inventory.write",
+        "delete_any": "inventory.write"
+      }
+    }
+  }
+}
+```
+
+The candidate grammar includes MR and append-only IH, uuid/text keys, bounded
+text/enums, int, bigint, bool, timestamptz, closed bounded JSON schemas, literal
+defaults, nullable and immutable columns, indexes, unique column lists and
+same-namespace single-id foreign keys with `on_delete: restrict`. Foreign keys
+include workspace plus container/owner scope. Parent readability and tombstones
+are checked before writes. Unsupported grammar is rejected, never ignored.
+
+Policies are `owner_only` and `container`. Declared verbs currently map to the
+existing file.read/file.write PG authority; arbitrary new grant verbs,
+owner_or_grants, workspace_members, app_service_only and generic container
+membership modes remain gated. Approval does not create grants. The actor must
+be a current member; existing PG group/grant decisions are reused. The candidate
+does not claim untested delegation parity.
+
+Additive changes can add tables, nullable/defaulted columns, indexes or enum
+values, and widen text/JSON size bounds. Policy changes, constraint changes,
+removal and narrowing are refused. Same version/checksum is idempotent; a changed
+checksum is 409. Adopted-table evolution returns
+`adopted_evolution_requires_release` without changing the active ledger or either
+table; it needs a reviewed release migration.
+
+System fields are derived by the server; callers cannot submit them in `data`.
+MR rows have immutable workspace, creator, creation time and container, a
+monotonic row_version, server update metadata and deleted_at tombstones. IH
+content is immutable and row_version remains 1. Bigint data values and all row
+versions travel as decimal **strings**, preserving adjacent values above 2^53.
+
+## Rows, queries and receipts
+
+- POST `tables/{table}/rows/{key}` creates with
+  `{client_mutation_id,expected_row_version:0,data,container_id?}`.
+- PATCH the same path updates with the current expected_row_version.
+- DELETE the same path takes JSON `{client_mutation_id,expected_row_version}` and
+  creates a tombstone. Physical deletion is unavailable.
+- GET returns `{row}` or neutral 404 `unavailable`.
+
+The mutation ID is bounded to 128 safe opaque characters. CAS failures return
+409 and the current visible row/version. Accepted changes and immutable receipts
+commit in one transaction. Replay checks current membership, request hash and
+current row read authority; revoked read authority produces an acknowledgement
+with `unavailable:true` and no row payload. Changed payload/target/kind with a
+reused mutation ID returns 409. Receipts currently have no expiry (exceeding the
+seven-day minimum). Rejected attempts produce no receipt or journal entry.
+Batches, state transitions and actor predicates are not exposed by v5 yet.
+
+POST `tables/{table}/query` accepts `where:[{column,op,value}]`, a single
+`order:[{column,direction:asc|desc}]`, opaque `after`, and `limit<=200`.
+Operators are eq, neq, is_null, in<=100, lt/lte/gt/gte and text prefix. Equality
+columns plus order must form a declared index prefix. Indexes append id as the
+stable tie breaker. Ordered columns must be non-null scalar columns; JSON and
+bool ordering are refused. There is no offset. All owner/container visibility
+predicates execute in SQL. Container authority resolution is capped at 1,000
+channels per workspace; larger workspaces fail explicitly. Pages are capped at
+1 MB. App-scoped cursors bind actor, workspace, app, query and manifest version,
+and expire after 24 hours.
+
+Hosting exhaustion uses the shared middleware and returns 402 on mutations;
+queries and sync remain accessible. Complete compiled-table metering and export
+coverage still need independent parity proof before a real-family migration.
+
+## Journal and recovery
+
+A single compile-time trigger emits into the **existing** record clock,
+journal, current and heads tables. It persists app identity, logical table,
+canonical key and normalized ACL context; positions are allocated while holding
+the workspace clock row until commit. Retry does not execute the writer again.
+No parallel journal or shared JSON backing store exists. Generic families are
+excluded from legacy visibility (including snapshots, chunks, priority and
+exports that share that visibility function), even when an app data column is
+named channel_id. Clients use v5 policies and cursors.
+
+POST `sync` with `{cursor?,limit?}` starts a bounded snapshot; later calls return
+deltas. Tokens are stored opaque actor/app-bound UUIDs, distinct from legacy
+cursors. Epoch/floor/version mismatches reset. Current access_revision changes
+return `access_changed` and require a new snapshot and local cache discard.
+
+Snapshots are immutable ephemeral recovery projections captured at a fixed p0,
+limited to 2,000 authorized rows and 8 MB (413 above bounds), with one-hour
+expiry and at most 16 retained per actor/app. Pages complete under unrelated and
+same-app writes; subsequent deltas start at p0 and recover those changes.
+Membership, registration, manifest and access revision are checked before each
+saved page is returned; mid-page revocation returns no cached payload. Expired
+snapshots or journal-floor eviction require reset. Expired snapshots are removed
+when that actor/app next creates a snapshot; periodic global cleanup is still an
+operational gate. Projections are never authoritative data or a second journal.
+
+**Remaining E2 gates:** fine-grained access_changed records, per-family generation
+recovery, full additive catch-up/device checkpoints, large-record chunking, hints,
+production cursor cleanup and namespace snapshots above these explicit bounds.
+These remain migration gates; this candidate does not claim full parity with the
+existing large-workspace bounded snapshot system.
+
+## Migration tooling and rehearsal boundary
+
+`bun scripts/app-data-preflight.ts <target.json>` uses an explicitly supplied
+`NSTACK_APP_DATA_INVENTORY_URL` and a READ ONLY transaction. Target fields are
+workspace_id, app_npub, logical_table, schema, table and migration_id. It reports
+catalogue facts, guard/emitter definitions, exact-content fingerprints and
+structural blockers. Its bounded scan is at most 10,000 rows. It always reports
+`migration_ready:false`: table shape cannot establish writer/ACL/client parity.
+No historical timestamp, actor, version or signature is fabricated.
+
+`adoptIdentityTable` is a **release-migration library**, never a request API.
+It requires an already-approved empty compiled binding and exact identity-mapped
+column and constraint equivalence, refuses unknown triggers/cascades and mixed
+workspace sources, fences/rebinds transactionally, retains the old physical table
+and seeds the existing journal from exact source images. Repeating the same
+migration is idempotent. Existing synced/shared legacy tables with different
+mappings, composite keys, triggers or receipts require their own reviewed release
+migration; this helper does not authorize adopting them.
+
+The isolated fixture tests interrupted/repeated in-place adoption, mismatched
+constraint refusal, unchanged ID/revision/microsecond provenance, post-adoption
+CRUD/query/sync, direct-writer denial and rolling back the adapter selection over
+the unchanged canonical source. It is not a copy/reverse-replay rehearsal or an
+actor-class parity certification for a real family.
+
+Pins remain the named S1 pilot. Missing historical created_at on pins/receipts
+remains unknown; the three legacy retry hashes, channel moves, reorder writers,
+closed client enums, all actor/delegation classes, emitter consolidation and
+rollback serializers remain explicit blockers. personal_wapps is not silently
+substituted. Goals/native-v1 and rows-v1 are not migrated.
+
+## Reproduction
+
+Use a disposable PostgreSQL 16 container and fresh app_data_fixture database;
+never point fixture environment variables at shared services. Load the published
+example environment, override DB_HOST/PORT/USER/PASSWORD to the disposable DB,
+and run `bun test ./tests/app-data.test.ts` with
+`APP_DATA_FIXTURE_DATABASE_URL` (explicit local app_data_fixture URL).
+The test installs schema and creates synthetic actors and test-only role logins.
+Set `APP_DATA_CANDIDATE_URL` to a task-owned Docker API URL to execute the same
+signed requests against the built image. `src/app-data/serve-candidate.ts` starts
+the full router without implicitly running migrations or background services.
+
+Build with the repository Dockerfile, record `docker inspect --format '{{.Image}}'`
+before and after the suite, and require equality through schema evolution.
+Remove task-owned containers and anonymous volumes after evidence capture. Keep
+shared runtimes, installed data and other workers' devices/caches intact.

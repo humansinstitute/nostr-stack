@@ -1,0 +1,209 @@
+import { beforeAll,afterAll,test,expect,describe } from 'bun:test';
+import postgres from 'postgres';
+import { readFileSync } from 'fs';
+import { randomUUID,createHash } from 'crypto';
+import { finalizeEvent,getPublicKey,nip19 } from 'nostr-tools';
+import { ensureRuntimeSchema } from '../src/schema/ensure-runtime-schema';
+import { splitSqlStatements } from '../src/schema/sql-statements';
+import { createApp } from '../src/server';
+import { setDb } from '../src/db';
+import { closeAppData } from '../src/app-data/connections';
+import { resolveOrCreateFlightDeckPgActor } from '../src/services/flightdeck-pg-authorization';
+import { inventory,adoptIdentityTable } from '../src/app-data/migration';
+import { recordVisibility } from '../src/services/flightdeck-record-visibility';
+const url=process.env.APP_DATA_FIXTURE_DATABASE_URL;
+if(url&&(!['127.0.0.1','localhost'].includes(new URL(url).hostname)||!new URL(url).pathname.startsWith('/app_data_fixture')))throw new Error('Only explicit task-owned local app_data_fixture database allowed');
+describe.skipIf(!url)('App Data restricted-role signed HTTP candidate',()=>{
+const sql=postgres(url??'postgres://localhost:1/app_data_fixture',{max:8,onnotice:()=>{}});
+const sk=(s:string)=>new Uint8Array(createHash('sha256').update('app-data-fixture:'+s).digest());
+const npub=(s:string)=>nip19.npubEncode(getPublicKey(sk(s)));
+let w:any,channel:any,scope:any,actors:any={},apps=['inventory','notes'];
+const app=createApp();
+const external=process.env.APP_DATA_CANDIDATE_URL;
+const request=async(label:string,path:string,body?:any,actor='owner',method='POST')=>{
+ const target=(external??'http://localhost')+`/api/v5/workspaces/${w.id}/apps/${npub(label)}/${path}`;
+ const bytes=body===undefined?undefined:JSON.stringify(body);
+ const event=finalizeEvent({kind:27235,created_at:Math.floor(Date.now()/1000),content:'',tags:[['u',target],['method',method],...(bytes?[['payload',createHash('sha256').update(bytes).digest('hex')]]:[])]},sk(actor));
+ const init={method,headers:{'content-type':'application/json',authorization:'Nostr '+Buffer.from(JSON.stringify(event)).toString('base64')},body:bytes};
+ const response=external?await fetch(target,init):await app.request(target,init);
+ const result=await response.json() as any;return {...result,status:response.status,commit_status:result.status};
+};
+const manifest=(label:string,version=1)=>({version,app_slug:label,verbs:{[label+'.read']:'file.read',[label+'.write']:'file.write'},tables:{
+ records:{profile:'MR',columns:{id:{type:'text',max_len:128},title:{type:'text',max_len:128},status:{type:'text',max_len:20,enum:version===1?['new']:['new','done']},...(version>1?{extra:{type:'text',max_len:64,nullable:true}}:{})},indexes:version===1?[['title']]:[['title'],['extra']],policy:{mode:'container',read:label+'.read',insert:label+'.write',update_own:label+'.write',update_any:label+'.write',delete_own:label+'.write',delete_any:label+'.write'}},
+ private_rows:{profile:'MR',columns:{id:{type:'text',max_len:128},secret:{type:'text',max_len:128},channel_id:{type:'uuid',nullable:true}},indexes:[],policy:{mode:'owner_only'}},
+ history:{profile:'IH',columns:{id:{type:'text',max_len:128},parent_id:{type:'text',max_len:128},revision_at_save:{type:'bigint'}},indexes:[],foreign_keys:[{columns:['parent_id'],table:'records',references:['id'],on_delete:'restrict'}],policy:{mode:'container',read:label+'.read',insert:label+'.write'}}
+}});
+const mutation=(data:any,revision='0',extra={})=>({client_mutation_id:randomUUID(),expected_row_version:revision,data,container_id:channel.id,...extra});
+beforeAll(async()=>{
+ setDb(sql);
+ for(const stmt of splitSqlStatements(readFileSync(new URL('../src/schema/001_init.sql',import.meta.url),'utf8')))await sql.unsafe(stmt);
+ await sql.unsafe(readFileSync(new URL('../src/schema/app-db-native-v1.sql',import.meta.url),'utf8'));
+ await ensureRuntimeSchema(sql);
+ // Real login roles: the candidate never SET ROLEs from a superuser request connection.
+ const installed=Bun.spawnSync(['bun','scripts/app-data-install.ts'],{env:{...process.env,NSTACK_APP_DATA_INSTALL_URL:url},stdout:'pipe',stderr:'pipe'});
+ expect(installed.exitCode,installed.stderr.toString()).toBe(0);
+ await sql.unsafe(`ALTER ROLE nstack_app_owner LOGIN PASSWORD 'app_data_fixture_owner'; ALTER ROLE nstack_app_runtime LOGIN PASSWORD 'app_data_fixture_runtime'`);
+ const runtimeUrl=new URL(url!);runtimeUrl.username='nstack_app_runtime';runtimeUrl.password='app_data_fixture_runtime';
+ const ownerUrl=new URL(url!);ownerUrl.username='nstack_app_owner';ownerUrl.password='app_data_fixture_owner';
+ process.env.NSTACK_APP_DATA_RUNTIME_URL=runtimeUrl.toString();process.env.NSTACK_APP_DATA_PROVISIONER_URL=ownerUrl.toString();
+ for(const s of ['owner','member','agent','outsider'])actors[s]=await resolveOrCreateFlightDeckPgActor(npub(s),s==='agent'?'agent':'human',{sql});
+ const [workspace]=await sql`INSERT INTO flightdeck_pg_workspaces(tower_service_npub,workspace_service_npub,workspace_owner_npub,app_npub,name,created_by_actor_id) VALUES(${npub('tower')},${npub('service')},${npub('owner')},${npub('routing')},'App Data isolated fixture',${actors.owner.id}) RETURNING *`;w=workspace;
+ for(const s of ['owner','member','agent'])await sql`INSERT INTO flightdeck_pg_workspace_memberships(workspace_id,actor_id,role,created_by_actor_id) VALUES(${w.id},${actors[s].id},'member',${actors.owner.id})`;
+ [scope]=await sql`INSERT INTO flightdeck_pg_scopes(workspace_id,name,kind,created_by_actor_id) VALUES(${w.id},'Fixture','project',${actors.owner.id}) RETURNING *`;
+ [channel]=await sql`INSERT INTO flightdeck_pg_channels(workspace_id,scope_id,name,kind,created_by_actor_id) VALUES(${w.id},${scope.id},'Shared','channel',${actors.owner.id}) RETURNING *`;
+ await sql`INSERT INTO flightdeck_pg_permission_grants(workspace_id,principal_type,principal_actor_id,resource_type,permission,created_by_actor_id) VALUES(${w.id},'actor',${actors.owner.id},'workspace','workspace.manage',${actors.owner.id})`;
+ for(const s of ['owner','agent']) for(const p of ['file.read','file.write','channel.read'])await sql`INSERT INTO flightdeck_pg_permission_grants(workspace_id,principal_type,principal_actor_id,resource_type,resource_channel_id,permission,created_by_actor_id) VALUES(${w.id},'actor',${actors[s].id},'channel',${channel.id},${p},${actors.owner.id})`;
+ for(const label of apps)await sql`INSERT INTO workspace_apps(workspace_owner_npub,app_npub,app_name,created_by_npub) VALUES(${npub('owner')},${npub(label)},${label},${npub('owner')})`;
+},90000);
+afterAll(async()=>{await closeAppData();await sql.end();});
+for(const label of apps)test(`${label}: independent registration, staged schema, CRUD, CAS, receipts, evolution and sync`,async()=>{
+ expect((await request(label,'registration',{})).status).toBe(200);
+ const m=manifest(label);
+ expect((await request(label,'manifest',{expected_manifest_version:0,manifest:m},'owner','PUT')).approved).toBe(false);
+ expect((await request(label,'tables/records/query',{limit:10})).status).toBe(409);
+ expect((await request(label,'manifest/approve',{manifest_version:1},'agent')).status).toBe(404);
+ expect((await request(label,'manifest/approve',{manifest_version:1})).status).toBe(200);
+ const insert=mutation({title:'Original',status:'new'});
+ const created=await request(label,'tables/records/rows/item',insert,'agent');expect(created.status,JSON.stringify(created)).toBe(200);expect(created.row.created_by_actor_id).toBe(actors.agent.id);expect(created.row.row_version).toBe('1');
+ expect((await request(label,'tables/records/rows/item',insert,'agent')).replayed).toBe(true);
+ expect((await request(label,'tables/records/rows/item',{...insert,data:{title:'Tampered',status:'new'}},'agent')).status).toBe(409);
+ expect((await request(label,'tables/records/rows/item',mutation({title:'Stale'},'0'),'agent','PATCH')).status).toBe(409);
+ const edited=await request(label,'tables/records/rows/item',mutation({title:'Updated'},'1'),'agent','PATCH');expect(edited.row?.row_version,JSON.stringify(edited)).toBe('2');
+ expect((await request(label,'tables/records/query',{where:[{column:'title',op:'eq',value:'Updated'}],limit:1},'agent')).rows).toHaveLength(1);
+ expect((await request(label,'tables/records/query',{where:[{column:'status',op:'eq',value:'new'}]},'agent')).status).toBe(400);
+ const history=await request(label,'tables/history/rows/save',mutation({parent_id:'item',revision_at_save:'9007199254740993'}));expect(history.status,JSON.stringify(history)).toBe(200);expect(history.row.revision_at_save).toBe('9007199254740993');
+ expect((await request(label,'tables/history/rows/save',mutation({revision_at_save:'3'},'1'),'owner','PATCH')).status).toBe(404);
+ const snapshot=await request(label,'sync',{limit:200},'agent');expect(snapshot.status,JSON.stringify(snapshot)).toBe(200);expect(snapshot.rows.some((e:any)=>e.logical_table==='records')).toBe(true);
+ const next=manifest(label,2);
+ expect((await request(label,'manifest',{expected_manifest_version:1,manifest:next},'owner','PUT')).status).toBe(200);
+ expect((await request(label,'manifest/approve',{manifest_version:2})).status).toBe(200);
+ expect((await request(label,'tables/records/rows/item',mutation({status:'done',extra:'Added by manifest'},'2'),'agent','PATCH')).row?.row_version).toBe('3');
+ expect((await request(label,'tables/records/query',{where:[{column:'extra',op:'eq',value:'Added by manifest'}],order:[{column:'id',direction:'asc'}]},'agent')).status).toBe(200);
+ const now=await request(label,'sync',{limit:200},'agent');
+ const tombstone=await request(label,'tables/records/rows/item',{client_mutation_id:randomUUID(),expected_row_version:'3'},'agent','DELETE');expect(tombstone.row?.deleted_at).toBeTruthy();
+ const delta=await request(label,'sync',{cursor:now.cursor},'agent');expect(delta.rows.some((e:any)=>e.operation==='delete'&&e.logical_table==='records')).toBe(true);
+ expect((await request(label,'tables/records/rows/item',undefined,'agent','GET')).status).toBe(404);
+});
+test('neutral denial, spoof rejection, SQL rejection, namespace isolation and legacy sync privacy',async()=>{
+ const first=await request('inventory','tables/private_rows/rows/secret',mutation({secret:'Private payload',channel_id:channel.id}));expect(first.status,JSON.stringify(first)).toBe(200);
+ const missing=await request('inventory','tables/private_rows/rows/missing',undefined,'member','GET');
+ const denied=await request('inventory','tables/private_rows/rows/secret',undefined,'member','GET');expect(denied).toEqual(missing);
+ expect((await request('inventory','tables/private_rows/query',{},'member')).rows).toEqual([]);
+ expect((await request('inventory','tables/private_rows/rows/forge',mutation({secret:'Bad',created_by_actor_id:actors.owner.id}))).status).toBe(400);
+ const bad:any=manifest('inventory',3);bad.sql='DROP SCHEMA public CASCADE';expect((await request('inventory','manifest',{expected_manifest_version:2,manifest:bad},'owner','PUT')).status).toBe(400);
+ const badForeign:any=manifest('inventory',3);badForeign.tables.history.foreign_keys[0].table='public.flightdeck_pg_workspaces';expect((await request('inventory','manifest',{expected_manifest_version:2,manifest:badForeign},'owner','PUT')).status).toBe(400);
+ expect((await request('notes','tables/private_rows/rows/secret',undefined,'owner','GET')).status).toBe(404);
+ const family='app:'+npub('inventory')+':private_rows';
+ const visible=recordVisibility(w.id,actors.agent.id,{npub:actors.agent.npub,app_npub:w.app_npub},sql);
+ expect(await visible({family,id:'secret',operation:'upsert',position:'1',bytes:100,row:{channel_id:channel.id,secret:'Private'}})).toBe(false);
+ const [j]=await sql`SELECT position::text FROM flightdeck_pg_record_current WHERE workspace_id=${w.id} AND family=${family} AND id='secret'`;expect(BigInt(j.position)>0n).toBe(true);
+});
+test('actual DML login cannot own/alter/write platform or compiled data, spoof flags, disable guards, or edit history',async()=>{
+ const u=new URL(url!);u.username='nstack_app_runtime';u.password='app_data_fixture_runtime';const rt=postgres(u.toString(),{onnotice:()=>{}});
+ try {
+  const [role]=await rt`SELECT current_user AS name,rolsuper,rolbypassrls FROM pg_roles WHERE rolname=current_user`;expect(role).toMatchObject({name:'nstack_app_runtime',rolsuper:false,rolbypassrls:false});
+  const [r]=await sql`SELECT schema_name FROM nstack_app.registrations WHERE workspace_id=${w.id} AND app_npub=${npub('inventory')}`;
+  for(const q of [`UPDATE flightdeck_pg_workspaces SET name='escape'`,`ALTER TABLE "${r.schema_name}".records DISABLE TRIGGER ALL`,`UPDATE "${r.schema_name}".records SET title='escape'`,`DELETE FROM "${r.schema_name}".history`,`UPDATE nstack_app.receipts SET result='{}'`,`SET ROLE nstack_app_owner`])await expect(rt.unsafe(q)).rejects.toBeDefined();
+  await rt`SELECT set_config('nstack.native_write','on',false)`;
+  await expect(rt.unsafe(`UPDATE "${r.schema_name}".records SET title='flags'`)).rejects.toBeDefined();
+ }finally{await rt.end();}
+});
+test('in-place identity adoption: interrupted/repeated release, exact provenance, sole writer and adapter rollback',async()=>{
+ const [binding]=await sql`SELECT * FROM nstack_app.bindings WHERE workspace_id=${w.id} AND app_npub=${npub('notes')} AND logical_table='private_rows'`;
+ await sql.unsafe(`CREATE TABLE public.app_data_rehearsal_source (LIKE "${binding.schema_name}".private_rows INCLUDING ALL)`);
+ const source='public.app_data_rehearsal_source';
+ await sql.unsafe(`INSERT INTO ${source}(id,secret,workspace_id,container_id,row_version,created_at,updated_at,created_by_actor_id,updated_by_actor_id)
+ VALUES('legacy-stable-id','Preserved history',$1,NULL,47,'2024-01-02T03:04:05.123456Z','2024-02-03T04:05:06.654321Z',$2,$2)`,[w.id,actors.owner.id]);
+ const target={workspace_id:w.id,app_npub:npub('notes'),logical_table:'private_rows',schema:'public',table:'app_data_rehearsal_source',migration_id:randomUUID()};
+ await sql.unsafe(`ALTER TABLE ${source} DROP CONSTRAINT app_data_rehearsal_source_pkey`);
+ await expect(sql.begin(tx=>adoptIdentityTable(tx as any,target))).rejects.toMatchObject({code:'constraint_mapping_mismatch'});
+ await sql.unsafe(`ALTER TABLE ${source} ADD PRIMARY KEY(id)`);
+ const before=await inventory(sql,target);expect(before.structural_blockers).toEqual([]);expect(before.migration_ready).toBe(false);
+ const [positionBefore]=await sql`SELECT position::text FROM flightdeck_pg_record_clock WHERE workspace_id=${w.id}`;
+ await expect(sql.begin(async tx=>{await adoptIdentityTable(tx as any,target);throw new Error('simulated interruption');})).rejects.toThrow('simulated interruption');
+ const [afterInterrupted]=await sql`SELECT position::text FROM flightdeck_pg_record_clock WHERE workspace_id=${w.id}`;expect(afterInterrupted).toEqual(positionBefore);
+ expect((await inventory(sql,target)).binding.schema_name).toBe(binding.schema_name);
+ await sql.begin(tx=>adoptIdentityTable(tx as any,target));
+ const after=await inventory(sql,target);expect(after.fingerprint).toEqual(before.fingerprint);
+ const [journalCount]=await sql`SELECT count(*)::int AS n FROM flightdeck_pg_record_journal WHERE workspace_id=${w.id} AND app_npub=${target.app_npub} AND logical_table='private_rows'`;
+ expect((await sql.begin(tx=>adoptIdentityTable(tx as any,target))).replayed).toBe(true);
+ const [repeatedCount]=await sql`SELECT count(*)::int AS n FROM flightdeck_pg_record_journal WHERE workspace_id=${w.id} AND app_npub=${target.app_npub} AND logical_table='private_rows'`;expect(repeatedCount).toEqual(journalCount);
+ const row=await request('notes','tables/private_rows/rows/legacy-stable-id',undefined,'owner','GET');expect(row.row.row_version).toBe('47');expect(row.row.created_at).toBe('2024-01-02T03:04:05.123456+00:00');
+ await expect(sql.unsafe(`UPDATE ${source} SET secret='legacy bypass'`)).rejects.toMatchObject({message:'app_data_engine_required'});
+ const updated=await request('notes','tables/private_rows/rows/legacy-stable-id',{client_mutation_id:randomUUID(),expected_row_version:'47',data:{secret:'Via sole engine'}},'owner','PATCH');expect(updated.row?.row_version,JSON.stringify(updated)).toBe('48');
+ const queried=await request('notes','tables/private_rows/query',{});expect(queried.rows.some((r:any)=>r.id==='legacy-stable-id'&&r.row_version==='48')).toBe(true);
+ const recovered=await request('notes','sync',{});expect(recovered.rows.some((r:any)=>r.logical_table==='private_rows'&&r.id==='legacy-stable-id')).toBe(true);
+ // Roll back adapter selection only: the in-place source and its exact IDs/history remain canonical.
+ const [legacyView]=await sql.unsafe(`SELECT id,row_version::text,created_at::text,secret FROM ${source} WHERE id='legacy-stable-id'`);
+ expect(legacyView).toMatchObject({id:'legacy-stable-id',row_version:'48',secret:'Via sole engine'});
+ const unknown=await sql.unsafe(`SELECT created_at::text FROM ${source} WHERE id='legacy-stable-id'`);expect(unknown[0].created_at).toContain('123456');
+ const evolution:any=manifest('notes',3);evolution.tables.private_rows.columns.new_column={type:'text',max_len:64,nullable:true};
+ expect((await request('notes','manifest',{expected_manifest_version:2,manifest:evolution},'owner','PUT')).status).toBe(200);
+ const refused=await request('notes','manifest/approve',{manifest_version:3});expect(refused).toMatchObject({status:409,code:'adopted_evolution_requires_release'});
+ const [ledger]=await sql`SELECT max(version) AS version FROM nstack_app.manifests WHERE workspace_id=${w.id} AND app_npub=${npub('notes')} AND approved`;expect(ledger.version).toBe(2);
+ const [unchanged]=await sql`SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='app_data_rehearsal_source' AND column_name='new_column'`;expect(unchanged).toBeUndefined();
+});
+test('DELETE requires the actual JSON payload hash at the backend',async()=>{
+ const target=(external??'http://localhost')+`/api/v5/workspaces/${w.id}/apps/${npub('notes')}/tables/records/rows/item`;
+ const original=JSON.stringify({client_mutation_id:randomUUID(),expected_row_version:'4'});
+ const signed=finalizeEvent({kind:27235,created_at:Math.floor(Date.now()/1000),content:'',tags:[['u',target],['method','DELETE'],['payload',createHash('sha256').update(original).digest('hex')]]},sk('owner'));
+ const init={method:'DELETE',headers:{'content-type':'application/json',authorization:'Nostr '+Buffer.from(JSON.stringify(signed)).toString('base64')},body:JSON.stringify({client_mutation_id:randomUUID(),expected_row_version:'999'})};
+ const response=external?await fetch(target,init):await app.request(target,init);expect(response.status).toBe(401);
+});
+test('manifest checksum, narrowing, exact bigint keyset and concurrent CAS',async()=>{
+ const same=await request('inventory','manifest',{expected_manifest_version:1,manifest:manifest('inventory',2)},'owner','PUT');expect(same.status).toBe(200);
+ const changed:any=manifest('inventory',2);changed.tables.records.columns.title.max_len=64;
+ expect((await request('inventory','manifest',{expected_manifest_version:2,manifest:changed},'owner','PUT')).status).toBe(409);
+ const narrowing:any=manifest('inventory',3);narrowing.tables.records.columns.title.max_len=64;
+ expect((await request('inventory','manifest',{expected_manifest_version:2,manifest:narrowing},'owner','PUT')).status).toBe(409);
+ const next:any=manifest('inventory',3);next.tables.numbers={profile:'MR',columns:{id:{type:'text',max_len:128},amount:{type:'bigint'}},indexes:[['amount']],policy:{mode:'owner_only'}};
+ expect((await request('inventory','manifest',{expected_manifest_version:2,manifest:next},'owner','PUT')).status).toBe(200);
+ expect((await request('inventory','manifest/approve',{manifest_version:3})).status).toBe(200);
+ for(const [id,amount] of [['one','9007199254740992'],['two','9007199254740993'],['three','9223372036854775807']])expect((await request('inventory','tables/numbers/rows/'+id,{client_mutation_id:randomUUID(),expected_row_version:'0',data:{amount}})).row.amount).toBe(amount);
+ const first=await request('inventory','tables/numbers/query',{order:[{column:'amount',direction:'asc'}],limit:1});expect(first.rows[0].amount).toBe('9007199254740992');
+ const second=await request('inventory','tables/numbers/query',{order:[{column:'amount',direction:'asc'}],limit:1,after:first.after});expect(second.rows[0].amount).toBe('9007199254740993');
+ const sync=await request('inventory','sync',{});expect(sync.rows.find((x:any)=>x.logical_table==='numbers'&&x.id==='two').row.amount).toBe('9007199254740993');
+ const writes=await Promise.all([request('inventory','tables/numbers/rows/two',{client_mutation_id:randomUUID(),expected_row_version:'1',data:{amount:'9007199254740994'}},'owner','PATCH'),request('inventory','tables/numbers/rows/two',{client_mutation_id:randomUUID(),expected_row_version:'1',data:{amount:'9007199254740995'}},'owner','PATCH')]);
+ expect(writes.map(r=>r.status).sort()).toEqual([200,409]);
+});
+test('finite snapshot completes under same-app and unrelated writes, then delta recovers post-p0 changes',async()=>{
+ const first=await request('inventory','sync',{limit:1});expect(first.phase).toBe('snapshot');expect(first.has_more).toBe(true);
+ const post=await request('inventory','tables/records/rows/after-p0',mutation({title:'After captured snapshot',status:'done'}));expect(post.status).toBe(200);
+ expect((await request('notes','tables/private_rows/rows/unrelated',{client_mutation_id:randomUUID(),expected_row_version:'0',data:{secret:'Unrelated traffic'}})).status).toBe(200);
+ let page=first,seen=first.rows.map((r:any)=>r.logical_table+':'+r.id),count=0;
+ while(page.has_more){page=await request('inventory','sync',{limit:1,cursor:page.cursor});expect(page.status).toBe(200);seen.push(...page.rows.map((r:any)=>r.logical_table+':'+r.id));if(++count>20)throw new Error('snapshot did not terminate');}
+ expect(new Set(seen).size).toBe(seen.length);expect(seen).not.toContain('records:after-p0');
+ const delta=await request('inventory','sync',{cursor:page.cursor});expect(delta.phase).toBe('delta');expect(delta.rows.some((r:any)=>r.logical_table==='records'&&r.id==='after-p0')).toBe(true);
+ const agentFirst=await request('inventory','sync',{limit:1},'agent');expect(agentFirst.has_more).toBe(true);
+ await sql`UPDATE flightdeck_pg_permission_grants SET revoked_at=now() WHERE workspace_id=${w.id} AND principal_actor_id=${actors.agent.id} AND permission='file.read'`;
+ const revoked=await request('inventory','sync',{limit:1,cursor:agentFirst.cursor},'agent');expect(revoked.rows).toEqual([]);expect(revoked.reset_required).toBe(true);
+ await sql`UPDATE flightdeck_pg_permission_grants SET revoked_at=NULL WHERE workspace_id=${w.id} AND principal_actor_id=${actors.agent.id} AND permission='file.read'`;
+});
+test('duplicate emitter drift fails closed before any mutation',async()=>{
+ const [b]=await sql`SELECT * FROM nstack_app.bindings WHERE workspace_id=${w.id} AND app_npub=${npub('inventory')} AND logical_table='records'`;
+ await sql.unsafe(`CREATE TRIGGER second_emitter AFTER INSERT OR UPDATE ON "${b.schema_name}".records FOR EACH ROW EXECUTE FUNCTION nstack_app.capture('container')`);
+ try{const failed=await request('inventory','tables/records/rows/drift',mutation({title:'Drift',status:'done'}));expect(failed).toMatchObject({status:503,code:'binding_guard_invalid'});}finally{await sql.unsafe(`DROP TRIGGER second_emitter ON "${b.schema_name}".records`);}
+});
+test('billing exhaustion blocks v5 mutations while queries and sync remain available',async()=>{
+ const [account]=await sql`INSERT INTO hosting_accounts(owner_actor_id,paid_units,promo_units,promo_expires_at,depleted_at) VALUES(${actors.owner.id},0,0,now()-interval '1 day',now()) RETURNING id`;
+ await sql`INSERT INTO hosting_workspace_accounts(workspace_id,account_id) VALUES(${w.id},${account.id})`;
+ try {
+  expect((await request('inventory','tables/records/rows/billing',mutation({title:'Blocked',status:'done'}))).status).toBe(402);
+  expect((await request('inventory','tables/records/query',{})).status).toBe(200);
+  expect((await request('inventory','sync',{})).status).toBe(200);
+ }finally{await sql`DELETE FROM hosting_workspace_accounts WHERE workspace_id=${w.id}`;}
+});
+test('revoked replay redacts payload and revocation recovery resets caches; rollback leaves receipt/journal untouched',async()=>{
+ const body=mutation({title:'Before revoke',status:'done'});
+ expect((await request('notes','tables/records/rows/revoke',body,'agent')).status).toBe(200);
+ const synced=await request('notes','sync',{},'agent');
+ const [before]=await sql`SELECT count(*)::int n FROM nstack_app.receipts WHERE workspace_id=${w.id}`;
+ const invalid=await request('notes','tables/history/rows/bad',mutation({parent_id:'foreign',revision_at_save:'1'}),'agent');expect(invalid.status).toBe(422);
+ const [after]=await sql`SELECT count(*)::int n FROM nstack_app.receipts WHERE workspace_id=${w.id}`;expect(after.n).toBe(before.n);
+ await sql`UPDATE flightdeck_pg_permission_grants SET revoked_at=now() WHERE workspace_id=${w.id} AND principal_actor_id=${actors.agent.id}`;
+ const replay=await request('notes','tables/records/rows/revoke',body,'agent');expect(replay.unavailable).toBe(true);expect(replay.row).toBeUndefined();
+ const recovery=await request('notes','sync',{cursor:synced.cursor},'agent');expect(recovery.reset_required).toBe(true);
+ await sql`DELETE FROM flightdeck_pg_workspace_memberships WHERE workspace_id=${w.id} AND actor_id=${actors.agent.id}`;
+ expect((await request('notes','tables/records/rows/revoke',body,'agent')).status).toBe(404);
+});
+});

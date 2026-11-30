@@ -1,3 +1,4 @@
+import { appDataPaths } from './app-data/openapi';
 import { appRowsV1Paths } from './app-rows-v1-openapi';
 import { appDbNativePaths } from './app-db-native-openapi';
 import { nappletOpenApiPaths } from './napplet-openapi';
@@ -4672,6 +4673,7 @@ export function buildOpenApiDocument(origin: string) {
     security: [{ nip98: [] }],
     paths: {
       ...appDbNativePaths,
+      ...appDataPaths,
       ...appRowsV1Paths,
       ...nappletOpenApiPaths(),
       ...managedStorageCollectionPaths,
