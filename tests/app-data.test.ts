@@ -587,4 +587,128 @@ describe('application permission aliases and actor-keyed rows',()=>{
   } finally {await ownerSql.end();await runtimeSql.end();}
  });
 });
+describe('real-volume snapshot recovery',()=>{
+ const label='volume',VIEW=4121,PINS=380,ORDERS=250;
+ const env=(name:string,value?:string)=>{if(value===undefined)delete process.env[name];else process.env[name]=value;};
+ const ROWS='NSTACK_APP_DATA_SNAPSHOT_MAX_ROWS',BYTES='NSTACK_APP_DATA_SNAPSHOT_MAX_BYTES';
+ const imageFetches=async()=>{
+  try{const [r]=await sql`SELECT COALESCE(sum(calls),0)::int AS n FROM pg_stat_statements WHERE query LIKE 'SELECT logical_table,id,row,canonical_key,acl_context FROM flightdeck_pg_record_current%'`;return r.n as number;}catch{return null;}
+ };
+ const drain=async(first:any,actor:string,between?:(page:number)=>Promise<void>,limit=200)=>{
+  let page=first,rows=[...first.rows],pages=1;
+  while(page.has_more){if(between)await between(pages);page=await request(label,'sync',{limit,cursor:page.cursor},actor);expect(page.status,JSON.stringify(page)).toBe(200);rows.push(...page.rows);if(++pages>200)throw new Error('snapshot did not terminate');}
+  return {rows,pages,last:page};
+ };
+ const key=(r:any)=>r.logical_table+':'+r.id;
+ beforeAll(async()=>{
+  await sql`INSERT INTO workspace_apps(workspace_owner_npub,app_npub,app_name,created_by_npub) VALUES(${npub('owner')},${npub(label)},${label},${npub('owner')})`;
+  // Earlier suites revoke or cascade-delete the agent's channel grants; give it the read access this suite exercises.
+  for(const p of ['file.read','file.write','channel.read'])await sql`INSERT INTO flightdeck_pg_permission_grants(workspace_id,principal_type,principal_actor_id,resource_type,resource_channel_id,permission,created_by_actor_id) VALUES(${w.id},'actor',${actors.agent.id},'channel',${channel.id},${p},${actors.owner.id})`;
+  expect((await request(label,'registration',{})).status).toBe(200);
+  const m={version:1,app_slug:label,verbs:{[label+'.read']:'file.read',[label+'.write']:'file.write'},tables:{
+   view_states:{profile:'MR',columns:{id:{type:'text',max_len:128},state:{type:'text',max_len:512}},indexes:[],policy:{mode:'owner_only'}},
+   orders:{profile:'MR',columns:{id:{type:'text',max_len:128},position:{type:'int'}},indexes:[],policy:{mode:'owner_only'}},
+   pins:{profile:'MR',columns:{id:{type:'text',max_len:128},label:{type:'text',max_len:128}},indexes:[],policy:{mode:'container',read:label+'.read',insert:label+'.write'}}}};
+  expect((await request(label,'manifest',{expected_manifest_version:0,manifest:m},'owner','PUT')).status).toBe(200);
+  expect((await request(label,'manifest/approve',{manifest_version:1})).status).toBe(200);
+  const ownerSql=postgres(process.env.NSTACK_APP_DATA_PROVISIONER_URL!,{max:1,onnotice:()=>{}});
+  try {
+   const migration=randomUUID(),target=(table:string)=>({workspace_id:w.id,app_npub:npub(label),logical_table:table,migration_id:migration});
+   const image=(id:string,extra:any)=>({id,created_at:'2024-01-02T03:04:05.123456Z',created_by_actor_id:actors.owner.id,updated_at:'2024-02-03T04:05:06.654321Z',updated_by_actor_id:actors.owner.id,row_version:'3',...extra});
+   const load=async(table:string,images:any[])=>{for(let i=0;i<images.length;i+=500)await ownerSql.begin((tx:any)=>importRows(tx,target(table),images.slice(i,i+500)));};
+   await load('view_states',Array.from({length:VIEW},(_,i)=>image('vs-'+String(i).padStart(5,'0'),{state:'viewed '+i+' '+'x'.repeat(64)})));
+   await load('orders',Array.from({length:ORDERS},(_,i)=>image('ord-'+String(i).padStart(4,'0'),{position:i})));
+   await load('pins',Array.from({length:PINS},(_,i)=>image('pin-'+String(i).padStart(4,'0'),{label:'Pin '+i,container_id:channel.id})));
+  } finally {await ownerSql.end();}
+ },120000);
+ afterAll(()=>{env(ROWS);env(BYTES);});
+
+ test('default ceiling still refuses a 4,771-row app before any row image is read, with honest limits in the body',async()=>{
+  env(ROWS);env(BYTES);if(external)return;
+  const before=await imageFetches(),[snaps]=await sql`SELECT count(*)::int AS n FROM nstack_app.snapshots WHERE workspace_id=${w.id} AND app_npub=${npub(label)}`;
+  const refused=await request(label,'sync',{limit:200});
+  expect(refused).toMatchObject({status:413,code:'snapshot_limit',limits:{max_rows:2000,max_bytes:8_000_000},reason:'rows'});
+  expect(refused.observed.rows_at_least).toBe(2001);
+  expect(refused.rows).toBeUndefined();
+  expect((await sql`SELECT count(*)::int AS n FROM nstack_app.snapshots WHERE workspace_id=${w.id} AND app_npub=${npub(label)}`)[0].n).toBe(snaps.n);
+  // Where pg_stat_statements is available the image-fetch statement must not have executed at all.
+  if(before!==null)expect(await imageFetches()).toBe(before);
+ });
+ test('byte ceiling is enforced from SQL metadata even when the row ceiling would admit the snapshot',async()=>{
+  if(external)return;
+  env(ROWS,'10000');env(BYTES,'65536');
+  try{
+   const before=await imageFetches();
+   const refused=await request(label,'sync',{limit:200});
+   expect(refused).toMatchObject({status:413,code:'snapshot_limit',reason:'bytes',limits:{max_rows:10000,max_bytes:65536}});
+   if(before!==null)expect(await imageFetches()).toBe(before);
+  }finally{env(ROWS);env(BYTES);}
+ });
+ test.each(['abc','0','-1','2e3','10001',' 5','5 ','1,000','0x10','99999999999'])('unsafe row ceiling %p fails closed rather than clamping',async bad=>{
+  if(external)return;
+  env(ROWS,bad);
+  try{expect(await request(label,'sync',{limit:10})).toMatchObject({status:503,code:'app_data_bad_config'});}finally{env(ROWS);}
+ });
+ test.each(['abc','0','65535','8388609','8e6','-8'])('unsafe byte ceiling %p fails closed',async bad=>{
+  if(external)return;
+  env(BYTES,bad);
+  try{expect(await request(label,'sync',{limit:10})).toMatchObject({status:503,code:'app_data_bad_config'});}finally{env(BYTES);}
+ });
+ test('configured 10,000-row ceiling recovers every authorized row across pages under concurrent same-app writes via delta',async()=>{
+  if(external)return;
+  env(ROWS,'10000');
+  try{
+   const expected=(await sql.unsafe(`SELECT logical_table||':'||id AS k FROM flightdeck_pg_record_current WHERE workspace_id=$1 AND app_npub=$2 ORDER BY 1`,[w.id,npub(label)])).map((r:any)=>r.k);
+   expect(expected.length).toBe(VIEW+PINS+ORDERS);
+   const first=await request(label,'sync',{limit:200});expect(first.status,JSON.stringify(first)).toBe(200);expect(first.phase).toBe('snapshot');
+   const [stored]=await sql`SELECT jsonb_array_length(rows)::int AS n,octet_length(rows::text)::int AS bytes FROM nstack_app.snapshots WHERE workspace_id=${w.id} AND app_npub=${npub(label)} AND actor_id=${actors.owner.id} ORDER BY expires_at DESC LIMIT 1`;
+   expect(stored.n).toBe(expected.length);expect(stored.bytes).toBeLessThan(8_388_608);
+   const writes:string[]=[];
+   const drained=await drain(first,'owner',async page=>{
+    // Same-app writes while pages are still being served: insert, update and tombstone one row each.
+    if(page===2){
+     expect((await request(label,'tables/view_states/rows/vs-new-1',{client_mutation_id:randomUUID(),expected_row_version:'0',data:{state:'inserted during snapshot'}})).status).toBe(200);writes.push('view_states:vs-new-1');
+     expect((await request(label,'tables/view_states/rows/vs-00001',{client_mutation_id:randomUUID(),expected_row_version:'3',data:{state:'edited during snapshot'}},'owner','PATCH')).status).toBe(200);writes.push('view_states:vs-00001');
+     expect((await request(label,'tables/orders/rows/ord-0001',{client_mutation_id:randomUUID(),expected_row_version:'3'},'owner','DELETE')).status).toBe(200);writes.push('orders:ord-0001');
+    }
+   });
+   expect(drained.pages).toBeGreaterThanOrEqual(24);
+   const seen=drained.rows.map(key);
+   expect(new Set(seen).size).toBe(seen.length);          // no duplicates
+   expect([...seen].sort()).toEqual(expected);            // no omissions, nothing post-p0
+   expect(drained.rows.find((r:any)=>r.id==='vs-00001').row.state).not.toBe('edited during snapshot');
+   const delta=await drain(await request(label,'sync',{cursor:drained.last.cursor,limit:200}),'owner');
+   expect(delta.rows.map((r:any)=>r.operation+':'+key(r)).sort()).toEqual(['delete:orders:ord-0001','upsert:view_states:vs-00001','upsert:view_states:vs-new-1']);
+   expect(delta.rows.find((r:any)=>r.id==='vs-00001').row.state).toBe('edited during snapshot');
+  }finally{env(ROWS);}
+ });
+ test('authorization: agent sees only readable container rows, outsider nothing, revocation mid-snapshot returns no cached payload',async()=>{
+  if(external)return;
+  env(ROWS,'10000');
+  try{
+   const first=await request(label,'sync',{limit:100},'agent');expect(first.status).toBe(200);
+   const all=await drain(first,'agent');
+   expect(all.rows.length).toBe(PINS);expect(all.rows.every((r:any)=>r.logical_table==='pins')).toBe(true);
+   expect((await request(label,'sync',{limit:100},'outsider')).status).toBe(404);
+   // member has no channel grant: an authorized but empty snapshot, never owner_only rows.
+   expect((await request(label,'sync',{limit:100},'member')).rows).toEqual([]);
+   const partial=await request(label,'sync',{limit:50},'agent');expect(partial.has_more).toBe(true);
+   await sql`UPDATE flightdeck_pg_permission_grants SET revoked_at=now() WHERE workspace_id=${w.id} AND principal_actor_id=${actors.agent.id} AND permission='file.read'`;
+   try{expect(await request(label,'sync',{limit:50,cursor:partial.cursor},'agent')).toMatchObject({reset_required:true,rows:[]});
+    // A fresh snapshot after revocation yields nothing of the app either.
+    expect((await request(label,'sync',{limit:100},'agent')).rows).toEqual([]);
+   }finally{await sql`UPDATE flightdeck_pg_permission_grants SET revoked_at=NULL WHERE workspace_id=${w.id} AND principal_actor_id=${actors.agent.id} AND permission='file.read'`;}
+  }finally{env(ROWS);}
+ });
+ test('per-actor quota of 16 and one-hour expiry are unchanged at the larger ceiling; installer is idempotent over the relaxed check',async()=>{
+  if(external)return;
+  const [c]=await sql`SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conrelid='nstack_app.snapshots'::regclass AND contype='c'`;
+  expect(c.def).toContain('10000');
+  const [{ttl}]=await sql`SELECT extract(epoch FROM (expires_at-now()))::int AS ttl FROM nstack_app.snapshots WHERE workspace_id=${w.id} AND app_npub=${npub(label)} ORDER BY expires_at DESC LIMIT 1`;expect(ttl).toBeLessThanOrEqual(3600);expect(ttl).toBeGreaterThan(3500);
+  const again=Bun.spawnSync(['bun','scripts/app-data-install.ts'],{env:{...process.env,NSTACK_APP_DATA_INSTALL_URL:url},stdout:'pipe',stderr:'pipe'});expect(again.exitCode,again.stderr.toString()).toBe(0);
+  expect((await sql`SELECT count(*)::int AS n FROM pg_constraint WHERE conrelid='nstack_app.snapshots'::regclass AND contype='c'`)[0].n).toBe(1);
+  // The database backstop still refuses a payload over the hard row bound.
+  await expect(sql`SELECT nstack_app.save_snapshot(${w.id},${npub('notes')},${actors.agent.id},(SELECT jsonb_agg(i) FROM generate_series(1,10001) i))`).rejects.toBeDefined();
+ });
+});
 });

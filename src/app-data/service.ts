@@ -2,6 +2,7 @@ import { nip19 } from 'nostr-tools';
 import { randomUUID } from 'crypto';
 import { authorizeFlightDeckPgOperation } from '../services/flightdeck-pg-authorization';
 import { connection,verifyRole,type Db } from './connections';
+import { snapshotLimits,SnapshotLimitError } from './limits';
 import { additive,checks,columnSql,delegations,digest,fail,fields,ident,literal,validateManifest,value,type Manifest,type Table } from './manifest';
 export type Context={workspace:string;app:string;actor:string};
 const aclTables='flightdeck_pg_workspaces,flightdeck_pg_actors,flightdeck_pg_workspace_memberships,flightdeck_pg_channels,flightdeck_pg_scopes,flightdeck_pg_permission_grants,flightdeck_pg_group_memberships,flightdeck_pg_group_edges,workspace_apps';
@@ -406,14 +407,16 @@ export async function sync(ctx:Context,input:any) {
   let found:any[];
   if(state.kind==='snapshot') {
    if(!state.snapshot_id) {
+    const limits=snapshotLimits();
     // A finite immutable projection at p0. Same-app writes are serialized by
     // the namespace advisory lock; unrelated workspace traffic does not reset it.
     const [quota]=await sql`SELECT count(*)::int AS n FROM nstack_app.snapshots WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND actor_id=${actor.id} AND expires_at>now()`;
     if(quota.n>=16) fail('snapshot_quota',429);
-    const [size]=await sql.unsafe(`SELECT count(*)::int AS rows,COALESCE(sum(bytes),0)::text AS bytes FROM (SELECT bytes+octet_length(jsonb_build_object('logical_table',logical_table,'id',id,'canonical_key',canonical_key,'acl_context',acl_context)::text)+16 AS bytes FROM flightdeck_pg_record_current WHERE workspace_id=$1 AND app_npub=$2 AND (${clauses.join(' OR ')}) ORDER BY logical_table,id LIMIT 2001) bounded`,params);
-    if(size.rows>2000||BigInt(size.bytes)>8_000_000n) fail('snapshot_limit',413);
-    const images=await sql.unsafe(`SELECT logical_table,id,row,canonical_key,acl_context FROM flightdeck_pg_record_current WHERE workspace_id=$1 AND app_npub=$2 AND (${clauses.join(' OR ')}) ORDER BY logical_table,id LIMIT 2001`,params);
-    if(images.length>2000||Buffer.byteLength(JSON.stringify(images))>8_000_000) fail('snapshot_limit',413);
+    const [size]=await sql.unsafe(`SELECT count(*)::int AS rows,COALESCE(sum(bytes),0)::text AS bytes FROM (SELECT bytes+octet_length(jsonb_build_object('logical_table',logical_table,'id',id,'canonical_key',canonical_key,'acl_context',acl_context)::text)+16 AS bytes FROM flightdeck_pg_record_current WHERE workspace_id=$1 AND app_npub=$2 AND (${clauses.join(' OR ')}) ORDER BY logical_table,id LIMIT ${limits.max_rows+1}) bounded`,params);
+    // Metadata-only preflight: an overflow is refused before any row image is read, decoded or allocated.
+    if(size.rows>limits.max_rows||BigInt(size.bytes)>BigInt(limits.max_bytes))throw new SnapshotLimitError(limits,size.rows,size.bytes);
+    const images=await sql.unsafe(`SELECT logical_table,id,row,canonical_key,acl_context FROM flightdeck_pg_record_current WHERE workspace_id=$1 AND app_npub=$2 AND (${clauses.join(' OR ')}) ORDER BY logical_table,id LIMIT ${limits.max_rows+1}`,params);
+    if(images.length>limits.max_rows||Buffer.byteLength(JSON.stringify(images))>limits.max_bytes) throw new SnapshotLimitError(limits,images.length,String(Buffer.byteLength(JSON.stringify(images))));
     for(const name of Object.keys(r.manifest.tables))await verifyBinding(sql,ctx,r,name);
     const [saved]=await sql`SELECT nstack_app.save_snapshot(${ctx.workspace},${ctx.app},${actor.id},${sql.json(images as any)}) AS id`;
     state.snapshot_id=saved.id;state.offset=0;

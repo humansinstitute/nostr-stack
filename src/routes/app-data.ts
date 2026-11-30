@@ -37,7 +37,7 @@ appDataRouter.all('/:workspaceId/apps/:appNpub/*',async c=>{
   }
   return c.json(result,result.conflict?409:200);
  }catch(e:any){
-  if(e instanceof AppDbError)return c.json({code:e.code},e.status as any);
+  if(e instanceof AppDbError)return c.json({code:e.code,...(e as any).details},e.status as any);
   if(e instanceof SyntaxError)return c.json({code:'invalid_json'},400);
   if(['23503','23505','23514','23502','22P02','22007','22003'].includes(e.code))return c.json({code:'constraint_violation'},422);
   // Do not reveal catalog identifiers or SQL text from database errors.

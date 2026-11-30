@@ -39,9 +39,20 @@ CREATE TABLE IF NOT EXISTS nstack_app.cursors (
 -- Ephemeral bounded recovery projection, never an authoritative app row store.
 CREATE TABLE IF NOT EXISTS nstack_app.snapshots (
  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),workspace_id uuid NOT NULL,app_npub text NOT NULL,actor_id uuid NOT NULL,
- rows jsonb NOT NULL CHECK(jsonb_array_length(rows)<=2000 AND octet_length(rows::text)<=8388608),
+ rows jsonb NOT NULL,
  expires_at timestamptz NOT NULL DEFAULT now()+interval '1 hour'
 );
+-- Hard database backstop only; the effective per-deployment ceiling is NSTACK_APP_DATA_SNAPSHOT_MAX_ROWS/_BYTES
+-- (reviewed, validated in the service). jsonb text adds separators, so the byte backstop is twice the 8 MiB service maximum.
+-- Idempotent: replaces the original inline 2000 row / 8 MiB check on existing installs, a no-op once current.
+DO $$ BEGIN
+ IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='nstack_app.snapshots'::regclass AND conname='snapshots_hard_bounds'
+   AND pg_get_constraintdef(oid) LIKE '%10000%' AND pg_get_constraintdef(oid) LIKE '%16777216%') THEN
+  ALTER TABLE nstack_app.snapshots DROP CONSTRAINT IF EXISTS snapshots_rows_check;
+  ALTER TABLE nstack_app.snapshots DROP CONSTRAINT IF EXISTS snapshots_hard_bounds;
+  ALTER TABLE nstack_app.snapshots ADD CONSTRAINT snapshots_hard_bounds CHECK(jsonb_array_length(rows)<=10000 AND octet_length(rows::text)<=16777216);
+ END IF;
+END $$;
 CREATE OR REPLACE FUNCTION nstack_app.save_snapshot(w uuid,a text,actor uuid,r jsonb) RETURNS uuid
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,nstack_app AS $$ DECLARE result uuid; BEGIN
  DELETE FROM nstack_app.snapshots WHERE workspace_id=w AND app_npub=a AND actor_id=actor AND expires_at<=now();

@@ -259,19 +259,55 @@ deltas. Tokens are stored opaque actor/app-bound UUIDs, distinct from legacy
 cursors. Epoch/floor/version mismatches reset. Current access_revision changes
 return `access_changed` and require a new snapshot and local cache discard.
 
-Snapshots are immutable ephemeral recovery projections captured at a fixed p0,
-limited to 2,000 authorized rows and 8 MB (413 above bounds), with one-hour
-expiry and at most 16 retained per actor/app. Pages complete under unrelated and
-same-app writes; subsequent deltas start at p0 and recover those changes.
+Snapshots are immutable ephemeral recovery projections captured at a fixed p0, with
+one-hour expiry and at most 16 retained per actor/app. Pages complete under unrelated
+and same-app writes; subsequent deltas start at p0 and recover those changes.
 Membership, registration, manifest and access revision are checked before each
 saved page is returned; mid-page revocation returns no cached payload. Expired
 snapshots or journal-floor eviction require reset. Expired snapshots are removed
 when that actor/app next creates a snapshot; periodic global cleanup is still an
 operational gate. Projections are never authoritative data or a second journal.
 
+### Snapshot ceiling (configurable, reviewed, fail-closed)
+
+The authorized-row ceiling and byte ceiling of one snapshot are deployment settings:
+
+| Variable | Default | Accepted range |
+|---|---|---|
+| `NSTACK_APP_DATA_SNAPSHOT_MAX_ROWS` | 2000 | 1..10000 |
+| `NSTACK_APP_DATA_SNAPSHOT_MAX_BYTES` | 8000000 | 65536..8388608 |
+
+Values must be plain decimal integers. Anything else (signs, exponents, separators,
+whitespace, out-of-range) is **not clamped**: every snapshot start answers
+`503 app_data_bad_config` until the operator corrects it, so a typo can neither widen
+nor silently narrow a bound. Unset keeps the original 2,000 row / 8 MB behaviour. The
+installer relaxes the `nstack_app.snapshots` database check idempotently to the hard
+backstop (10,000 rows, 16 MiB of jsonb text) and is an operator-only release step; the
+service ceiling is always the tighter bound. The 16 per-actor quota and one-hour expiry
+do not change. Deltas, pages (200 rows / 1 MB) and cursors are unaffected.
+
+A snapshot is admitted only after a SQL **metadata** preflight (row count and recorded
+byte sizes of exactly the rows the actor may read, scanned at most ceiling+1 rows). An
+overflow answers before any row image is selected, decoded or allocated, and stores
+nothing:
+
+```json
+{"code":"snapshot_limit","limits":{"max_rows":2000,"max_bytes":8000000},
+ "observed":{"rows_at_least":2001,"bytes_at_least":123456},"reason":"rows"}
+```
+
+`reason` is `rows` or `bytes`; `observed` counts only rows visible to the caller and is
+a lower bound when the scan stopped at ceiling+1. This is 413, not a transient fault: a
+client cannot recover by retrying, should keep its current cache, and should tell the
+user that the operator must raise the ceiling (or the app must be split). Sizing: a
+workspace that needs N authorized rows per actor needs `MAX_ROWS >= N` and roughly
+`sum(row bytes)+~250 bytes/row <= MAX_BYTES`; the 8 MiB byte ceiling is the real limit
+for wide rows. Page cost: each page re-reads the stored snapshot, so very large
+snapshots trade memory/IO for the one-time p0 consistency.
+
 **Remaining E2 gates:** fine-grained access_changed records, per-family generation
 recovery, full additive catch-up/device checkpoints, large-record chunking, hints,
-production cursor cleanup and namespace snapshots above these explicit bounds.
+production cursor cleanup and namespace snapshots above the configured ceiling.
 These remain migration gates; this candidate does not claim full parity with the
 existing large-workspace bounded snapshot system.
 
