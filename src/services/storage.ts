@@ -16,6 +16,11 @@ function createS3Client(endpoint: string) {
 }
 
 const storageBucket = createS3Client(config.storage.s3Endpoint);
+
+/** Same bucket client the storage service uses; for operator tooling that must copy bytes between object keys. */
+export function getStorageBucket() {
+  return storageBucket;
+}
 let inMemoryStorageForTest = false;
 const inMemoryStorageBytes = new Map<string, Uint8Array>();
 
@@ -35,7 +40,7 @@ function sanitizeFilename(name: string | null | undefined) {
   return safe || 'file.bin';
 }
 
-function buildStorageKey(rowId: string, ownerNpub: string, ownerGroupId: string | null, fileName: string | null | undefined) {
+export function buildStorageKey(rowId: string, ownerNpub: string, ownerGroupId: string | null, fileName: string | null | undefined) {
   if (ownerGroupId) {
     return `v4/${ownerNpub}/${ownerGroupId}/${rowId}-${sanitizeFilename(fileName)}`;
   }
