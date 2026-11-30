@@ -311,6 +311,20 @@ production cursor cleanup and namespace snapshots above the configured ceiling.
 These remain migration gates; this candidate does not claim full parity with the
 existing large-workspace bounded snapshot system.
 
+## Capabilities (read-only status)
+
+`GET /api/v5/workspaces/{workspaceId}/apps/{appNpub}/capabilities` (NIP-98; any current
+workspace member). It never stages, approves, compiles or writes and returns no row data:
+`{contract,app_slug,manifest_version,manifest_sha256,ready,tables[{name,profile,key_scope,
+policy_mode,columns,foreign_keys,binding:{state,verified}}],limits{snapshot,page,query,batch,row},features}`.
+`binding.verified` re-runs the same guard/emitter verification every write performs, and `ready`
+is true only when every table is active and verified. Status codes: `404 not_installed` (member,
+but no registration or no approved manifest), `404 unavailable` (neutral denial: not a member or
+app not enabled for the workspace), `503 app_data_unavailable|app_data_not_configured|
+app_data_bad_config` (transient or unsafe configuration). A client must never treat 503 as
+"not installed" and must never fall back to typed writes on a transient generic error.
+`limits.snapshot` reflects the validated deployment ceiling, so clients can predict a 413.
+
 ## Actor-scoped references
 
 `key_scope:'actor'` tables may declare the ordinary `foreign_keys` entry (single column

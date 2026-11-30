@@ -24,6 +24,7 @@ appDataRouter.all('/:workspaceId/apps/:appNpub/*',async c=>{
   if(suffix==='registration'&&method==='POST')result=await service.registration(ctx);
   else if(suffix==='manifest'&&method==='PUT')result=await service.stage(ctx,body);
   else if(suffix==='manifest/approve'&&method==='POST')result=await service.approve(ctx,body);
+  else if(suffix==='capabilities'&&method==='GET')result=await service.capabilities(ctx);
   else if(suffix==='sync'&&method==='POST')result=await service.sync(ctx,body);
   else if(suffix==='batch'&&method==='POST')result=await service.batch(ctx,body);
   else {

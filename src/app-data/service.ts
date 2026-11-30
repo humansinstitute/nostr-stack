@@ -448,3 +448,31 @@ export async function sync(ctx:Context,input:any) {
   return {phase:state.kind,rows,has_more:more,cursor:await saveCursor(sql,ctx,actor,next)};
  });
 }
+/** Read-only description of what is really installed and approved for this workspace/app. It never stages, approves or compiles,
+ * discloses no row data, and is available to any current member of the workspace. 404 `not_installed` means no registration or no
+ * approved manifest; transient database or configuration faults surface as 503 and must never be read as "not installed". */
+export async function capabilities(ctx:Context) {
+ return transaction(ctx,false,async(sql)=>{
+  const [reg]=await sql`SELECT schema_name FROM nstack_app.registrations WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app}`;
+  const [m]=reg?await sql`SELECT manifest,version FROM nstack_app.manifests WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND approved ORDER BY version DESC LIMIT 1`:[];
+  if(!reg||!m) fail('not_installed',404);
+  const manifest=m.manifest as Manifest,r={workspace_id:ctx.workspace,app_npub:ctx.app,schema_name:reg.schema_name,manifest,version:m.version};
+  const snapshot=snapshotLimits();
+  const tables=[];
+  for(const [name,t] of Object.entries(manifest.tables)) {
+   const [b]=await sql`SELECT state,key_scope FROM nstack_app.bindings WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND logical_table=${name}`;
+   // Same guard/emitter verification every write performs; a drifted binding is reported, not hidden.
+   let verified=false;
+   if(b?.state==='active') try{await verifyBinding(sql,ctx,r,name);verified=true;}catch(e:any){if(e?.name!=='AppDbError')throw e;}
+   tables.push({name,profile:t.profile,key_scope:t.key_scope??'global',policy_mode:t.policy.mode,
+    columns:Object.fromEntries(Object.entries(t.columns).map(([c,d])=>[c,{type:d.type,nullable:!!d.nullable}])),
+    foreign_keys:(t.foreign_keys??[]).map(fk=>({column:fk.columns[0],table:fk.table,on_delete:fk.on_delete})),
+    binding:{state:b?.state??'missing',verified}});
+  }
+  return {contract:'app-data-v5',app_slug:manifest.app_slug,manifest_version:String(m.version),manifest_sha256:digest(manifest),
+   ready:tables.every(t=>t.binding.state==='active'&&t.binding.verified),tables,
+   limits:{snapshot:{max_rows:snapshot.max_rows,max_bytes:snapshot.max_bytes,hard_max_rows:snapshot.hard_rows,per_actor_quota:snapshot.per_actor_quota,expiry_seconds:snapshot.expiry_seconds},
+    page:{max_limit:200,max_bytes:1_000_000},query:{max_limit:200},batch:{max_ops:maxBatch},row:{max_bytes:262144}},
+   features:['atomic_batch','actor_scoped_references','snapshot_limit_413_details']};
+ });
+}

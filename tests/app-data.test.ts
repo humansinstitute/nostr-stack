@@ -783,4 +783,42 @@ describe('actor-scoped references between actor-keyed tables',()=>{
   expect(sync.rows.every((r:any)=>r.canonical_key.actor_id===actors.agent.id&&r.row.created_by_actor_id===actors.agent.id)).toBe(true);
  });
 });
+describe('read-only capabilities status',()=>{
+ const label='caps';
+ const counts=async()=>(await sql`SELECT (SELECT count(*) FROM nstack_app.manifests)::int AS m,(SELECT count(*) FROM nstack_app.registrations)::int AS r,(SELECT count(*) FROM nstack_app.bindings)::int AS b,(SELECT position::text FROM flightdeck_pg_record_clock WHERE workspace_id=${w.id}) AS p`)[0];
+ test('distinguishes not-installed 404 from neutral denial and transient 503, mutates nothing',async()=>{
+  await sql`INSERT INTO workspace_apps(workspace_owner_npub,app_npub,app_name,created_by_npub) VALUES(${npub('owner')},${npub(label)},${label},${npub('owner')})`;
+  const before=await counts();
+  expect(await request(label,'capabilities',undefined,'owner','GET')).toMatchObject({status:404,code:'not_installed'});
+  expect(await request(label,'capabilities',undefined,'outsider','GET')).toMatchObject({status:404,code:'unavailable'});
+  expect((await request(label,'registration',{})).status).toBe(200);
+  expect((await request(label,'manifest',{expected_manifest_version:0,manifest:{version:1,app_slug:label,verbs:{},tables:{notes:{profile:'MR',key_scope:'actor',columns:{id:{type:'text',max_len:64},body:{type:'text',max_len:64,nullable:true}},indexes:[],policy:{mode:'owner_only'}}}}},'owner','PUT')).status).toBe(200);
+  // Staged but not approved is still not installed; GET never approves or compiles.
+  expect(await request(label,'capabilities',undefined,'owner','GET')).toMatchObject({status:404,code:'not_installed'});
+  expect((await request(label,'manifest/approve',{manifest_version:1})).status).toBe(200);
+  const caps=await request(label,'capabilities',undefined,'member','GET');
+  expect(caps).toMatchObject({status:200,contract:'app-data-v5',app_slug:label,manifest_version:'1',ready:true});
+  expect(caps.manifest_sha256).toMatch(/^[a-f0-9]{64}$/);
+  expect(caps.tables).toEqual([{name:'notes',profile:'MR',key_scope:'actor',policy_mode:'owner_only',columns:{id:{type:'text',nullable:false},body:{type:'text',nullable:true}},foreign_keys:[],binding:{state:'active',verified:true}}]);
+  expect(caps.limits.snapshot).toEqual({max_rows:2000,max_bytes:8_000_000,hard_max_rows:10000,per_actor_quota:16,expiry_seconds:3600});
+  expect(JSON.stringify(caps)).not.toContain('created_by_actor_id');
+  const after=await counts();expect(after).toEqual({...before,m:before.m+1,r:before.r+1,b:before.b+1});
+  expect((await counts()).p).toBe(after.p);
+  // Non-GET and non-JSON verbs are not capabilities routes.
+  expect((await request(label,'capabilities',{},'owner','POST')).status).toBe(404);
+ });
+ test('reports configured limits, real drift, and fails closed on unsafe configuration',async()=>{
+  if(external)return;
+  process.env.NSTACK_APP_DATA_SNAPSHOT_MAX_ROWS='10000';
+  try{expect((await request(label,'capabilities',undefined,'owner','GET')).limits.snapshot.max_rows).toBe(10000);
+   process.env.NSTACK_APP_DATA_SNAPSHOT_MAX_ROWS='lots';
+   expect(await request(label,'capabilities',undefined,'owner','GET')).toMatchObject({status:503,code:'app_data_bad_config'});
+  }finally{delete process.env.NSTACK_APP_DATA_SNAPSHOT_MAX_ROWS;}
+  const [b]=await sql`SELECT schema_name,physical_table FROM nstack_app.bindings WHERE workspace_id=${w.id} AND app_npub=${npub(label)}`;
+  await sql.unsafe(`CREATE TRIGGER second_emitter AFTER INSERT OR UPDATE ON "${b.schema_name}"."${b.physical_table}" FOR EACH ROW EXECUTE FUNCTION nstack_app.capture('owner_only')`);
+  try{const drift=await request(label,'capabilities',undefined,'owner','GET');expect(drift).toMatchObject({status:200,ready:false});expect(drift.tables[0].binding).toEqual({state:'active',verified:false});}
+  finally{await sql.unsafe(`DROP TRIGGER second_emitter ON "${b.schema_name}"."${b.physical_table}"`);}
+  expect((await request(label,'capabilities',undefined,'owner','GET')).ready).toBe(true);
+ });
+});
 });
