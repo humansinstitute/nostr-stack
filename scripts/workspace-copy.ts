@@ -81,6 +81,13 @@ try {
     const source = args('source')[0];
     const name = args('name')[0];
     if (!source || !name) throw new Error('--source and --name required');
+    if (Bun.argv.includes('--preserve-entity-ids')) {
+      // Preserved ids rebuild the same object keys: they must never land in (and later be rolled back from) the source's own store.
+      const side = (n: string) => `${process.env[`WORKSPACE_COPY_${n}_S3_ENDPOINT`] ?? ''}|${process.env[`WORKSPACE_COPY_${n}_S3_BUCKET`] ?? ''}`;
+      if (!targetDir && (!process.env.WORKSPACE_COPY_DEST_S3_ENDPOINT || side('SOURCE') === side('DEST'))) {
+        throw new Error('--preserve-entity-ids needs a destination object store (WORKSPACE_COPY_DEST_S3_*) different from the source store');
+      }
+    }
     const report = await copyWorkspace(sourceDb!, destDb, {
       sourceWorkspaceId: source, destName: name, destOwnerNpub: args('owner')[0],
       members: Bun.argv.includes('--owner-only') ? 'listed' : 'all', includeMemberNpubs: args('include-member'), sourceBlobs: s3BlobStore('SOURCE'), targetBlobs: targetBlobs(),
