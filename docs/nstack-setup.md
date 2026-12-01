@@ -1,7 +1,9 @@
 # Start a fresh NStack
 
-Use the [experimental launcher release](https://github.com/humansinstitute/nostr-stack/releases/tag/nstack-setup-v0.1.0-rc.7)
-for a fresh installation. Follow [checksum and extraction instructions](nstack-launcher.md), then run:
+These instructions describe the current SeaweedFS source and the next launcher
+preview. Check [published releases](https://github.com/humansinstitute/nostr-stack/releases)
+for availability; rc.6 still bundles MinIO. Once a reviewed SeaweedFS archive is
+available, follow [checksum and extraction instructions](nstack-launcher.md), then run:
 
 ```sh
 ./nstack verify

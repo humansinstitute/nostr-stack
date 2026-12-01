@@ -48,10 +48,12 @@ contract for NBrowser, including owner-managed namespace registration.
 
 ## Experimental release for friends
 
-Download [NStack preview rc.7](https://github.com/humansinstitute/nostr-stack/releases/tag/nstack-setup-v0.1.0-rc.7)
-and follow the [launcher instructions](docs/nstack-launcher.md). This unsigned
-experimental prerelease supports macOS Apple Silicon and Linux arm64 (glibc).
-Use a fresh installation name and disposable data while experimenting.
+An updated SeaweedFS launcher preview is being prepared. Follow the
+[launcher instructions](docs/nstack-launcher.md) for archive verification and
+setup, and check [GitHub releases](https://github.com/humansinstitute/nostr-stack/releases)
+for published candidates. The older rc.6 archive bundles MinIO; it does not
+include the SeaweedFS source changes described here. The launcher targets macOS
+Apple Silicon and Linux arm64 (glibc). Use disposable data while experimenting.
 
 ## Progressive new installation
 
