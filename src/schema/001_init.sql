@@ -1673,6 +1673,16 @@ CREATE TABLE IF NOT EXISTS flightdeck_pg_resource_view_states (
 CREATE INDEX IF NOT EXISTS idx_flightdeck_pg_resource_view_states_viewer
   ON flightdeck_pg_resource_view_states(workspace_id, viewer_actor_id, resource_type, updated_at DESC);
 
+-- personal_inbox_state_v1
+-- Actor-private Deck/Home inbox state on the typed row. Additive and nullable/defaulted;
+-- the monotonic viewed_activity_version cursor is never lowered by these fields.
+-- Typed authority only: a workspace whose view state is owned by App Data never writes them.
+ALTER TABLE flightdeck_pg_resource_view_states
+  ADD COLUMN IF NOT EXISTS inbox_dismissed_activity_version BIGINT CHECK (inbox_dismissed_activity_version >= 0),
+  ADD COLUMN IF NOT EXISTS inbox_unread_activity_version BIGINT CHECK (inbox_unread_activity_version >= 0),
+  ADD COLUMN IF NOT EXISTS inbox_version INTEGER NOT NULL DEFAULT 0 CHECK (inbox_version >= 0);
+-- end_personal_inbox_state_v1
+
 CREATE TABLE IF NOT EXISTS flightdeck_pg_resource_view_state_rollouts (
   workspace_id UUID NOT NULL REFERENCES flightdeck_pg_workspaces(id) ON DELETE CASCADE,
   viewer_actor_id UUID NOT NULL,

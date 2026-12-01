@@ -390,6 +390,8 @@ import {
   updateFlightDeckPgTaskState,
   updateFlightDeckPgWorkroom,
   markFlightDeckPgResourceViewed,
+  mutateFlightDeckPgResourceInbox,
+  resolveFlightDeckPgViewStateProjection,
   hasApprovedFlightDeckPgProductionMergeApproval,
   withFlightDeckPgTaskAssignments,
   archiveFlightDeckPgWorkroom,
@@ -13162,10 +13164,66 @@ flightDeckPgRouter.put('/workspaces/:workspaceId/resource-view-states/:resourceT
   const payload = await getDb().begin(async (tx) => {
     const sql = asDbClient(tx);
     const marked = await markFlightDeckPgResourceViewed({ workspaceId: context.workspace.id, actorId: context.actor.id, resource, viewedActivityVersion: requested }, sql);
-    const outbox = marked.changed ? await createFlightDeckPgResourceViewStateOutboxEvent({ workspaceId: context.workspace.id, actorId: context.actor.id, state: marked.state, activityVersion: Number(resource.activity_version) }, sql) : null;
-    return { ...marked, outbox };
+    // Same server-owned attention/mention positions as the hydration list, so every surface carries the same fields.
+    const projection = await resolveFlightDeckPgViewStateProjection({ workspaceId: context.workspace.id, actorId: context.actor.id, resource }, sql);
+    const outbox = marked.changed ? await createFlightDeckPgResourceViewStateOutboxEvent({ workspaceId: context.workspace.id, actorId: context.actor.id, state: marked.state, activityVersion: Number(resource.activity_version), projection }, sql) : null;
+    return { ...marked, projection, outbox };
   });
-  return c.json({ identity, state: serializeFlightDeckPgResourceViewState({ ...payload.state, activity_version: resource.activity_version }), changed: payload.changed, outbox: payload.outbox });
+  return c.json({ identity, state: serializeFlightDeckPgResourceViewState({ ...payload.state, activity_version: resource.activity_version, ...payload.projection }), changed: payload.changed, outbox: payload.outbox });
+});
+
+// Actor-private Deck/Home inbox state (dismiss / restore / explicit unread).
+// Only the caller's own view-state row is read or written; the actor comes from NIP-98 context.
+// Writes are guarded by the inbox_version compare-and-set token.
+flightDeckPgRouter.put('/workspaces/:workspaceId/resource-view-states/:resourceType/:resourceId/inbox', async (c) => {
+  const auth = await requireNip98AuthResolved(c);
+  if (auth instanceof Response) return auth;
+  const result = await requireFlightDeckPgContext(c, auth.userNpub);
+  if ('response' in result) return result.response;
+  const { context, identity } = result;
+  const resourceType = c.req.param('resourceType') as FlightDeckPgResourceViewStateType;
+  if (!['thread', 'task', 'document'].includes(resourceType)) return jsonError(c, 404, 'resource_not_found', 'View-state resource not found', identity);
+  const resource = await resolveFlightDeckPgResourceActivity(context.workspace.id, resourceType, c.req.param('resourceId'));
+  if (!resource) return jsonError(c, 404, 'resource_not_found', 'View-state resource not found', identity);
+  const permission = resourceType === 'thread' ? 'channel.read' : resourceType === 'task' ? 'task.read' : 'doc.read';
+  const decision = await authorizeFlightDeckPgOperation({ actorNpub: auth.userNpub, appNpub: context.workspace.app_npub, workspaceId: context.workspace.id, permission, resource: { type: 'channel', channelId: resource.channel_id } });
+  if (!decision.allowed) return authorizationError(c, decision, identity, permission);
+  if (resourceType === 'thread' && context.actor.kind !== 'human' && !(await isFlightDeckPgThreadParticipant({ workspaceId: context.workspace.id, threadId: resource.resource_id, actorId: context.actor.id, actorNpub: auth.userNpub }))) {
+    return jsonError(c, 403, 'thread_participation_required', 'Bot must participate in the thread to update its inbox state', identity);
+  }
+  const body = await readJsonBody(c);
+  if (!body) return validationError(c, identity, [{ path: 'body', code: 'invalid_json', message: 'body must be valid JSON' }]);
+  const issues: Array<{ path: string; code: string; message: string }> = [];
+  const isVersion = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+  const expected = body.expected_inbox_version;
+  if (!isVersion(expected)) issues.push({ path: 'expected_inbox_version', code: 'invalid', message: 'expected_inbox_version must be a non-negative safe integer' });
+  // Omitted and explicit null are different: null restores, omitted leaves the dismissal untouched.
+  const hasDismissed = Object.prototype.hasOwnProperty.call(body, 'dismissed_activity_version');
+  const dismissed = body.dismissed_activity_version;
+  if (hasDismissed && dismissed !== null && !isVersion(dismissed)) issues.push({ path: 'dismissed_activity_version', code: 'invalid', message: 'dismissed_activity_version must be null or a non-negative safe integer' });
+  const hasUnread = Object.prototype.hasOwnProperty.call(body, 'unread');
+  if (hasUnread && typeof body.unread !== 'boolean') issues.push({ path: 'unread', code: 'invalid', message: 'unread must be a boolean' });
+  const hasViewed = Object.prototype.hasOwnProperty.call(body, 'viewed_activity_version');
+  if (hasViewed && !isVersion(body.viewed_activity_version)) issues.push({ path: 'viewed_activity_version', code: 'invalid', message: 'viewed_activity_version must be a non-negative safe integer' });
+  if (!hasDismissed && !hasUnread) issues.push({ path: 'body', code: 'invalid', message: 'provide dismissed_activity_version and/or unread' });
+  if (body.unread === false && !hasViewed) issues.push({ path: 'viewed_activity_version', code: 'required', message: 'unread=false requires the viewed_activity_version the client saw' });
+  if (hasViewed && body.unread !== false) issues.push({ path: 'viewed_activity_version', code: 'invalid', message: 'viewed_activity_version is only accepted with unread=false; dismiss never marks viewed' });
+  if (body.unread === true && hasDismissed && dismissed !== null) issues.push({ path: 'dismissed_activity_version', code: 'invalid', message: 'unread=true clears the dismissal and cannot be combined with a dismissal' });
+  if (issues.length) return validationError(c, identity, issues);
+  const outcome = await mutateFlightDeckPgResourceInbox({
+    workspaceId: context.workspace.id,
+    actorId: context.actor.id,
+    resourceType,
+    resourceId: resource.resource_id,
+    expectedInboxVersion: expected as number,
+    dismissedActivityVersion: hasDismissed ? dismissed as number | null : undefined,
+    unread: hasUnread ? body.unread as boolean : undefined,
+    viewedActivityVersion: hasViewed ? body.viewed_activity_version as number : undefined,
+  });
+  if (outcome.status === 'not_found') return jsonError(c, 404, 'resource_not_found', 'View-state resource not found', identity);
+  if (outcome.status === 'activity_version_ahead') return jsonError(c, 409, 'activity_version_ahead', 'Requested version cannot exceed the resource activity_version', identity, { activity_version: outcome.activityVersion });
+  if (outcome.status === 'conflict') return jsonError(c, 409, 'inbox_version_conflict', 'expected_inbox_version is stale; rebase on the returned state', identity, { state: serializeFlightDeckPgResourceViewState(outcome.state) });
+  return c.json({ identity, state: serializeFlightDeckPgResourceViewState(outcome.state), changed: outcome.changed, outbox: outcome.outbox });
 });
 
 flightDeckPgRouter.post('/workspaces/:workspaceId/resource-view-states/mark-viewed', async (c) => {
@@ -13198,8 +13256,9 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/resource-view-states/mark-view
     const outbox = [];
     for (const resource of resources) {
       const marked = await markFlightDeckPgResourceViewed({ workspaceId: context.workspace.id, actorId: context.actor.id, resource, viewedActivityVersion: Number(resource.activity_version) }, sql);
-      states.push({ ...marked.state, activity_version: resource.activity_version });
-      if (marked.changed) outbox.push(await createFlightDeckPgResourceViewStateOutboxEvent({ workspaceId: context.workspace.id, actorId: context.actor.id, state: marked.state, activityVersion: Number(resource.activity_version) }, sql));
+      const projection = await resolveFlightDeckPgViewStateProjection({ workspaceId: context.workspace.id, actorId: context.actor.id, resource }, sql);
+      states.push({ ...marked.state, activity_version: resource.activity_version, ...projection });
+      if (marked.changed) outbox.push(await createFlightDeckPgResourceViewStateOutboxEvent({ workspaceId: context.workspace.id, actorId: context.actor.id, state: marked.state, activityVersion: Number(resource.activity_version), projection }, sql));
     }
     return { states, outbox };
   });

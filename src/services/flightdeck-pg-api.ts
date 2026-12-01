@@ -6,6 +6,7 @@ import { DOCUMENT_EDIT_PROTOCOL, type DocumentEditSessionRequest } from '../type
 import { inboxApiEnabled } from './notification-core';
 import {
   baselineGenericViewStates,
+  GenericFamilyUnavailableError,
   genericViewStateSource,
   mapPrivilege,
   markGenericViewed,
@@ -245,6 +246,7 @@ export const flightDeckPgCapabilities = [
   'pg_audio_notes',
   'pg_reactions',
   'pg_resource_view_states',
+  'pg_resource_inbox_state',
   'pg_daily_notes',
   'pg_personal_wapps',
   'pg_wapp_activity',
@@ -266,6 +268,7 @@ export const flightDeckPgWorkspaceCapabilities = [
   'pg_audio_notes',
   'pg_reactions',
   'pg_resource_view_states',
+  'pg_resource_inbox_state',
   'pg_daily_notes',
   'pg_personal_wapps',
   'pg_wapp_activity',
@@ -1304,8 +1307,27 @@ export function serializeFlightDeckPgThread(thread: FlightDeckPgThreadRow) {
   };
 }
 
+/**
+ * Effective Deck/Home inbox flags. `attention_unread` stays raw; the explicit mark-unread override is version-bound and
+ * OR-ed in. A dismissal only hides the card while it covers the resource's current activity_version, so any newer
+ * activity (attention or not) or a later mark-unread resurfaces it. Dismissal never changes attention_unread, the
+ * viewed cursor or global badges.
+ */
+export function computeFlightDeckPgInboxFlags(input: { viewed: number; attention: number; activity: number; dismissed: number | null; unreadOverride: number | null }) {
+  const attentionUnread = input.attention > input.viewed;
+  return {
+    attention_unread: attentionUnread,
+    inbox_unread: attentionUnread || input.unreadOverride !== null,
+    inbox_dismissed: input.dismissed !== null && input.dismissed >= input.activity
+      && (input.unreadOverride === null || input.dismissed >= input.unreadOverride),
+  };
+}
+
 export function serializeFlightDeckPgResourceViewState(state: FlightDeckPgResourceViewState & { activity_version?: number; attention_activity_version?: number; mention_activity_version?: number; channel_mentions_only?: boolean }) {
   const activityVersion = Number(state.activity_version ?? state.viewed_activity_version);
+  const nullableNumber = (value: unknown) => (value === null || value === undefined ? null : Number(value));
+  const dismissed = nullableNumber(state.inbox_dismissed_activity_version);
+  const unreadOverride = nullableNumber(state.inbox_unread_activity_version);
   return {
     workspace_id: state.workspace_id,
     viewer_actor_id: state.viewer_actor_id,
@@ -1317,7 +1339,14 @@ export function serializeFlightDeckPgResourceViewState(state: FlightDeckPgResour
     viewed_activity_version: Number(state.viewed_activity_version),
     unread: activityVersion > Number(state.viewed_activity_version),
     ...(state.mention_activity_version !== undefined ? { mention_activity_version: Number(state.mention_activity_version), channel_mentions_only: state.channel_mentions_only === true } : {}),
-    ...(state.attention_activity_version !== undefined ? { attention_policy_version: 1, attention_activity_version: Number(state.attention_activity_version), attention_unread: Number(state.attention_activity_version) > Number(state.viewed_activity_version) } : {}),
+    ...(state.attention_activity_version !== undefined ? {
+      attention_policy_version: 1,
+      attention_activity_version: Number(state.attention_activity_version),
+      ...computeFlightDeckPgInboxFlags({ viewed: Number(state.viewed_activity_version), attention: Number(state.attention_activity_version), activity: activityVersion, dismissed, unreadOverride }),
+    } : {}),
+    inbox_version: Number(state.inbox_version ?? 0),
+    inbox_dismissed_activity_version: dismissed,
+    inbox_unread_activity_version: unreadOverride,
     row_version: state.row_version,
     created_at: state.created_at,
     updated_at: state.updated_at,
@@ -8469,6 +8498,8 @@ export async function listVisibleFlightDeckPgResourceViewStates(
         v.channel_id,
         COALESCE(s.viewed_activity_version, 0) AS viewed_activity_version,
         COALESCE(s.row_version, 0) AS row_version,
+        s.inbox_dismissed_activity_version, s.inbox_unread_activity_version,
+        COALESCE(s.inbox_version, 0) AS inbox_version,
         COALESCE(s.created_at, v.created_at) AS created_at,
         COALESCE(s.updated_at, v.updated_at) AS updated_at,
         v.activity_version, v.attention_activity_version,
@@ -8522,7 +8553,11 @@ export async function markFlightDeckPgResourceViewed(
       AND resource_type=${input.resource.resource_type} AND resource_id=${input.resource.resource_id}
     FOR UPDATE
   `;
-  if (existing && Number(existing.viewed_activity_version) >= input.viewedActivityVersion) {
+  // A view at or past the version an explicit mark-unread was bound to clears that override, even when the
+  // monotonic cursor itself does not move.
+  const override = existing?.inbox_unread_activity_version;
+  const clearsOverride = override !== null && override !== undefined && input.viewedActivityVersion >= Number(override);
+  if (existing && Number(existing.viewed_activity_version) >= input.viewedActivityVersion && !clearsOverride) {
     return { state: existing, changed: false };
   }
   const [state] = await sql<FlightDeckPgResourceViewState[]>`
@@ -8536,11 +8571,153 @@ export async function markFlightDeckPgResourceViewed(
       scope_id=EXCLUDED.scope_id,
       channel_id=EXCLUDED.channel_id,
       viewed_activity_version=GREATEST(flightdeck_pg_resource_view_states.viewed_activity_version, EXCLUDED.viewed_activity_version),
-      row_version=CASE WHEN EXCLUDED.viewed_activity_version > flightdeck_pg_resource_view_states.viewed_activity_version THEN flightdeck_pg_resource_view_states.row_version + 1 ELSE flightdeck_pg_resource_view_states.row_version END,
-      updated_at=CASE WHEN EXCLUDED.viewed_activity_version > flightdeck_pg_resource_view_states.viewed_activity_version THEN NOW() ELSE flightdeck_pg_resource_view_states.updated_at END
+      inbox_unread_activity_version=CASE WHEN flightdeck_pg_resource_view_states.inbox_unread_activity_version IS NOT NULL
+        AND EXCLUDED.viewed_activity_version >= flightdeck_pg_resource_view_states.inbox_unread_activity_version
+        THEN NULL ELSE flightdeck_pg_resource_view_states.inbox_unread_activity_version END,
+      inbox_version=flightdeck_pg_resource_view_states.inbox_version + CASE WHEN flightdeck_pg_resource_view_states.inbox_unread_activity_version IS NOT NULL
+        AND EXCLUDED.viewed_activity_version >= flightdeck_pg_resource_view_states.inbox_unread_activity_version THEN 1 ELSE 0 END,
+      row_version=flightdeck_pg_resource_view_states.row_version + CASE WHEN EXCLUDED.viewed_activity_version > flightdeck_pg_resource_view_states.viewed_activity_version
+        OR (flightdeck_pg_resource_view_states.inbox_unread_activity_version IS NOT NULL
+          AND EXCLUDED.viewed_activity_version >= flightdeck_pg_resource_view_states.inbox_unread_activity_version) THEN 1 ELSE 0 END,
+      updated_at=CASE WHEN EXCLUDED.viewed_activity_version > flightdeck_pg_resource_view_states.viewed_activity_version
+        OR (flightdeck_pg_resource_view_states.inbox_unread_activity_version IS NOT NULL
+          AND EXCLUDED.viewed_activity_version >= flightdeck_pg_resource_view_states.inbox_unread_activity_version) THEN NOW() ELSE flightdeck_pg_resource_view_states.updated_at END
     RETURNING *
   `;
   return { state: state, changed: true };
+}
+
+export type FlightDeckPgViewStateProjection = { attention_activity_version: number; mention_activity_version: number; channel_mentions_only: boolean };
+
+/**
+ * Server-owned viewer projection for one resource, from the same SQL functions the hydration list uses, so legacy
+ * writes, the inbox write, SSE payloads and the list never disagree about attention/mention positions.
+ */
+export async function resolveFlightDeckPgViewStateProjection(
+  input: { workspaceId: string; actorId: string; resource: FlightDeckPgResourceActivityRow },
+  sql: DbClient = getDb(),
+): Promise<FlightDeckPgViewStateProjection> {
+  const { workspaceId, actorId, resource } = input;
+  const [row] = await sql<{ attention: string | number; mention: string | number; mentions_only: boolean }[]>`
+    SELECT ${resource.resource_type === 'thread' ? sql`${Number(resource.activity_version)}::bigint` : sql`flightdeck_pg_attention_version(${workspaceId}::uuid, ${resource.resource_type}, ${resource.resource_id}::uuid, ${actorId}::uuid)`} AS attention,
+      flightdeck_pg_mention_version(${workspaceId}::uuid, ${resource.resource_type}, ${resource.resource_id}::uuid, ${actorId}::uuid) AS mention,
+      EXISTS(SELECT 1 FROM flightdeck_pg_notification_channel_preferences cp JOIN flightdeck_pg_channels c ON c.workspace_id=cp.workspace_id AND c.id=cp.channel_id
+        WHERE cp.workspace_id=${workspaceId} AND cp.actor_id=${actorId} AND cp.channel_id=${resource.channel_id} AND cp.mode='mentions_only' AND c.kind<>'dm') AS mentions_only`;
+  return { attention_activity_version: Number(row?.attention ?? 0), mention_activity_version: Number(row?.mention ?? 0), channel_mentions_only: row?.mentions_only === true };
+}
+
+export type FlightDeckPgInboxMutationInput = {
+  workspaceId: string;
+  actorId: string;
+  resourceType: FlightDeckPgResourceViewStateType;
+  resourceId: string;
+  expectedInboxVersion: number;
+  /** undefined = leave untouched, null = restore, number = dismiss at that seen version. */
+  dismissedActivityVersion?: number | null;
+  /** true = explicit unread (server-chosen version); false = explicit read at viewedActivityVersion. */
+  unread?: boolean;
+  viewedActivityVersion?: number;
+};
+
+type InboxStateRow = FlightDeckPgResourceViewState & { activity_version: number } & FlightDeckPgViewStateProjection;
+
+export type FlightDeckPgInboxMutationResult =
+  | { status: 'ok'; state: InboxStateRow; changed: boolean; outbox: { id: string; row_version: number } | null }
+  | { status: 'not_found' }
+  | { status: 'activity_version_ahead'; activityVersion: number }
+  | { status: 'conflict'; state: InboxStateRow };
+
+/**
+ * Atomic actor-private inbox write guarded by the inbox_version CAS token. The viewer-owned typed row is the only
+ * thing touched, and the monotonic viewed cursor is never lowered.
+ *
+ * Inbox state lives only on the typed row. When App Data owns resource_view_state in the workspace the typed row is
+ * inert history and the App Data manifest declares no inbox column, so the write is refused (neutral 503) rather than
+ * creating a second writable store.
+ */
+export async function mutateFlightDeckPgResourceInbox(
+  input: FlightDeckPgInboxMutationInput,
+  sql: DbClient = getDb(),
+): Promise<FlightDeckPgInboxMutationResult> {
+  const run = async (client: DbClient): Promise<FlightDeckPgInboxMutationResult> => {
+    if (await resolveGenericFamilyAuthority(client, input.workspaceId, 'resource_view_state')) {
+      throw new GenericFamilyUnavailableError('inbox_state_not_in_app_data');
+    }
+    // Re-resolve inside the transaction so versions are validated against current state.
+    const resource = await resolveFlightDeckPgResourceActivity(input.workspaceId, input.resourceType, input.resourceId, client);
+    if (!resource) return { status: 'not_found' };
+    const activityVersion = Number(resource.activity_version);
+    const lock = () => client<FlightDeckPgResourceViewState[]>`
+      SELECT * FROM flightdeck_pg_resource_view_states
+      WHERE workspace_id=${input.workspaceId} AND viewer_actor_id=${input.actorId}
+        AND resource_type=${input.resourceType} AND resource_id=${input.resourceId}
+      FOR UPDATE
+    `;
+    const withProjection = async (state: FlightDeckPgResourceViewState): Promise<InboxStateRow> => ({
+      ...state,
+      activity_version: activityVersion,
+      ...(await resolveFlightDeckPgViewStateProjection({ workspaceId: input.workspaceId, actorId: input.actorId, resource }, client)),
+    });
+    const absent = (): FlightDeckPgResourceViewState => ({
+      workspace_id: input.workspaceId, viewer_actor_id: input.actorId, resource_type: input.resourceType, resource_id: input.resourceId,
+      scope_id: resource.scope_id, channel_id: resource.channel_id, viewed_activity_version: 0, inbox_dismissed_activity_version: null,
+      inbox_unread_activity_version: null, inbox_version: 0, row_version: 0, created_at: new Date(0), updated_at: new Date(0),
+    });
+    let [row] = await lock();
+    if (Number(row?.inbox_version ?? 0) !== input.expectedInboxVersion) return { status: 'conflict', state: await withProjection(row ?? absent()) };
+    for (const version of [input.dismissedActivityVersion, input.viewedActivityVersion]) {
+      if (typeof version === 'number' && version > activityVersion) return { status: 'activity_version_ahead', activityVersion };
+    }
+    if (!row) {
+      await client`
+        INSERT INTO flightdeck_pg_resource_view_states (workspace_id, viewer_actor_id, resource_type, resource_id, scope_id, channel_id, viewed_activity_version)
+        VALUES (${input.workspaceId}, ${input.actorId}, ${input.resourceType}, ${input.resourceId}, ${resource.scope_id}, ${resource.channel_id}, 0)
+        ON CONFLICT DO NOTHING
+      `;
+      [row] = await lock();
+      // Lost an insert race to a concurrent writer: re-check the CAS on the winner's row.
+      if (Number(row!.inbox_version) !== input.expectedInboxVersion) return { status: 'conflict', state: await withProjection(row!) };
+    }
+    const current = row!;
+    const viewed = Number(current.viewed_activity_version);
+    const override = current.inbox_unread_activity_version === null || current.inbox_unread_activity_version === undefined ? null : Number(current.inbox_unread_activity_version);
+    const dismissed = current.inbox_dismissed_activity_version === null || current.inbox_dismissed_activity_version === undefined ? null : Number(current.inbox_dismissed_activity_version);
+    let nextViewed = viewed;
+    let nextOverride = override;
+    let nextDismissed = dismissed;
+    if (input.dismissedActivityVersion !== undefined) {
+      nextDismissed = input.dismissedActivityVersion === null ? null : Math.max(dismissed ?? 0, input.dismissedActivityVersion);
+    }
+    if (input.unread === true) {
+      nextOverride = activityVersion;
+      nextDismissed = null;
+    } else if (input.unread === false) {
+      const seen = input.viewedActivityVersion as number;
+      nextViewed = Math.max(viewed, seen);
+      if (override !== null && seen >= override) nextOverride = null;
+    }
+    if (nextViewed === viewed && nextOverride === override && nextDismissed === dismissed) {
+      return { status: 'ok', state: await withProjection(current), changed: false, outbox: null };
+    }
+    const [updated] = await client<FlightDeckPgResourceViewState[]>`
+      UPDATE flightdeck_pg_resource_view_states SET
+        scope_id=${resource.scope_id}, channel_id=${resource.channel_id},
+        viewed_activity_version=${nextViewed},
+        inbox_unread_activity_version=${nextOverride},
+        inbox_dismissed_activity_version=${nextDismissed},
+        inbox_version=inbox_version + 1,
+        row_version=row_version + 1,
+        updated_at=NOW()
+      WHERE workspace_id=${input.workspaceId} AND viewer_actor_id=${input.actorId}
+        AND resource_type=${input.resourceType} AND resource_id=${input.resourceId}
+      RETURNING *
+    `;
+    const state = await withProjection(updated!);
+    const outbox = await createFlightDeckPgResourceViewStateOutboxEvent({ workspaceId: input.workspaceId, actorId: input.actorId, state: updated!, activityVersion, projection: state }, client);
+    return { status: 'ok', state, changed: true, outbox };
+  };
+  if (sql !== getDb()) return run(sql);
+  return getDb().begin(async (tx) => run(tx as unknown as DbClient));
 }
 
 export async function advanceFlightDeckPgResourceActivity(
@@ -8572,14 +8749,26 @@ export async function advanceFlightDeckPgResourceActivity(
 }
 
 export async function createFlightDeckPgResourceViewStateOutboxEvent(
-  input: { workspaceId: string; actorId: string; state: FlightDeckPgResourceViewState; activityVersion: number },
+  input: { workspaceId: string; actorId: string; state: FlightDeckPgResourceViewState; activityVersion: number; projection?: FlightDeckPgViewStateProjection },
   sql: DbClient = getDb(),
 ) {
+  const projection = input.projection ?? await resolveFlightDeckPgViewStateProjection({
+    workspaceId: input.workspaceId, actorId: input.actorId,
+    resource: { resource_type: input.state.resource_type, resource_id: input.state.resource_id, scope_id: input.state.scope_id, channel_id: input.state.channel_id, activity_version: input.activityVersion },
+  }, sql);
+  const serialized = serializeFlightDeckPgResourceViewState({ ...input.state, activity_version: input.activityVersion, ...projection });
   const [event] = await sql<{ id: string; row_version: number }[]>`
     INSERT INTO flightdeck_pg_outbox_events (workspace_id, scope_id, channel_id, actor_id, event_type, entity_type, entity_id, operation, entity_row_version, payload)
     VALUES (${input.workspaceId}, ${input.state.scope_id}, ${input.state.channel_id}, ${input.actorId},
       'flightdeck_pg.resource_view_state.updated', 'resource_view_state', ${input.state.resource_id}, 'updated', ${input.state.row_version},
-      ${sql.json(asDbJson({ viewer_actor_id: input.actorId, resource_type: input.state.resource_type, resource_id: input.state.resource_id, activity_version: input.activityVersion, viewed_activity_version: Number(input.state.viewed_activity_version), row_version: input.state.row_version }))})
+      ${sql.json(asDbJson({
+        viewer_actor_id: input.actorId, resource_type: input.state.resource_type, resource_id: input.state.resource_id,
+        activity_version: input.activityVersion, viewed_activity_version: Number(input.state.viewed_activity_version), row_version: input.state.row_version,
+        attention_activity_version: serialized.attention_activity_version, attention_unread: serialized.attention_unread,
+        inbox_version: serialized.inbox_version, inbox_dismissed_activity_version: serialized.inbox_dismissed_activity_version,
+        inbox_unread_activity_version: serialized.inbox_unread_activity_version,
+        inbox_dismissed: serialized.inbox_dismissed, inbox_unread: serialized.inbox_unread,
+      }))})
     RETURNING id, row_version
   `;
   return event;

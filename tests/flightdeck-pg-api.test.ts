@@ -1860,6 +1860,305 @@ describe('Flight Deck PG API routes', () => {
     expect(blank.res.status).toBe(400);
   });
 
+  describe('personal inbox state', () => {
+    async function seedInbox(npub: string) {
+      const { workspaceId } = await seedWorkspace(npub);
+      const reader = await requestJson(`/api/v4/flightdeck-pg/workspaces/${workspaceId}/members`, 'POST', ownerSecret,
+        { member_npub: INVITEE_NPUB, role: 'member', kind: 'human', display_name: 'Reader' });
+      const other = await requestJson(`/api/v4/flightdeck-pg/workspaces/${workspaceId}/members`, 'POST', ownerSecret,
+        { member_npub: MEMBER_NPUB, role: 'member', kind: 'human', display_name: 'Other' });
+      const readerId = reader.json.actor.actor_id as string;
+      const otherId = other.json.actor.actor_id as string;
+      const scope = await requestJson(`/api/v4/flightdeck-pg/workspaces/${workspaceId}/scopes`, 'POST', ownerSecret, { name: 'Inbox', kind: 'project' });
+      const channel = await requestJson(`/api/v4/flightdeck-pg/workspaces/${workspaceId}/scopes/${scope.json.scope.id}/channels`, 'POST', ownerSecret, {
+        name: 'Inbox channel', kind: 'channel',
+        grants: [{ principal_type: 'actor', principal_id: readerId, access_level: 'view' }, { principal_type: 'actor', principal_id: otherId, access_level: 'view' }],
+      });
+      const hidden = await requestJson(`/api/v4/flightdeck-pg/workspaces/${workspaceId}/scopes/${scope.json.scope.id}/channels`, 'POST', ownerSecret, { name: 'Private', kind: 'channel' });
+      const channelId = channel.json.channel.id as string;
+      const base = `/api/v4/flightdeck-pg/workspaces/${workspaceId}`;
+      const statesPath = `${base}/resource-view-states`;
+      for (const secret of [inviteeSecret, memberSecret]) await requestJson(statesPath, 'GET', secret);
+      const stateFor = async (id: string, secret = inviteeSecret) => (await requestJson(statesPath, 'GET', secret)).json.states.find((row: any) => row.resource_id === id);
+      const inbox = (type: string, id: string, body: unknown, secret = inviteeSecret) => requestJson(`${statesPath}/${type}/${id}/inbox`, 'PUT', secret, body);
+      const view = (type: string, id: string, version: number, secret = inviteeSecret) => requestJson(`${statesPath}/${type}/${id}`, 'PUT', secret, { viewed_activity_version: version });
+      const assignedTask = async (title: string) => {
+        const task = await requestJson(`${base}/channels/${channelId}/tasks`, 'POST', ownerSecret, { title });
+        const taskId = task.json.task.id as string;
+        await requestJson(`${base}/tasks/${taskId}/assignments`, 'POST', ownerSecret, { actor_id: readerId });
+        return { taskId, taskPath: `${base}/tasks/${taskId}` };
+      };
+      return { workspaceId, base, readerId, otherId, channelId, hiddenChannelId: hidden.json.channel.id as string, statesPath, stateFor, inbox, view, assignedTask };
+    }
+
+    test('dismiss is separate from viewed, CAS-guarded and resurfaces on new attention', async () => {
+      const ctx = await seedInbox('npub1inboxdismisslifecycle');
+      const { taskId, taskPath } = await ctx.assignedTask('Dismiss me');
+      let state = await ctx.stateFor(taskId);
+      expect(state).toMatchObject({ attention_unread: true, inbox_unread: true, inbox_dismissed: false, inbox_version: 0, inbox_dismissed_activity_version: null, inbox_unread_activity_version: null });
+
+      const dismissed = await ctx.inbox('task', taskId, { expected_inbox_version: 0, dismissed_activity_version: state.activity_version });
+      expect(dismissed.res.status).toBe(200);
+      expect(dismissed.json.changed).toBe(true);
+      expect(dismissed.json.state).toMatchObject({ inbox_dismissed: true, inbox_version: 1, viewed_activity_version: 0, attention_unread: true, inbox_unread: true });
+
+      // Stale CAS: no blind retry, current state is returned.
+      const stale = await ctx.inbox('task', taskId, { expected_inbox_version: 0, dismissed_activity_version: null });
+      expect(stale.res.status).toBe(409);
+      expect(stale.json.code).toBe('inbox_version_conflict');
+      expect(stale.json.state).toMatchObject({ inbox_version: 1, inbox_dismissed: true });
+      expect(await ctx.stateFor(taskId)).toMatchObject({ inbox_dismissed: true });
+      const future = await ctx.inbox('task', taskId, { expected_inbox_version: 9, dismissed_activity_version: null });
+      expect(future.res.status).toBe(409);
+
+      // Assigned tasks treat every activity as attention, so any new activity resurfaces the card.
+      const mention = { type: 'person', actor_id: ctx.readerId, npub: INVITEE_NPUB, label: 'Reader' };
+      await requestJson(`${taskPath}/comments`, 'POST', ownerSecret, { body: 'ping', mentions: [mention] });
+      state = await ctx.stateFor(taskId);
+      expect(state).toMatchObject({ inbox_dismissed: false, inbox_unread: true, inbox_dismissed_activity_version: expect.any(Number), inbox_version: 1 });
+
+      // Unassigned: routine activity is not attention (inbox_unread stays false) but any newer activity_version
+      // still resurfaces a dismissed card; a mention additionally makes it unread.
+      const plain = await requestJson(`${ctx.base}/channels/${ctx.channelId}/tasks`, 'POST', ownerSecret, { title: 'Plain' });
+      const plainId = plain.json.task.id as string;
+      const plainPath = `${ctx.base}/tasks/${plainId}`;
+      const plainState = await ctx.stateFor(plainId);
+      expect(plainState).toMatchObject({ attention_unread: false, inbox_unread: false });
+      const plainDismiss = await ctx.inbox('task', plainId, { expected_inbox_version: 0, dismissed_activity_version: plainState.activity_version });
+      expect(plainDismiss.json.state).toMatchObject({ inbox_dismissed: true, inbox_unread: false });
+      await requestJson(`${plainPath}/comments`, 'POST', ownerSecret, { body: 'routine' });
+      expect(await ctx.stateFor(plainId)).toMatchObject({ unread: true, attention_unread: false, inbox_unread: false, inbox_dismissed: false });
+      await requestJson(`${plainPath}/comments`, 'POST', ownerSecret, { body: 'ping', mentions: [mention] });
+      expect(await ctx.stateFor(plainId)).toMatchObject({ attention_unread: true, inbox_unread: true, inbox_dismissed: false });
+
+      // A stale (older-version) dismiss is monotonic and cannot hide the unseen mention.
+      const staleDismiss = await ctx.inbox('task', taskId, { expected_inbox_version: 1, dismissed_activity_version: 1 });
+      expect(staleDismiss.res.status).toBe(200);
+      expect(staleDismiss.json.changed).toBe(false);
+      expect(staleDismiss.json.state.inbox_dismissed).toBe(false);
+
+      // Dismiss at the seen version, then restore (explicit null) vs omitted.
+      const again = await ctx.inbox('task', taskId, { expected_inbox_version: 1, dismissed_activity_version: state.activity_version });
+      expect(again.json.state).toMatchObject({ inbox_dismissed: true, inbox_version: 2 });
+      const noop = await ctx.inbox('task', taskId, { expected_inbox_version: 2, dismissed_activity_version: state.activity_version });
+      expect(noop.json).toMatchObject({ changed: false, outbox: null });
+      expect(noop.json.state.inbox_version).toBe(2);
+      const restored = await ctx.inbox('task', taskId, { expected_inbox_version: 2, dismissed_activity_version: null });
+      expect(restored.json.state).toMatchObject({ inbox_dismissed: false, inbox_dismissed_activity_version: null, inbox_version: 3 });
+      const omitted = await ctx.inbox('task', taskId, { expected_inbox_version: 3, unread: true });
+      expect(omitted.json.state.inbox_unread).toBe(true);
+    });
+
+    test('validates bodies and versions against the authorized resource', async () => {
+      const ctx = await seedInbox('npub1inboxvalidation');
+      const { taskId } = await ctx.assignedTask('Validate');
+      const current = (await ctx.stateFor(taskId)).activity_version as number;
+      const bad = async (body: unknown) => (await ctx.inbox('task', taskId, body)).res.status;
+      expect(await bad({ dismissed_activity_version: 1 })).toBe(400);
+      expect(await bad({ expected_inbox_version: -1, dismissed_activity_version: 1 })).toBe(400);
+      expect(await bad({ expected_inbox_version: 0 })).toBe(400);
+      expect(await bad({ expected_inbox_version: 0, dismissed_activity_version: -1 })).toBe(400);
+      expect(await bad({ expected_inbox_version: 0, dismissed_activity_version: 1.5 })).toBe(400);
+      expect(await bad({ expected_inbox_version: 0, unread: 'yes' })).toBe(400);
+      expect(await bad({ expected_inbox_version: 0, unread: false })).toBe(400);
+      expect(await bad({ expected_inbox_version: 0, unread: true, viewed_activity_version: current })).toBe(400);
+      expect(await bad({ expected_inbox_version: 0, unread: true, dismissed_activity_version: current })).toBe(400);
+      expect(await bad({ expected_inbox_version: 0, dismissed_activity_version: current, viewed_activity_version: current })).toBe(400);
+      const ahead = await ctx.inbox('task', taskId, { expected_inbox_version: 0, dismissed_activity_version: current + 1 });
+      expect(ahead.res.status).toBe(409);
+      expect(ahead.json.code).toBe('activity_version_ahead');
+      const readAhead = await ctx.inbox('task', taskId, { expected_inbox_version: 0, unread: false, viewed_activity_version: current + 1 });
+      expect(readAhead.res.status).toBe(409);
+      // Nothing was written by any rejected request.
+      expect(await ctx.stateFor(taskId)).toMatchObject({ inbox_version: 0, viewed_activity_version: 0, inbox_dismissed_activity_version: null });
+      const [rows] = await sql<{ n: number }[]>`SELECT count(*)::int AS n FROM flightdeck_pg_resource_view_states WHERE resource_id=${taskId} AND inbox_version > 0`;
+      expect(rows!.n).toBe(0);
+      expect((await ctx.inbox('task', randomUUID(), { expected_inbox_version: 0, unread: true })).res.status).toBe(404);
+      expect((await ctx.inbox('bogus', taskId, { expected_inbox_version: 0, unread: true })).res.status).toBe(404);
+    });
+
+    test('mark unread is version-bound, clears dismissal and is cleared by any view even at the same cursor', async () => {
+      const ctx = await seedInbox('npub1inboxmarkunread');
+      const { taskId, taskPath } = await ctx.assignedTask('Unread override');
+      let state = await ctx.stateFor(taskId);
+      await ctx.view('task', taskId, state.activity_version);
+      state = await ctx.stateFor(taskId);
+      expect(state).toMatchObject({ attention_unread: false, inbox_unread: false, viewed_activity_version: state.activity_version });
+      const seen = state.viewed_activity_version as number;
+
+      const dismissed = await ctx.inbox('task', taskId, { expected_inbox_version: 0, dismissed_activity_version: seen });
+      expect(dismissed.json.state).toMatchObject({ inbox_dismissed: true, inbox_unread: false });
+      const unread = await ctx.inbox('task', taskId, { expected_inbox_version: 1, unread: true });
+      expect(unread.json.state).toMatchObject({
+        inbox_unread: true, attention_unread: false, inbox_dismissed: false, inbox_dismissed_activity_version: null,
+        inbox_unread_activity_version: seen, viewed_activity_version: seen, inbox_version: 2,
+      });
+      // Idempotent.
+      expect((await ctx.inbox('task', taskId, { expected_inbox_version: 2, unread: true })).json.changed).toBe(false);
+
+      // A view at the same cursor still clears the override (the cursor does not move).
+      const viewed = await ctx.view('task', taskId, seen);
+      expect(viewed.json.changed).toBe(true);
+      expect(viewed.json.state).toMatchObject({ viewed_activity_version: seen, inbox_unread_activity_version: null, inbox_version: 3 });
+      expect(await ctx.stateFor(taskId)).toMatchObject({ inbox_unread: false, attention_unread: false, inbox_version: 3 });
+      expect((await ctx.view('task', taskId, seen)).json.changed).toBe(false);
+
+      // CAS is stale after the implicit clear: the old token must not resurrect the override.
+      const staleAfterImplicit = await ctx.inbox('task', taskId, { expected_inbox_version: 2, unread: true });
+      expect(staleAfterImplicit.res.status).toBe(409);
+      expect(staleAfterImplicit.json.state).toMatchObject({ inbox_unread_activity_version: null, inbox_version: 3 });
+      expect((await ctx.stateFor(taskId)).inbox_unread).toBe(false);
+
+      // A view below the bound version does not clear it; the bulk path does.
+      await ctx.inbox('task', taskId, { expected_inbox_version: 3, unread: true });
+      await requestJson(`${taskPath}/comments`, 'POST', ownerSecret, { body: 'newer routine activity' });
+      const cur = await ctx.stateFor(taskId);
+      expect(cur).toMatchObject({ inbox_unread: true, inbox_unread_activity_version: seen });
+      expect((await ctx.view('task', taskId, seen - 1)).json.changed).toBe(false);
+      expect((await ctx.stateFor(taskId)).inbox_unread_activity_version).toBe(seen);
+      const bulk = await requestJson(`${ctx.statesPath}/mark-viewed`, 'POST', inviteeSecret, { resources: [{ resource_type: 'task', resource_id: taskId }] });
+      expect(bulk.json.changed_count).toBe(1);
+      expect(await ctx.stateFor(taskId)).toMatchObject({ inbox_unread_activity_version: null, inbox_unread: false, viewed_activity_version: cur.activity_version, inbox_version: 5 });
+    });
+
+    test('explicit read clears the override monotonically and never lowers the cursor', async () => {
+      const ctx = await seedInbox('npub1inboxexplicitread');
+      const { taskId } = await ctx.assignedTask('Explicit read');
+      const v = (await ctx.stateFor(taskId)).activity_version as number;
+      await ctx.view('task', taskId, v);
+      await ctx.inbox('task', taskId, { expected_inbox_version: 0, unread: true });
+      const read = await ctx.inbox('task', taskId, { expected_inbox_version: 1, unread: false, viewed_activity_version: v });
+      expect(read.json.state).toMatchObject({ inbox_unread_activity_version: null, viewed_activity_version: v, inbox_unread: false, inbox_version: 2 });
+      const lower = await ctx.inbox('task', taskId, { expected_inbox_version: 2, unread: false, viewed_activity_version: 0 });
+      expect(lower.json.changed).toBe(false);
+      expect(lower.json.state.viewed_activity_version).toBe(v);
+    });
+
+    test('new activity after dismissal and the author\'s own activity resurface correctly for threads', async () => {
+      const ctx = await seedInbox('npub1inboxthreads');
+      const messagesPath = `${ctx.base}/channels/${ctx.channelId}/messages`;
+      const rootBody = 'Inbox thread root';
+      const root = await requestJson(messagesPath, 'POST', ownerSecret, {
+        body: rootBody, create_thread: true, thread_title: 'Inbox thread',
+        message_signature: messageSignature({ body: rootBody, secret: ownerSecret, workspaceId: ctx.workspaceId, channelId: ctx.channelId }),
+      });
+      expect(root.res.status).toBe(201);
+      const threadId = root.json.thread.id as string;
+      let state = await ctx.stateFor(threadId);
+      expect(state.attention_activity_version).toBe(state.activity_version);
+      const dismissed = await ctx.inbox('thread', threadId, { expected_inbox_version: 0, dismissed_activity_version: state.activity_version });
+      expect(dismissed.json.state.inbox_dismissed).toBe(true);
+      const replyBody = 'new reply';
+      const reply = await requestJson(messagesPath, 'POST', ownerSecret, {
+        body: replyBody, thread_id: threadId,
+        message_signature: messageSignature({ body: replyBody, secret: ownerSecret, workspaceId: ctx.workspaceId, channelId: ctx.channelId, threadId }),
+      });
+      expect(reply.res.status).toBe(201);
+      state = await ctx.stateFor(threadId);
+      expect(state).toMatchObject({ inbox_dismissed: false, inbox_unread: true });
+      // Delete makes the resource unavailable: same policy as the view-state PUT.
+      await requestJson(`${ctx.base}/threads/${threadId}`, 'DELETE', ownerSecret);
+      expect((await ctx.inbox('thread', threadId, { expected_inbox_version: 1, unread: true })).res.status).toBe(404);
+    });
+
+    test('is private to the actor, ACL-checked and delivered only to the viewer', async () => {
+      const ctx = await seedInbox('npub1inboxisolation');
+      const { taskId } = await ctx.assignedTask('Private state');
+      const reader = await ctx.stateFor(taskId);
+      await ctx.inbox('task', taskId, { expected_inbox_version: 0, dismissed_activity_version: reader.activity_version });
+
+      // The other member's row is untouched and has its own CAS counter.
+      expect(await ctx.stateFor(taskId, memberSecret)).toMatchObject({ inbox_version: 0, inbox_dismissed: false, inbox_dismissed_activity_version: null });
+      const otherWrite = await ctx.inbox('task', taskId, { expected_inbox_version: 0, unread: true }, memberSecret);
+      expect(otherWrite.res.status).toBe(200);
+      expect(otherWrite.json.state.inbox_version).toBe(1);
+      expect(await ctx.stateFor(taskId)).toMatchObject({ inbox_dismissed: true, inbox_unread_activity_version: null, inbox_version: 1 });
+      expect((await ctx.stateFor(taskId, ownerSecret))).toMatchObject({ inbox_version: 0, inbox_dismissed_activity_version: null });
+
+      // No channel access: forbidden, and no row is created.
+      const hiddenTask = await requestJson(`${ctx.base}/channels/${ctx.hiddenChannelId}/tasks`, 'POST', ownerSecret, { title: 'Hidden' });
+      const denied = await ctx.inbox('task', hiddenTask.json.task.id, { expected_inbox_version: 0, unread: true });
+      expect(denied.res.status).toBe(403);
+      const [leak] = await sql<{ n: number }[]>`SELECT count(*)::int AS n FROM flightdeck_pg_resource_view_states WHERE resource_id=${hiddenTask.json.task.id} AND viewer_actor_id=${ctx.readerId}`;
+      expect(leak!.n).toBe(0);
+      expect((await ctx.inbox('task', taskId, { expected_inbox_version: 0, unread: true }, new Uint8Array(32).fill(77))).res.status).not.toBe(200);
+
+      // Events: carry the inbox fields and are visible only to the viewer.
+      const eventsFor = async (secret: Uint8Array) => (await requestJson(`${ctx.base}/events?limit=200`, 'GET', secret)).json.events
+        .filter((event: any) => event.entity_type === 'resource_view_state' && event.entity_id === taskId);
+      const readerEvents = await eventsFor(inviteeSecret);
+      expect(readerEvents.some((event: any) => event.payload.inbox_dismissed === true && event.payload.inbox_version === 1 && event.payload.viewer_actor_id === ctx.readerId)).toBe(true);
+      expect(readerEvents.every((event: any) => event.payload.viewer_actor_id === ctx.readerId)).toBe(true);
+      expect(readerEvents.some((event: any) => event.payload.inbox_unread_activity_version !== undefined && event.payload.attention_unread !== undefined)).toBe(true);
+      const otherEvents = await eventsFor(memberSecret);
+      expect(otherEvents.every((event: any) => event.payload.viewer_actor_id === ctx.otherId)).toBe(true);
+      expect(otherEvents.some((event: any) => event.payload.inbox_unread === true && event.payload.inbox_unread_activity_version !== null)).toBe(true);
+      // The author sees only their own implicit view-state events, never the readers' inbox state.
+      expect((await eventsFor(ownerSecret)).every((event: any) => ![ctx.readerId, ctx.otherId].includes(event.payload.viewer_actor_id))).toBe(true);
+    });
+
+    test('concurrent inbox writes with one CAS token serialize to a single winner', async () => {
+      const ctx = await seedInbox('npub1inboxrace');
+      const { taskId } = await ctx.assignedTask('Race');
+      const v = (await ctx.stateFor(taskId)).activity_version as number;
+      const results = await Promise.all([
+        ctx.inbox('task', taskId, { expected_inbox_version: 0, dismissed_activity_version: v }),
+        ctx.inbox('task', taskId, { expected_inbox_version: 0, unread: true }),
+        ctx.inbox('task', taskId, { expected_inbox_version: 0, unread: true }),
+      ]);
+      expect(results.map((r) => r.res.status).sort()).toEqual([200, 409, 409]);
+      const final = await ctx.stateFor(taskId);
+      expect(final.inbox_version).toBe(1);
+      // View racing a mark-unread never leaves a half-applied override/version pair.
+      const winner = results.find((r) => r.res.status === 200)!;
+      const [a, b] = await Promise.all([
+        ctx.inbox('task', taskId, { expected_inbox_version: 1, unread: true }),
+        ctx.view('task', taskId, v),
+      ]);
+      expect([200, 409]).toContain(a.res.status);
+      expect(b.res.status).toBe(200);
+      const settled = await ctx.stateFor(taskId);
+      const [row] = await sql<{ inbox_version: number; inbox_unread_activity_version: string | null }[]>`
+        SELECT inbox_version, inbox_unread_activity_version FROM flightdeck_pg_resource_view_states WHERE resource_id=${taskId} AND viewer_actor_id=${ctx.readerId}`;
+      expect(settled.inbox_version).toBe(row!.inbox_version);
+      expect(settled.inbox_unread_activity_version).toBe(row!.inbox_unread_activity_version === null ? null : Number(row!.inbox_unread_activity_version));
+      expect(winner.json.state.viewer_actor_id).toBe(ctx.readerId);
+    });
+
+    test('old clients keep working: legacy fields unchanged, new fields additive, capability advertised', async () => {
+      const ctx = await seedInbox('npub1inboxcompat');
+      const { taskId } = await ctx.assignedTask('Compat');
+      const legacy = await ctx.view('task', taskId, 0);
+      expect(legacy.res.status).toBe(200);
+      expect(legacy.json.state).toMatchObject({ unread: true, viewed_activity_version: 0, inbox_version: 0, inbox_dismissed_activity_version: null, inbox_unread_activity_version: null });
+      const list = await ctx.stateFor(taskId);
+      expect(list).toMatchObject({ unread: true, attention_unread: true, inbox_unread: true });
+      await ctx.inbox('task', taskId, { expected_inbox_version: 0, dismissed_activity_version: list.activity_version });
+      // Dismiss never touched the legacy read cursor or unread flags.
+      expect(await ctx.stateFor(taskId)).toMatchObject({ unread: true, attention_unread: true, viewed_activity_version: 0 });
+      const meta = await requestJson('/api/v4/flightdeck-pg/service', 'GET', ownerSecret);
+      expect(meta.json.capabilities).toContain('pg_resource_inbox_state');
+    });
+
+    test('legacy view PUT and bulk mark-viewed return the same inbox fields as the list', async () => {
+      const ctx = await seedInbox('npub1inboxpartial');
+      const { taskId } = await ctx.assignedTask('Partial responses');
+      const fields = ['attention_activity_version', 'attention_unread', 'inbox_unread', 'inbox_dismissed', 'inbox_version', 'inbox_dismissed_activity_version', 'inbox_unread_activity_version', 'mention_activity_version', 'channel_mentions_only'];
+      const pick = (state: any) => Object.fromEntries(fields.map((key) => [key, state[key]]));
+      const seen = (await ctx.stateFor(taskId)).activity_version as number;
+
+      const viewed = await ctx.view('task', taskId, seen);
+      expect(viewed.json.state).toMatchObject({ attention_unread: false, inbox_unread: false, inbox_dismissed: false });
+      expect(pick(viewed.json.state)).toEqual(pick(await ctx.stateFor(taskId)));
+
+      await ctx.inbox('task', taskId, { expected_inbox_version: 0, unread: true });
+      const bulk = await requestJson(`${ctx.statesPath}/mark-viewed`, 'POST', inviteeSecret, { resources: [{ resource_type: 'task', resource_id: taskId }] });
+      expect(bulk.json.states).toHaveLength(1);
+      expect(bulk.json.states[0]).toMatchObject({ inbox_unread: false, inbox_unread_activity_version: null });
+      expect(pick(bulk.json.states[0])).toEqual(pick(await ctx.stateFor(taskId)));
+    });
+  });
+
   test('soft deletes PG chat messages and threads', async () => {
     const { workspaceId } = await seedWorkspace('npub1workspaceflightdeckpgdelete');
     const scopesPath = `/api/v4/flightdeck-pg/workspaces/${workspaceId}/scopes`;
@@ -1949,6 +2248,7 @@ describe('Flight Deck PG API routes', () => {
     expect(descriptor.json.identity.app_npub).toBe(APP_NPUB);
     expect(descriptor.json.tower_base_url).toBe('http://localhost');
     expect(descriptor.json.capabilities).toContain('pg_channels');
+    expect(descriptor.json.capabilities).toContain('pg_resource_inbox_state');
     const descriptorPayload = JSON.stringify(descriptor.json).toLowerCase();
     expect(descriptorPayload).not.toContain('bearer');
     expect(descriptorPayload).not.toContain('token');

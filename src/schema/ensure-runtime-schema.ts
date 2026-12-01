@@ -2604,6 +2604,15 @@ export async function ensureRuntimeSchema(sql: DbClient = getDb()) {
     ON flightdeck_pg_resource_view_states(workspace_id, viewer_actor_id, resource_type, updated_at DESC)
   `);
 
+  // Actor-private Deck/Home inbox state (personal_inbox_state_v1): additive nullable/defaulted columns on the
+  // typed row. Typed authority only; the fence below keeps them from being written once App Data owns the family.
+  await sql.unsafe(`
+    ALTER TABLE flightdeck_pg_resource_view_states
+      ADD COLUMN IF NOT EXISTS inbox_dismissed_activity_version BIGINT CHECK (inbox_dismissed_activity_version >= 0),
+      ADD COLUMN IF NOT EXISTS inbox_unread_activity_version BIGINT CHECK (inbox_unread_activity_version >= 0),
+      ADD COLUMN IF NOT EXISTS inbox_version INTEGER NOT NULL DEFAULT 0 CHECK (inbox_version >= 0)
+  `);
+
   await sql.unsafe(`
     CREATE TABLE IF NOT EXISTS flightdeck_pg_resource_view_state_rollouts (
       workspace_id UUID NOT NULL REFERENCES flightdeck_pg_workspaces(id) ON DELETE CASCADE,
@@ -2640,8 +2649,10 @@ export async function ensureRuntimeSchema(sql: DbClient = getDb()) {
       IF NOT EXISTS (SELECT 1 FROM flightdeck_pg_family_authority WHERE workspace_id = NEW.workspace_id AND family = 'resource_view_state') THEN
         RETURN NEW;
       END IF;
-      IF TG_OP = 'UPDATE' AND (NEW.viewer_actor_id, NEW.resource_type, NEW.resource_id, NEW.scope_id, NEW.channel_id, NEW.viewed_activity_version, NEW.row_version, NEW.created_at, NEW.updated_at)
-        IS NOT DISTINCT FROM (OLD.viewer_actor_id, OLD.resource_type, OLD.resource_id, OLD.scope_id, OLD.channel_id, OLD.viewed_activity_version, OLD.row_version, OLD.created_at, OLD.updated_at) THEN
+      IF TG_OP = 'UPDATE' AND (NEW.viewer_actor_id, NEW.resource_type, NEW.resource_id, NEW.scope_id, NEW.channel_id, NEW.viewed_activity_version, NEW.row_version, NEW.created_at, NEW.updated_at,
+          NEW.inbox_dismissed_activity_version, NEW.inbox_unread_activity_version, NEW.inbox_version)
+        IS NOT DISTINCT FROM (OLD.viewer_actor_id, OLD.resource_type, OLD.resource_id, OLD.scope_id, OLD.channel_id, OLD.viewed_activity_version, OLD.row_version, OLD.created_at, OLD.updated_at,
+          OLD.inbox_dismissed_activity_version, OLD.inbox_unread_activity_version, OLD.inbox_version) THEN
         RETURN NEW;
       END IF;
       RAISE EXCEPTION 'generic_authoritative_family' USING ERRCODE = '55000', DETAIL = 'resource_view_state is owned by App Data in this workspace';

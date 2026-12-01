@@ -144,7 +144,9 @@ const toRecord = (workspaceId: string, row: GenericRow): ViewStateRecord => ({
 export function genericViewStateSource(sql: Sql, authority: GenericFamilyAuthority, workspaceId: string, actorId: string) {
   return sql`(
     SELECT ${workspaceId}::uuid AS workspace_id, g.created_by_actor_id AS viewer_actor_id, g.resource_type, g.resource_id,
-      g.viewed_activity_version, g.row_version::int AS row_version, g.created_at, g.updated_at
+      g.viewed_activity_version, g.row_version::int AS row_version, g.created_at, g.updated_at,
+      -- Deck inbox state has no App Data column: it reads as absent here and is never taken from the inert typed row.
+      NULL::bigint AS inbox_dismissed_activity_version, NULL::bigint AS inbox_unread_activity_version, 0 AS inbox_version
     FROM ${sql(authority.qualified)} g
     WHERE g.workspace_id = ${workspaceId} AND g.created_by_actor_id = ${actorId} AND g.deleted_at IS NULL
   )`;
@@ -412,6 +414,12 @@ async function activateInTransaction(sql: Sql, input: ActivationInput): Promise<
           SELECT 1 FROM ${tx(authority.qualified)} g WHERE g.workspace_id = t.workspace_id AND g.created_by_actor_id = t.viewer_actor_id
             AND g.resource_type = t.resource_type AND g.resource_id = t.resource_id AND g.deleted_at IS NULL AND g.viewed_activity_version >= t.viewed_activity_version)) AS covered`;
     if (counts!.covered !== counts!.typed) throw new GenericFamilyActivationError('typed_rows_not_imported', { typed: counts!.typed, covered: counts!.covered });
+    // Deck inbox state (dismissals, explicit unread) exists only on the typed row and has no App Data column. Activating over
+    // it would silently drop the viewer's state, so it must be empty (or deliberately cleared) first.
+    const [inbox] = await tx<{ n: number }[]>`
+      SELECT count(*)::int AS n FROM flightdeck_pg_resource_view_states
+      WHERE workspace_id = ${input.workspaceId} AND (inbox_dismissed_activity_version IS NOT NULL OR inbox_unread_activity_version IS NOT NULL)`;
+    if (inbox!.n > 0) throw new GenericFamilyActivationError('typed_inbox_state_not_migrated', { typed_rows_with_inbox_state: inbox!.n });
     // Parity against the release-import ledger: the operator's expected count must equal the ledger, and every ledgered key must
     // still be a live App Data row. Typed emptiness (a copy that excluded the family) is never accepted as proof of anything.
     if (!Number.isSafeInteger(input.expectedImportedRows) || input.expectedImportedRows < 0) throw new GenericFamilyActivationError('expected_imported_rows_required');

@@ -211,6 +211,30 @@ describe('Flight Deck PG schema foundation', () => {
     ]);
   });
 
+  test('adds additive nullable personal inbox columns to resource view states, idempotently', async () => {
+    await ensureRuntimeSchema(sql);
+    const columns = await sql<{ column_name: string; is_nullable: string; data_type: string; column_default: string | null }[]>`
+      SELECT column_name, is_nullable, data_type, column_default
+      FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'flightdeck_pg_resource_view_states' AND column_name LIKE 'inbox_%'
+      ORDER BY column_name
+    `;
+    expect(columns).toEqual([
+      { column_name: 'inbox_dismissed_activity_version', is_nullable: 'YES', data_type: 'bigint', column_default: null },
+      { column_name: 'inbox_unread_activity_version', is_nullable: 'YES', data_type: 'bigint', column_default: null },
+      { column_name: 'inbox_version', is_nullable: 'NO', data_type: 'integer', column_default: '0' },
+    ]);
+    const checks = await sql<{ def: string }[]>`
+      SELECT pg_get_constraintdef(c.oid) AS def FROM pg_constraint c
+      WHERE c.conrelid = 'flightdeck_pg_resource_view_states'::regclass AND c.contype = 'c'
+    `;
+    const defs = checks.map((row) => row.def).join('\n');
+    expect(defs).toContain('inbox_dismissed_activity_version >= 0');
+    expect(defs).toContain('inbox_unread_activity_version >= 0');
+    expect(defs).toContain('inbox_version >= 0');
+  });
+
+
   test('keeps archived_at available on every searchable archive-aware record table', async () => {
     const columns = await sql<{ table_name: string }[]>`
       SELECT table_name

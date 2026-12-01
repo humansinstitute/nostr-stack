@@ -7278,7 +7278,7 @@ export function buildOpenApiDocument(origin: string) {
           tags: ['Flight Deck PG'], security: [{ nip98: [] }],
           summary: 'List the current viewer resource view states',
           description: 'Preserves raw activity_version and viewed_activity_version. Additive mention_activity_version identifies the exact surviving structured direct-human mention event position; channel_mentions_only is the personal non-DM channel preference. Clients use mention position for muted unread attention without marking content read. Canonical threads expose attention.policy_version=1 and attention.mention_activity_versions for record-sync clients.',
-          description: 'Baselines visible resources on first use, then returns every visible thread/task/document in deterministic resource_type/resource_id order. Resources created after baseline without a stored view row are returned with viewed_activity_version and row_version 0. Legacy unread remains activity_version > viewed_activity_version. Additive attention_policy_version=1, attention_activity_version and attention_unread separate personal attention from general activity; task/doc responses also expose server-owned attention positions keyed by canonical actor ID. Follow next_cursor until null for a complete Dexie hydration snapshot.',
+          description: 'Baselines visible resources on first use, then returns every visible thread/task/document in deterministic resource_type/resource_id order. Resources created after baseline without a stored view row are returned with viewed_activity_version and row_version 0. Legacy unread remains activity_version > viewed_activity_version. Additive attention_policy_version=1, attention_activity_version and attention_unread separate personal attention from general activity; task/doc responses also expose server-owned attention positions keyed by canonical actor ID. Additive inbox_version, inbox_dismissed_activity_version, inbox_unread_activity_version, inbox_unread (attention_unread OR explicit unread override) and inbox_dismissed (dismissed through the current activity_version) carry the actor-private Deck inbox state; PUT/mark-viewed responses and SSE payloads carry the same fields. Where App Data owns resource_view_state they read as no dismissal / no override. Follow next_cursor until null for a complete Dexie hydration snapshot.',
           parameters: [
             { name: 'workspaceId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
             { name: 'resource_type', in: 'query', schema: { type: 'string', enum: ['thread', 'task', 'document'] } },
@@ -7299,6 +7299,24 @@ export function buildOpenApiDocument(origin: string) {
           ],
           requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['viewed_activity_version'], properties: { viewed_activity_version: { type: 'integer', minimum: 0 } } } } } },
           responses: { '200': { description: 'Current monotonic view state', content: { 'application/json': { schema: { type: 'object' } } } }, '403': { description: 'Resource not visible' }, '404': { description: 'Resource not found' }, '409': { description: 'Requested version is ahead of resource' }, '503': { description: 'The family is owned by App Data in this workspace and that authority cannot be verified now (code generic_family_unavailable). Nothing is written and no typed fallback is used; retry later.', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } } },
+        },
+      },
+      '/api/v4/flightdeck-pg/workspaces/{workspaceId}/resource-view-states/{resourceType}/{resourceId}/inbox': {
+        put: {
+          tags: ['Flight Deck PG'], security: [{ nip98: [] }], summary: 'Dismiss, restore or explicitly mark unread one resource in the caller\'s personal Deck/Home inbox',
+          description: 'Actor-private and compare-and-set on expected_inbox_version. dismissed_activity_version dismisses the card through the version the client saw (omitted leaves the dismissal untouched, null restores). A dismissal only hides the card while it covers the resource activity_version, so any newer activity or a later mark-unread resurfaces it. unread=true atomically clears the dismissal and records a version-bound unread override at the current activity_version; unread=false requires viewed_activity_version, advances the monotonic viewed cursor and clears the override when the cursor reaches it. Dismissal never marks viewed and never changes attention_unread or global badges. inbox_unread = attention_unread OR the unread override. A stale expected_inbox_version returns 409 inbox_version_conflict with the current state. Versions above the resource activity_version are rejected (409 activity_version_ahead). Typed-authority workspaces only: where App Data owns resource_view_state this returns 503 generic_family_unavailable and writes nothing.',
+          parameters: [
+            { name: 'workspaceId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+            { name: 'resourceType', in: 'path', required: true, schema: { type: 'string', enum: ['thread', 'task', 'document'] } },
+            { name: 'resourceId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+          ],
+          requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['expected_inbox_version'], properties: {
+            expected_inbox_version: { type: 'integer', minimum: 0 },
+            dismissed_activity_version: { type: ['integer', 'null'], minimum: 0 },
+            unread: { type: 'boolean' },
+            viewed_activity_version: { type: 'integer', minimum: 0, description: 'Required with unread=false; rejected otherwise.' },
+          } } } } },
+          responses: { '200': { description: 'Current personal state with changed flag and outbox event', content: { 'application/json': { schema: { type: 'object' } } } }, '400': { description: 'Validation error' }, '403': { description: 'Resource not visible' }, '404': { description: 'Resource not found' }, '409': { description: 'inbox_version_conflict (state returned) or activity_version_ahead' }, '503': { description: 'The family is owned by App Data in this workspace (code generic_family_unavailable). Nothing is written and no typed fallback is used.', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } } },
         },
       },
       '/api/v4/flightdeck-pg/workspaces/{workspaceId}/resource-view-states/mark-viewed': {

@@ -449,7 +449,10 @@
           "activity_version": 0,
           "attention_policy_version": 1,
           "attention_activity_version": 0,
-          "attention_unread": false
+          "attention_unread": false,
+          "inbox_dismissed_activity_version": null,
+          "inbox_unread_activity_version": null,
+          "inbox_version": 0
         }
       },
       {

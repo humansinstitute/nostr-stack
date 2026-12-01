@@ -1277,6 +1277,9 @@ export interface FlightDeckPgResourceViewState {
   scope_id: string;
   channel_id: string;
   viewed_activity_version: number;
+  inbox_dismissed_activity_version?: number | null;
+  inbox_unread_activity_version?: number | null;
+  inbox_version?: number;
   row_version: number;
   created_at: Date;
   updated_at: Date;

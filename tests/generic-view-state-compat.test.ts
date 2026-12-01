@@ -643,6 +643,91 @@ describe.skipIf(!url)('resource_view_state compatibility gate (typed API over Ap
     });
   });
 
+  describe('personal Deck inbox state under both authorities', () => {
+    const inboxPut = (ws: Ws, who: string, type: string, id: string, body: unknown) => http(`${base(ws)}/resource-view-states/${type}/${id}/inbox`, 'PUT', body, who);
+    const inboxFields = ['attention_activity_version', 'attention_unread', 'inbox_unread', 'inbox_dismissed', 'inbox_version', 'inbox_dismissed_activity_version', 'inbox_unread_activity_version', 'mention_activity_version', 'channel_mentions_only'];
+    const pick = (state: any) => Object.fromEntries(inboxFields.map((key) => [key, state[key]]));
+    const authorityCount = (ws: Ws) => sql`SELECT 1 FROM flightdeck_pg_family_authority WHERE workspace_id=${ws.id}`;
+
+    test('typed authority (Home): dismiss, mark unread, CAS and the same fields on every surface', async () => {
+      const t = await createTask(home, 'bob', 'Inbox typed');
+      const before = await stateFor(home, 'alice', t.id);
+      const dismissed = await inboxPut(home, 'alice', 'task', t.id, { expected_inbox_version: 0, dismissed_activity_version: before.activity_version });
+      expect(dismissed.status).toBe(200);
+      expect(dismissed.body.state).toMatchObject({ inbox_dismissed: true, inbox_version: 1, viewed_activity_version: 0 });
+      expect((await inboxPut(home, 'alice', 'task', t.id, { expected_inbox_version: 0, unread: true })).status).toBe(409);
+      const unread = await inboxPut(home, 'alice', 'task', t.id, { expected_inbox_version: 1, unread: true });
+      expect(unread.body.state).toMatchObject({ inbox_unread: true, inbox_dismissed: false, inbox_version: 2 });
+      expect(pick(unread.body.state)).toEqual(pick(await stateFor(home, 'alice', t.id)));
+      // A newer comment resurfaces a dismissal; the global unread counters are untouched by dismissal.
+      await inboxPut(home, 'alice', 'task', t.id, { expected_inbox_version: 2, dismissed_activity_version: before.activity_version });
+      expect((await comment(home, 'bob', t.id)).status).toBeLessThan(300);
+      expect(await stateFor(home, 'alice', t.id)).toMatchObject({ inbox_dismissed: false, unread: true });
+    });
+
+    test('app-data authority (Winns): hydration reads no dismissal or override and never takes them from the inert typed row', async () => {
+      const t = await createTask(win, 'bob', 'Inbox generic');
+      await mark(win, 'alice', 'task', t.id, 1);
+      const state = await stateFor(win, 'alice', t.id);
+      expect(state).toMatchObject({ inbox_version: 0, inbox_dismissed_activity_version: null, inbox_unread_activity_version: null, inbox_dismissed: false, inbox_unread: state.attention_unread });
+      // Every legacy surface carries the same fields as the list, with no attention/inbox gap.
+      const put = await mark(win, 'alice', 'task', t.id, 1);
+      expect(pick(put.body.state)).toEqual(pick(state));
+      const bulk = await http(`${base(win)}/resource-view-states/mark-viewed`, 'POST', { resources: [{ resource_type: 'task', resource_id: t.id }] }, 'alice');
+      expect(pick(bulk.body.states[0])).toEqual(pick(state));
+    });
+
+    test('app-data authority (Winns): the inbox write is refused with the neutral 503 and writes nothing anywhere', async () => {
+      const t = await createTask(win, 'bob', 'Inbox refused');
+      await mark(win, 'alice', 'task', t.id, 1);
+      const snapshot = async () => ({
+        generic: JSON.stringify(await genericRows(win)), typed: JSON.stringify(await typedRows(win)),
+        outbox: (await sql`SELECT count(*)::int AS n FROM flightdeck_pg_outbox_events WHERE workspace_id=${win.id} AND event_type='flightdeck_pg.resource_view_state.updated'`)[0]!.n,
+        sync: (await sql`SELECT count(*)::int AS n FROM flightdeck_pg_record_current WHERE workspace_id=${win.id} AND family='resource_view_state'`)[0]!.n,
+      });
+      const before = await snapshot();
+      for (const body of [{ expected_inbox_version: 0, dismissed_activity_version: 1 }, { expected_inbox_version: 0, unread: true }, { expected_inbox_version: 0, unread: false, viewed_activity_version: 1 }]) {
+        const response = await inboxPut(win, 'alice', 'task', t.id, body);
+        expect(response.status).toBe(503);
+        expect(response.body.code).toBe('generic_family_unavailable');
+      }
+      expect(await snapshot()).toEqual(before);
+      // Validation and authorization still precede the authority answer: no information leaks past ACLs.
+      expect((await inboxPut(win, 'outsider', 'task', t.id, { expected_inbox_version: 0, unread: true })).status).not.toBe(503);
+      expect((await inboxPut(win, 'alice', 'task', randomUUID(), { expected_inbox_version: 0, unread: true })).status).toBe(404);
+    });
+
+    test('app-data authority: the fence refuses a direct typed write of the inbox columns, so the inert row cannot fork state', async () => {
+      const rows = await typedRows(win);
+      const row = rows[0]!;
+      for (const set of [sql`inbox_dismissed_activity_version=1`, sql`inbox_unread_activity_version=1`, sql`inbox_version=inbox_version+1`]) {
+        expect((await failure(() => sql`UPDATE flightdeck_pg_resource_view_states SET ${set} WHERE workspace_id=${win.id} AND viewer_actor_id=${row.viewer_actor_id} AND resource_id=${row.resource_id}`)).message).toContain('generic_authoritative_family');
+      }
+      expect(JSON.stringify(await typedRows(win))).toBe(JSON.stringify(rows));
+    });
+
+    test('activation refuses to strand typed inbox state, and afterwards the workspace reads and refuses like Winns', async () => {
+      const guard = await makeWorkspace('Guard', ['alice']);
+      await installManifest(guard);
+      expect((await list(guard, 'alice')).body.baseline_created).toBe(true);
+      const t = await createTask(guard, 'owner', 'Guarded');
+      const dismissed = await inboxPut(guard, 'alice', 'task', t.id, { expected_inbox_version: 0, dismissed_activity_version: 1 });
+      expect(dismissed.status).toBe(200);
+      expect(dismissed.body.state.inbox_dismissed).toBe(true);
+      const count = await importTyped(guard);
+      const refusal = await failure(() => activate(guard, { expectedImportedRows: count }));
+      expect(refusal).toBeInstanceOf(GenericFamilyActivationError);
+      expect(refusal.code).toBe('typed_inbox_state_not_migrated');
+      expect(await authorityCount(guard)).toHaveLength(0);
+      // Still typed and still working after the refused activation.
+      expect((await inboxPut(guard, 'alice', 'task', t.id, { expected_inbox_version: 1, dismissed_activity_version: null })).status).toBe(200);
+      await sql`UPDATE flightdeck_pg_resource_view_states SET inbox_dismissed_activity_version=NULL, inbox_unread_activity_version=NULL WHERE workspace_id=${guard.id}`;
+      expect(await activate(guard, { expectedImportedRows: count })).toMatchObject({ already_active: false });
+      expect((await inboxPut(guard, 'alice', 'task', t.id, { expected_inbox_version: 0, unread: true })).status).toBe(503);
+      expect(await stateFor(guard, 'alice', t.id)).toMatchObject({ inbox_version: 0, inbox_unread_activity_version: null, inbox_dismissed: false });
+    });
+  });
+
   describe('Home (no activation record)', () => {
     test('writes, reads and events are exactly the typed behaviour, with no App Data involvement', async () => {
       const t = await createTask(home, 'bob', 'Home task');

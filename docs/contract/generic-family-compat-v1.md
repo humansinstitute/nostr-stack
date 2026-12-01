@@ -60,6 +60,22 @@ Once the record exists the typed table is inert history:
 - Writers that are neither the engine nor the adapter cannot write the compiled table: the engine
   guard requires the engine's owner role, and the restricted runtime role has `SELECT` only.
 
+## Personal Deck inbox state (typed authority only)
+
+`PUT .../resource-view-states/{type}/{id}/inbox` and the `inbox_*` fields (dismissal, version-bound explicit unread, CAS
+`inbox_version`) live on the typed row (`flightdeck_pg_resource_view_states`). The pinned App Data manifest declares no such
+columns, so under generic authority:
+
+- the inbox write answers the neutral `503 generic_family_unavailable` and writes nothing (no typed fallback, no second store);
+- list, `PUT` / bulk `mark-viewed` responses and SSE read the fields as absent (`inbox_version` 0, no dismissal/override,
+  `inbox_unread = attention_unread`), never from the inert typed row;
+- the fence also rejects a direct typed write of the three inbox columns;
+- activation refuses with `typed_inbox_state_not_migrated` while any typed row still holds a dismissal or override, so state is
+  never silently stranded.
+
+Moving inbox state into App Data needs an app manifest revision (new nullable columns) plus an adapter write path; it is a
+separate, reviewed change.
+
 ## Legacy connection privileges (least privilege, no owner impersonation)
 
 The adapter runs on the platform connection inside the request transaction. It needs **no superuser,
