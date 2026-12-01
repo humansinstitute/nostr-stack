@@ -39,6 +39,7 @@ All routes are under `/api/v4/flightdeck-pg/workspaces/{ws}/agent-notifications`
 | Route | Purpose |
 |---|---|
 | `POST /subscriptions {consumer_id}` | Create or recover (idempotent per workspace, recipient and consumer). New consumers start at `floor_at = now`, excluding prior or copied instructions. Recovery preserves the original floor, including existing legacy lookback floors, and returns a cursor at `acked_through_seq`. If retention removed rows after that, it also returns `gap`. |
+| `DELETE /subscriptions/{id}` | Recipient-owned, workspace-scoped, idempotent revocation. Retains audit and cursors, refuses future polls/recovery for that consumer and removes it from notification-context eligibility. Unknown and other recipients' subscriptions return the same 404. Enrolment after revocation requires a new consumer ID. |
 | `GET /?cursor&limit≤100` | Page of envelopes and tombstones. |
 | `GET /stream?cursor` | SSE, using the same service function as polling. Frames: `ready`, `page` (identical to the poll response), `session_expired` (at most 10 min; reconnect with a fresh signature), `error` (terminal, then close). |
 | `GET /{id}/context` | Bounded, revalidated context. |

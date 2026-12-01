@@ -106,6 +106,13 @@ export const agentNotificationPaths = {
       responses: { '200': json(ref('AgentNotificationSubscription'), 'Recovered'), '201': json(ref('AgentNotificationSubscription'), 'Created'), ...authErrors },
     }),
   },
+  [`${BASE}/subscriptions/{subscriptionId}`]: {
+    delete: op('Revoke an owned agent notification subscription', {
+      description: 'Only the verified recipient may revoke its own consumer in this workspace. Idempotent; preserves subscription and acknowledgement audit. Recovery of a revoked consumer is refused; create a new consumer to enroll again.',
+      parameters: [{ name: 'subscriptionId', in: 'path', required: true, schema: uuid }],
+      responses: { '200': json({ type: 'object', properties: { subscription_id: uuid, revoked: { type: 'boolean' } } }), '404': err('subscription_not_found'), ...authErrors },
+    }),
+  },
   [BASE]: {
     get: op('List addressed notifications after a cursor', {
       description: 'Rows addressed to the signer only, seq > cursor, source_created_at >= subscription floor on every selection. Membership and source ACL are revalidated in one snapshot per page.',

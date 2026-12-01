@@ -400,6 +400,40 @@ describe.skipIf(!port || port === 5432)('strict agent notification inbox against
     expect((await call(`${base()}/${oldRow!.id}/context`, 'GET', A)).status).toBe(404);
   });
 
+  test('recipient-owned revocation is idempotent, isolated and prevents recovery', async () => {
+    const enrolled = await subscribe(A, 'revoke-consumer');
+    const id = enrolled.body.subscription.id;
+    const path = `${base()}/subscriptions/${id}`;
+    const foreign = await call(path, 'DELETE', B);
+    expect(foreign.status).toBe(404);
+    expect((await call(`${base()}/subscriptions/${randomUUID()}`, 'DELETE', B)).body).toEqual(foreign.body);
+    expect((await call(`${base(w2)}/subscriptions/${id}`, 'DELETE', A)).status).toBe(404);
+    expect((await page(A, enrolled.body.cursor)).status).toBe(200);
+    expect((await call(path, 'DELETE', A)).body).toEqual({ subscription_id: id, revoked: true });
+    expect((await call(path, 'DELETE', A)).status).toBe(200);
+    expect((await page(A, enrolled.body.cursor)).body.code).toBe('subscription_revoked');
+    expect((await subscribe(A, 'revoke-consumer')).body.code).toBe('subscription_revoked');
+    expect((await subscribe(A, 'new-after-revocation')).status).toBe(201);
+  });
+
+  test('revoking the only eligible consumer refuses old notification context', async () => {
+    const actor = secrets.length;
+    secrets.push(new Uint8Array(32).fill(77));
+    npubs.push(nip19.npubEncode(getPublicKey(secrets[actor]!)));
+    actors.push((await db`INSERT INTO flightdeck_pg_actors(npub,kind) VALUES(${npubs[actor]!},'agent') RETURNING id`)[0]!.id);
+    await db`INSERT INTO flightdeck_pg_workspace_memberships(workspace_id,actor_id,role) VALUES(${w1},${actors[actor]!},'member')`;
+    await grant(w1, actors[actor]!, ch1, 'channel.read');
+    const enrolled = await subscribe(actor, 'context-revoke');
+    const message = await post(ch1, 'isolated revocation check', { mentions: [actor] });
+    await drain();
+    const rows = await page(actor, enrolled.body.cursor);
+    const addressed = rows.body.notifications.find((n: any) => n.source?.id === message.message.id);
+    expect(addressed).toBeTruthy();
+    expect((await call(`${base()}/${addressed.id}/context`, 'GET', actor)).status).toBe(200);
+    expect((await call(`${base()}/subscriptions/${enrolled.body.subscription.id}`, 'DELETE', actor)).status).toBe(200);
+    expect((await call(`${base()}/${addressed.id}/context`, 'GET', actor)).status).toBe(404);
+  });
+
   test('legacy consumers keep their saved lookback floor when recovered', async () => {
     const enrolled = await subscribe(A, 'legacy-floor-consumer');
     // Simulate a subscription persisted by the prior release; production rows are never migrated or reset.

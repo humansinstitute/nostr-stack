@@ -292,6 +292,18 @@ export async function createOrRecoverSubscription(sql: Sql, r: Recipient, consum
   };
 }
 
+/** Recipient-owned revocation preserves audit/cursors while retiring an unsafe or abandoned consumer. */
+export async function revokeSubscription(sql: Sql, r: Recipient, subscriptionId: string) {
+  if (!isUuid(subscriptionId)) throw fail(404, 'subscription_not_found', 'Subscription not found');
+  const [row] = await sql<{ id: string }[]>`
+    UPDATE flightdeck_pg_agent_notification_subscriptions
+    SET revoked_at = COALESCE(revoked_at, NOW()), updated_at = NOW()
+    WHERE id = ${subscriptionId} AND workspace_id = ${r.workspaceId} AND recipient_actor_id = ${r.actorId}
+    RETURNING id`;
+  if (!row) throw fail(404, 'subscription_not_found', 'Subscription not found');
+  return { subscription_id: row.id, revoked: true };
+}
+
 async function loadSubscription(sql: Sql, r: Recipient, subscriptionId: string): Promise<SubscriptionRow> {
   if (!isUuid(subscriptionId)) throw fail(400, 'invalid_cursor', 'Cursor is invalid for this request');
   const [row] = await sql<SubscriptionRow[]>`

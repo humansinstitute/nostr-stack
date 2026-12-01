@@ -5,7 +5,7 @@ import { authorizeFlightDeckPgOperation } from '../services/flightdeck-pg-author
 import {
   AGENT_NOTIFICATION_STREAM_MAX_SECONDS, AgentNotificationError, acknowledge, agentNotificationApiEnabled, buildContext,
   clearAccessProfile, createOrRecoverSubscription, isNotificationIdentity, listInboxPage, readAccessProfile, readAttachment,
-  resolveRecipient, setAccessProfile, verifyAgentNotificationRequest, type StrictAuth,
+  resolveRecipient, revokeSubscription, setAccessProfile, verifyAgentNotificationRequest, type StrictAuth,
 } from '../services/agent-notifications';
 
 /**
@@ -43,6 +43,14 @@ agentNotificationsRouter.post(`${BASE}/subscriptions`, async (c) => {
     const recipient = await resolveRecipient(sqlOf(), c.req.param('workspaceId'), auth.userNpub);
     const result = await createOrRecoverSubscription(sqlOf(), recipient, parseJson(rawBody).consumer_id);
     return c.json({ recipient_npub: recipient.npub, ...result }, result.created ? 201 : 200);
+  } catch (error) { return errorResponse(c, error); }
+});
+
+agentNotificationsRouter.delete(`${BASE}/subscriptions/:subscriptionId`, async (c) => {
+  try {
+    const { auth } = await strict(c, 'subscriptions.revoke');
+    const recipient = await resolveRecipient(sqlOf(), c.req.param('workspaceId'), auth.userNpub);
+    return c.json(await revokeSubscription(sqlOf(), recipient, c.req.param('subscriptionId')));
   } catch (error) { return errorResponse(c, error); }
 });
 

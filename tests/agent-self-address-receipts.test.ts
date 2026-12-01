@@ -121,6 +121,10 @@ describe.skipIf(!port || port === 5432)('self-address and work receipts against 
     enableInMemoryStorageForTest();
     setDb(db); clearWsKeyCacheForTests(); app = createApp();
     await classify(A);
+    // Consumers enroll before the source messages whose delivery these tests exercise.
+    await notifications(A);
+    await notifications(B);
+    await notifications(A, w2);
   });
   afterEach(async () => {
     // A stays classified; B is classified only where a test says so.
