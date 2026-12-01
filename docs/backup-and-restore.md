@@ -114,6 +114,40 @@ unexposed storage container against the restored volume only if application-leve
 object tests are required. Cleanup is deliberately manual so a failed rehearsal
 remains inspectable.
 
+## App Data and one-way family activation
+
+The disposable restore command uses `--no-owner --no-acl`. A restored App Data
+database therefore needs its engine ownership and restricted grants restored
+before it can serve requests. Keep the recovered API and all writers stopped.
+On the isolated restored database, using the same reviewed source release:
+
+```sh
+NSTACK_APP_DATA_RECOVERY_URL='<restored-admin-connection>' \
+  bun scripts/app-data-recover.ts \
+  --confirm restore_main --platform-role '<legacy-connection-role>'
+```
+
+This explicit operator command restores the engine and registered compiled
+namespace ownership, installs the standard engine functions/grants, and gives
+the legacy connection only the adapter's documented reads and writer function.
+It preserves rows, receipts, import provenance, bindings and family authority.
+It refuses adopted bindings, unexpected namespace names and unsafe existing
+engine roles; those require a separately reviewed recovery. It does not restore
+login passwords: configure the restricted owner/runtime connections through
+protected runtime settings. Verify capabilities, owner-only reads, denied direct
+runtime writes, an actual new typed and generic write, the typed-family fence,
+and current consumer floors/acks before exposing the recovered service.
+
+Family activation is one-way. After accepting generic writes, recover by
+deploying a retained generic-compatible release against the existing volumes.
+Never deploy a pre-generic release or restore a preactivation snapshot over the
+live database. For a volume move, quiesce all writers and uploads, capture a new
+coherent full backup, restore into new targets, repair engine privileges as
+above, and prove the latest accepted writes and private files survived before
+switching the unchanged public service identity and URL. Retain the original
+volumes until acceptance. If only an older backup survives, lossless recovery
+is not established; report the recovery point and possible loss explicitly.
+
 ## Operations policy
 
 - Suggested RPO: daily for ordinary use; hourly if losing a working day is not
