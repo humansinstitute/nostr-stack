@@ -104,25 +104,25 @@ disabled. A failed download/build exits with the original dependency error; retr
 its named volumes retain generated credentials, service identity, claim and data.
 Setup never runs `down -v`, prunes Docker caches, or adopts other projects' volumes.
 
-MinIO CE's Docker Hub images are no longer available, and the checked Quay releases
-deny anonymous pulls. The setup bundle therefore builds **unmodified official
-sources**, rather than requiring a registry account or substituting another storage
-engine. `docker/Dockerfile.setup-storage` pins the server release
-`RELEASE.2025-10-15T17-29-55Z` (commit `9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a`)
-and client release `RELEASE.2025-08-13T08-35-41Z`
-(commit `7394ce0dd2a80935aded936b09fa12cbb3cb8096`) with archive SHA256 checks.
-The image retains both corresponding source archives and AGPL license notices in
-`/usr/share/nstack-storage/`. Existing MinIO volume layout and bucket privacy are
-retained. Source and build instructions: [server](https://github.com/minio/minio/tree/9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a),
-[client](https://github.com/minio/mc/tree/7394ce0dd2a80935aded936b09fa12cbb3cb8096).
-MinIO CE is now unmaintained; this pinned compatibility build is not a promise of
-ongoing upstream security support.
+Fresh installations use **SeaweedFS 4.55 with NStack's pinned compatibility
+patch**, built from `deploy/seaweedfs/Dockerfile`. The recipe pins the upstream
+image, Go builder, source commit and source archive checksum, and tests the patched
+S3 response headers before building. The launcher verifies image provenance,
+saves a checksummed image artifact under `.runtime/installations/<project>/`,
+and records the immutable image ID. Keep that state with the extracted folder.
+See [storage image provenance](../deploy/seaweedfs/README.md).
 
-A cold setup needs access to Docker Hub (Bun, Postgres, Go and Alpine), GitHub source
-archives, the Go module proxy/checksum service, and the locked Bun package registry.
-The first storage compile can take several minutes and more memory than subsequent
-starts. Go and build tools run inside Docker; no extra host tools or manual pulls
-are required. Network or registry failures are reported as failures, never success.
+A cold setup needs access to Docker registries, GitHub source archives, the Go
+module proxy/checksum service and the locked Bun package registry. The first
+storage compile can take several minutes and needs additional Docker memory and
+disk beyond the running services (SeaweedFS alone is limited to 2 GiB/two CPUs).
+Go and build tools run inside Docker. Network, registry and resource failures are
+reported as failures; retry setup with the same project name after fixing them.
+
+Existing MinIO installations retain their provider and volume layout; this release
+does not migrate their data. Fresh SeaweedFS acceptance does not establish legacy
+MinIO upgrade acceptance. Keep old archives and protected backups. Do not force a
+provider override or remove volumes to turn an old installation into a fresh one.
 
 ## Recover after closing Terminal (rc.6 and later)
 

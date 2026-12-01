@@ -1,18 +1,30 @@
 # Start a fresh NStack
 
-This additive bundle leaves existing production deployments unchanged. Docker
-Compose is the only host prerequisite. Keep the project name stable: it determines
-which persistent bootstrap, database and storage volumes are used.
+Use the [experimental launcher release](https://github.com/humansinstitute/nostr-stack/releases/tag/nstack-setup-v0.1.0-rc.7)
+for a fresh installation. Follow [checksum and extraction instructions](nstack-launcher.md), then run:
 
 ```sh
-docker compose -p nstack -f docker-compose.setup.yml up -d --build
+./nstack verify
+./nstack setup my-installation
+./nstack recovery my-installation
 ```
 
-Open <http://127.0.0.1:3101/ui>. Retrieve the one-time code **locally**:
+Docker Desktop on macOS Apple Silicon, or Docker Engine with a recent Compose v2
+plugin on Linux arm64 (glibc), must already be running. The packaged runtime needs
+no host Bun, Node or Git. A Nostr signer is needed to claim administration.
+Allow several minutes for the first build, working network access and substantial
+Docker disk space. SeaweedFS has a 2 GiB memory limit and a two-CPU limit; the Go
+source build needs additional memory and disk. A small Docker allocation may fail
+or take much longer. Registry/network errors are reported; retry the same name.
 
-```sh
-docker compose -p nstack -f docker-compose.setup.yml exec tower bun -e "const s=await Bun.file('/run/nstack/bootstrap.json').json(); console.log(s.claim_code)"
-```
+Open the local URL printed by setup (normally <http://127.0.0.1:3101/ui>).
+Recovery reports the actual URL and private `nstack-my-installation-setup.txt` file,
+which contains the unused one-time code. Keep the extracted folder in place.
+
+The launcher selects the SeaweedFS Compose profile, builds the pinned patched
+storage image and records its immutable image ID. **Do not use a bare Compose
+`up --build` command**: it does not select or build the storage profile. The
+launcher is the supported beginner path.
 
 Enter it in the setup screen, connect your Nostr signer, and confirm that identity
 as installation administrator. The signed claim is atomic and cannot be repeated.
@@ -36,7 +48,7 @@ restart. Interrupted operations roll back; **Retry recovery** handles a transien
 rollback failure. Explicit env settings are locked. Generated credential overrides
 are rejected: use the existing env deployment until an explicit adoption is reviewed.
 
-MinIO remains private. Same-origin authenticated NStack upload/content routes carry
+SeaweedFS remains private. Same-origin authenticated NStack upload/content routes carry
 file bytes; no public storage admin endpoint is required. Workspace administrators
 can display a signed app-independent QR from a typed workspace card. A configured
 HTTPS/FIPS route is required for QR generation; local HTTP alone is not published.
@@ -57,7 +69,7 @@ stable and do not attach this bundle to existing deployment volumes.
 
 ## Host transport helper
 
-The Docker-only command always starts local administration. For automatic host
+The launcher starts local administration. For automatic host
 FIPS discovery, UI-driven installation through normal OS authorization, and
 service route supervision, use the [self-contained host launcher](nstack-launcher.md)
 with `./nstack setup <project>`. It includes a verified Bun runtime and clean
@@ -79,7 +91,7 @@ requirements. Current host validation covers macOS reuse, not a fresh Linux host
 
 The normal UI populates daemon identity/address from validated public host status.
 Advanced values remain inspectable. Each enabled user-facing module gets its own
-FIPS service port and root route; internal graph/Postgres/MinIO administration
+FIPS service port and root route; internal graph/Postgres/SeaweedFS administration
 stays private. FIPS and HTTPS metadata are independent. Same-host ingress/protocol
 checks do not prove reachability from another device. See the
 [packaged shell contract](nstack-shell.md) for FIPS-only administration UI.
@@ -107,3 +119,13 @@ with that data. Explicit `--purge` permanently deletes verified exclusive volume
 data, credentials, identity and matching private recovery files. No default name
 is accepted. The same name across archives and clones is **one installation**,
 not separate versions. See [removal details and examples](nstack-launcher.md#remove-an-old-test-installation).
+
+## Existing installations
+
+This preview is qualified for fresh SeaweedFS installations. It is not an
+automatic MinIO-to-SeaweedFS upgrade. The launcher detects existing durable
+provider state and keeps legacy MinIO projects on MinIO; it refuses conflicting
+provider overrides. Never attach fresh volumes to an existing production project,
+rename a project to adopt data, or delete volumes to force a provider change.
+Keep the old archive and protected backups for recovery. A storage migration needs
+its separately reviewed migration procedure and validation.

@@ -16,7 +16,7 @@ and application-specific interfaces belong to clients.
 
 ## Runtime notes
 
-The portable Docker bundle provides NStack, Postgres, MinIO, a persistent Nostr
+The portable Docker bundle provides NStack, Postgres, SeaweedFS, a persistent Nostr
 relay and a full Blossom server. GRasp is the Git/review component, with a
 separate private lifecycle in `docker-compose.grasp.yml`. It authenticates
 members with NIP-42 and repository-scoped NIP-98; NStack publishes explicit
@@ -45,6 +45,13 @@ groups, record sync, storage, service discovery, and connection/bootstrap packag
 [NBrowser workspace backup v1](docs/contract/nbrowser-workspace-backup-v1.md)
 defines the selected-workspace private ciphertext and per-user recovery-pointer
 contract for NBrowser, including owner-managed namespace registration.
+
+## Experimental release for friends
+
+Download [NStack preview rc.7](https://github.com/humansinstitute/nostr-stack/releases/tag/nstack-setup-v0.1.0-rc.7)
+and follow the [launcher instructions](docs/nstack-launcher.md). This unsigned
+experimental prerelease supports macOS Apple Silicon and Linux arm64 (glibc).
+Use a fresh installation name and disposable data while experimenting.
 
 ## Progressive new installation
 
