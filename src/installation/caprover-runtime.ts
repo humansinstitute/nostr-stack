@@ -11,7 +11,7 @@ export async function caproverIdentity(directory: string) {
   await writeOnce(join(directory, 'identity.json'), JSON.stringify({ version: 1, nsec: nip19.nsecEncode(secret) }));
   const saved = JSON.parse(await readFile(join(directory, 'identity.json'), 'utf8'));
   if (saved.version !== 1 || typeof saved.nsec !== 'string') throw new Error('Invalid persisted identity; refusing regeneration');
-  const decoded = nip19.decode(saved.nsec);
+  const decoded = nip19.decode(saved.nsec as string);
   if (decoded.type !== 'nsec') throw new Error('Invalid persisted identity; refusing regeneration');
   const pubkey = getPublicKey(decoded.data);
   return { nsec: saved.nsec as string, pubkey, npub: nip19.npubEncode(pubkey) };
@@ -30,7 +30,21 @@ async function command(args: string[]) {
   }
 }
 
+export function caproverMaintenanceResponse(nonce: string, path: string) {
+  if (!/^[A-Za-z0-9_-]{16,128}$/.test(nonce)) throw new Error('Explicit maintenance nonce required');
+  return Response.json(path === '/health'
+    ? { status: 'maintenance', maintenance_hold: true, nonce }
+    : { status: 'maintenance', maintenance_hold: true }, { status: 503 });
+}
+
 export async function startCaproverApi() {
+  // A fixed offline backup barrier. Do not initialize identity, database, storage or background runners.
+  if (process.env.NSTACK_MAINTENANCE_HOLD === 'true') {
+    const nonce = process.env.NSTACK_MAINTENANCE_NONCE || '';
+    caproverMaintenanceResponse(nonce, '/health');
+    return Bun.serve({ port: Number(process.env.PORT || 3100),
+      fetch: request => caproverMaintenanceResponse(nonce, new URL(request.url).pathname) });
+  }
   if (process.env.SUPERBASED_SERVICE_NSEC) throw new Error('Fresh runtime refuses an externally supplied service identity');
   if (!process.env.ADMIN_NPUB || !process.env.FD_PG_CREATOR_NPUB
     || process.env.ADMIN_NPUB !== process.env.FD_PG_CREATOR_NPUB) {
@@ -63,6 +77,11 @@ export async function startCaproverApi() {
   if (prior === null) {
     await command(['bun', 'run', 'src/scripts/setup-flightdeck-pg-workspace.ts']);
     await writeOnce(marker, expected);
+  }
+  if (process.env.NSTACK_FRESH_APP_DATA === 'true') {
+    await command(['bun', 'run', 'src/installation/caprover-app-data-setup.ts']);
+    const { loadCaproverAppData, caproverPlatformUrl } = await import('./caprover-app-data-setup');
+    Object.assign(process.env, await loadCaproverAppData('/run/nstack', caproverPlatformUrl()));
   }
   // index sees the provided in-process identity and never writes /app/.env.
   await command(['bun', 'run', 'src/index.ts']);

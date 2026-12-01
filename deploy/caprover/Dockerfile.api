@@ -9,4 +9,5 @@ ARG TOWER_BUILD_TIME
 ENV TOWER_GIT_COMMIT=${TOWER_GIT_COMMIT} TOWER_GIT_BRANCH=${TOWER_GIT_BRANCH} TOWER_BUILD_TIME=${TOWER_BUILD_TIME}
 ENV NODE_ENV=production PORT=3100
 EXPOSE 3100
-CMD ["bun", "src/installation/caprover-runtime.ts"]
+ENTRYPOINT ["sh", "/app/deploy/caprover/api-entrypoint.sh"]
+CMD []
