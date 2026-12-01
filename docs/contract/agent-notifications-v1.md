@@ -38,7 +38,7 @@ All routes are under `/api/v4/flightdeck-pg/workspaces/{ws}/agent-notifications`
 
 | Route | Purpose |
 |---|---|
-| `POST /subscriptions {consumer_id}` | Create or recover (idempotent per workspace, recipient and consumer). Tower fixes `floor_at = now − 24h` at creation. Recovery returns a cursor at `acked_through_seq`. If retention removed rows after that, it also returns `gap`. |
+| `POST /subscriptions {consumer_id}` | Create or recover (idempotent per workspace, recipient and consumer). New consumers start at `floor_at = now`, excluding prior or copied instructions. Recovery preserves the original floor, including existing legacy lookback floors, and returns a cursor at `acked_through_seq`. If retention removed rows after that, it also returns `gap`. |
 | `GET /?cursor&limit≤100` | Page of envelopes and tombstones. |
 | `GET /stream?cursor` | SSE, using the same service function as polling. Frames: `ready`, `page` (identical to the poll response), `session_expired` (at most 10 min; reconnect with a fresh signature), `error` (terminal, then close). |
 | `GET /{id}/context` | Bounded, revalidated context. |
@@ -105,7 +105,7 @@ An old inbox id therefore never hydrates content the recipient is no longer addr
 - **Floor:** `source_created_at >= floor_at` is applied on every selection. Scanned rows below the floor still advance the cursor. Cursor 0, forged cursors, other subscriptions' cursors and other workspaces' cursors cannot widen the window (`400 invalid_cursor`). Context for a pre-floor id is a 404.
 - **Delivery:** at least once. Consumers dedupe by notification id. `acked_through_seq` is contiguous.
 - **Retention:** rows are kept for 7 days. Only the contiguous seq prefix of expired rows is removed per recipient, so a late-committed lower seq is never skipped. A cursor below the retention floor gets `409 cursor_gap` with `recovery_cursor`. There is never a silent reset.
-- **First activation:** a one-shot backfill enqueues the previous 24 hours of addressing-bearing outbox events (idempotent). `CREATE TRIGGER` locking leaves no boundary hole.
+- **First activation:** a one-shot backfill enqueues the previous 24 hours of addressing-bearing outbox events (idempotent). `CREATE TRIGGER` locking leaves no boundary hole. This does not widen a newly created consumer's floor: pre-enrollment rows remain ineligible. Existing consumers retain their original recovery window.
 
 ## Revocation linearization
 

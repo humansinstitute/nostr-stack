@@ -70,7 +70,7 @@ export const agentNotificationSchemas = {
       recipient_npub: { type: 'string' }, created: { type: 'boolean' },
       subscription: {
         type: 'object', properties: {
-          id: uuid, consumer_id: { type: 'string' }, floor_at: { type: 'string', format: 'date-time', description: 'Fixed by NStack at creation: now - 24h' },
+          id: uuid, consumer_id: { type: 'string' }, floor_at: { type: 'string', format: 'date-time', description: 'Fixed by NStack at first creation: now. Existing consumers retain their original floor.' },
           policy_version: { type: 'integer' }, acked_through_seq: { type: 'integer' }, created_at: { type: 'string', format: 'date-time' },
         },
       },
@@ -101,7 +101,7 @@ const BASE = '/api/v4/flightdeck-pg/workspaces/{workspaceId}/agent-notifications
 export const agentNotificationPaths = {
   [`${BASE}/subscriptions`]: {
     post: op('Create or recover an agent notification subscription', {
-      description: 'Idempotent per (workspace, verified recipient, consumer_id). NStack fixes floor_at = now - 24h at first creation; the caller cannot widen it.',
+      description: 'Idempotent per (workspace, verified recipient, consumer_id). New consumers start at now so copied or prior work cannot dispatch. Recovery preserves the original floor (including legacy lookback floors) and acknowledged cursor; the caller cannot widen it.',
       requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['consumer_id'], properties: { consumer_id: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$' } } } } } },
       responses: { '200': json(ref('AgentNotificationSubscription'), 'Recovered'), '201': json(ref('AgentNotificationSubscription'), 'Created'), ...authErrors },
     }),

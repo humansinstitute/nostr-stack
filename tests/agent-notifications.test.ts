@@ -129,6 +129,12 @@ describe.skipIf(!port || port === 5432)('strict agent notification inbox against
     await db`INSERT INTO flightdeck_pg_permission_grants(workspace_id,principal_type,principal_actor_id,resource_type,permission) VALUES(${w1},'actor',${actors[H]!},'workspace','workspace.manage')`;
     await db`INSERT INTO flightdeck_pg_permission_grants(workspace_id,principal_type,principal_actor_id,resource_type,permission) VALUES(${w1},'actor',${actors[H]!},'workspace','event_subscription.manage')`;
     setDb(db); clearWsKeyCacheForTests?.(); invalidateCeilingCache(); app = createApp();
+    // Establish consumers before the work they receive. Recovery tests reuse these exact identities.
+    for (const consumer of [`consumer-${A}`, 'relation-consumer', 'branch-consumer', 'ack-consumer', 'gone-consumer', 'revoked-consumer']) {
+      expect((await subscribe(A, consumer)).status).toBe(201);
+    }
+    expect((await subscribe(B)).status).toBe(201);
+    expect((await subscribe(A, 'w2-consumer', w2)).status).toBe(201);
   });
   afterAll(async () => {
     await db?.end();
@@ -373,21 +379,36 @@ describe.skipIf(!port || port === 5432)('strict agent notification inbox against
   });
 
   // --------------------------------------------------------------------------------------------------- floor
-  test('fixed 24h floor on every selection; scanned old rows still advance the cursor; no cursor-zero replay', async () => {
+  test('fresh enrollment excludes prior work; reconnect preserves floor and recovers new work', async () => {
     await post(ch1, '@Bot1 old work', { mentions: [A] });
     await post(ch1, '@Bot1 recent work', { mentions: [A] });
     await drain();
     const [oldRow] = await db`SELECT id FROM flightdeck_pg_agent_notifications WHERE recipient_actor_id = ${actors[A]!} ORDER BY seq DESC OFFSET 1 LIMIT 1`;
     await db`UPDATE flightdeck_pg_agent_notifications SET source_created_at = NOW() - INTERVAL '25 hours' WHERE id = ${oldRow!.id}`;
     const fresh = await all(A, 'fresh-consumer');
+    expect(fresh.notifications).toEqual([]);
     expect(fresh.notifications.map((n: any) => n.id)).not.toContain(oldRow!.id);
     expect(fresh.has_more).toBe(false);
+    const newWork = await post(ch1, '@Bot1 new work after enrollment', { mentions: [A] });
+    await drain();
     const again = await subscribe(A, 'fresh-consumer');
     expect(again.status).toBe(200);
     expect(again.body.subscription.floor_at).toBe(fresh.sub.subscription.floor_at);
+    expect((await page(A, again.body.cursor)).body.notifications.map((n: any) => n.source?.id)).toEqual([newWork.message.id]);
     expect((await page(A, again.body.cursor)).body.notifications.map((n: any) => n.id)).not.toContain(oldRow!.id);
     await db`UPDATE flightdeck_pg_agent_notifications SET source_created_at = NOW() - INTERVAL '30 days' WHERE id = ${oldRow!.id}`;
     expect((await call(`${base()}/${oldRow!.id}/context`, 'GET', A)).status).toBe(404);
+  });
+
+  test('legacy consumers keep their saved lookback floor when recovered', async () => {
+    const enrolled = await subscribe(A, 'legacy-floor-consumer');
+    // Simulate a subscription persisted by the prior release; production rows are never migrated or reset.
+    const [legacy] = await db`UPDATE flightdeck_pg_agent_notification_subscriptions
+      SET floor_at = NOW() - INTERVAL '24 hours' WHERE id = ${enrolled.body.subscription.id} RETURNING floor_at`;
+    const recovered = await all(A, 'legacy-floor-consumer');
+    expect(recovered.sub.created).toBe(false);
+    expect(recovered.sub.subscription.floor_at).toBe(new Date(legacy!.floor_at).toISOString());
+    expect(recovered.notifications.some((n: any) => n.source?.id === mentionMessageId)).toBe(true);
   });
 
   test('late source commit: intake is claimed regardless of outbox row_version commit order', async () => {

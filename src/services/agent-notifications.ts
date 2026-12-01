@@ -20,7 +20,6 @@ import { getStorageObjectContent } from './storage';
 
 export const AGENT_NOTIFICATION_POLICY_VERSION = 1;
 export const AGENT_NOTIFICATION_CAPABILITY = 'agent_notifications.v1';
-export const AGENT_NOTIFICATION_FLOOR_SECONDS = 24 * 3600;
 export const AGENT_NOTIFICATION_PAGE_MAX = 100;
 export const AGENT_NOTIFICATION_STREAM_MAX_SECONDS = 600;
 const STRICT_MAX_AGE_SECONDS = 60;
@@ -272,12 +271,12 @@ async function retentionFloor(sql: Sql, r: Recipient) {
   return row ? Number(row.f) : 0;
 }
 
-/** Idempotent create/recover. The 24h floor is fixed by Tower at first creation; the caller cannot choose it. */
+/** New consumers start with fresh work. Recovery preserves the original floor and acknowledged position. */
 export async function createOrRecoverSubscription(sql: Sql, r: Recipient, consumerId: unknown) {
   if (typeof consumerId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(consumerId)) throw fail(400, 'validation_error', 'consumer_id must be 1-128 chars of [A-Za-z0-9_.:-]');
   const [row] = await sql<(SubscriptionRow & { inserted: boolean })[]>`
     INSERT INTO flightdeck_pg_agent_notification_subscriptions (workspace_id, recipient_actor_id, consumer_id, floor_at, policy_version)
-    VALUES (${r.workspaceId}, ${r.actorId}, ${consumerId}, NOW() - make_interval(secs => ${AGENT_NOTIFICATION_FLOOR_SECONDS}), ${AGENT_NOTIFICATION_POLICY_VERSION})
+    VALUES (${r.workspaceId}, ${r.actorId}, ${consumerId}, NOW(), ${AGENT_NOTIFICATION_POLICY_VERSION})
     ON CONFLICT (workspace_id, recipient_actor_id, consumer_id) DO UPDATE SET updated_at = NOW()
     RETURNING id, consumer_id, floor_at, policy_version, acked_through_seq, revoked_at, created_at, (xmax = 0) AS inserted`;
   if (row!.revoked_at) throw fail(403, 'subscription_revoked', 'This subscription was revoked');
