@@ -1,0 +1,12 @@
+FROM oven/bun:1.4.4 AS bun
+FROM postgres:16-bookworm
+COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
+WORKDIR /app
+COPY package.json bun.lock ./
+RUN bun install --frozen-lockfile --production
+COPY src ./src
+COPY scripts/app-data-install.ts scripts/app-data-recover.ts ./scripts/
+RUN mkdir -p /run/nstack /run/target-identity && chown 1000:1000 /run/nstack /run/target-identity && chmod 700 /run/nstack /run/target-identity
+USER 1000:1000
+ENTRYPOINT ["bun", "src/installation/caprover-recovery.ts"]
+CMD []
