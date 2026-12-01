@@ -1,0 +1,12 @@
+FROM oven/bun:1.4.4
+WORKDIR /app
+COPY package.json bun.lock ./
+RUN bun install --frozen-lockfile --production
+COPY . .
+ARG TOWER_GIT_COMMIT
+ARG TOWER_GIT_BRANCH
+ARG TOWER_BUILD_TIME
+ENV TOWER_GIT_COMMIT=${TOWER_GIT_COMMIT} TOWER_GIT_BRANCH=${TOWER_GIT_BRANCH} TOWER_BUILD_TIME=${TOWER_BUILD_TIME}
+ENV NODE_ENV=production PORT=3100
+EXPOSE 3100
+CMD ["bun", "src/installation/caprover-runtime.ts"]
