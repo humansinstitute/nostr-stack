@@ -1,7 +1,7 @@
 import { inlineContentDisposition } from '../content-disposition';
 import { Hono } from 'hono';
 import { config } from '../config';
-import { requireNip98AuthResolved } from '../auth';
+import { getEffectiveRequestUrl, requireNip98AuthResolved } from '../auth';
 import { getInsufficientCreditsBlock } from '../services/billing';
 import { hostingWriteBlock } from '../services/hosting-billing';
 import {
@@ -35,7 +35,7 @@ storageRouter.post('/prepare', async (c) => {
 
   try {
     const row = await prepareStorageObject(body, authNpub);
-    const origin = new URL(c.req.url).origin;
+    const origin = getEffectiveRequestUrl(c.req.raw).origin;
     const uploadUrl = await getStorageUploadUrl(row.id);
     const downloadUrl = await getStorageDownloadUrl(row.id);
     return c.json({
@@ -70,7 +70,7 @@ storageRouter.get('/:objectId', async (c) => {
   // Check if public first
   const obj = await getStorageObject(objectId);
   if (obj?.is_public) {
-    const origin = new URL(c.req.url).origin;
+    const origin = getEffectiveRequestUrl(c.req.raw).origin;
     const downloadUrl = obj.completed_at ? await getStorageDownloadUrl(obj.id) : null;
     return c.json({
       ...(await storageBlossomMetadata(obj, origin)),
@@ -98,10 +98,10 @@ storageRouter.get('/:objectId', async (c) => {
   const row = await resolveReadablePrivateStorageObject(objectId, authNpub);
   if (!row) return c.json({ error: 'storage object not found or not readable by this npub' }, 404);
 
-  const origin = new URL(c.req.url).origin;
+  const origin = getEffectiveRequestUrl(c.req.raw).origin;
   const downloadUrl = row.completed_at ? await getStorageDownloadUrl(row.id) : null;
   return c.json({
-    ...(await storageBlossomMetadata(row, new URL(c.req.url).origin)),
+    ...(await storageBlossomMetadata(row, getEffectiveRequestUrl(c.req.raw).origin)),
     object_id: row.id,
     owner_npub: row.owner_npub,
     owner_group_id: row.owner_group_id,
@@ -129,7 +129,7 @@ storageRouter.post('/:objectId/upload-url', async (c) => {
   if (!row || !await resolveReadablePrivateStorageObject(objectId, auth.userNpub)) {
     return c.json({ error: 'storage object not found or not writable by this npub' }, 404);
   }
-  const origin = new URL(c.req.url).origin;
+  const origin = getEffectiveRequestUrl(c.req.raw).origin;
   let uploadUrl: string | null = null;
   if (!row.completed_at) {
     const block = row.pg_workspace_id ? await hostingWriteBlock(row.pg_workspace_id) : null;
@@ -170,7 +170,7 @@ storageRouter.put('/:objectId', async (c) => {
   if (!row) return c.json({ error: 'storage object not found or not writable by this npub' }, 404);
 
   return c.json({
-    ...(await storageBlossomMetadata(row, new URL(c.req.url).origin)),
+    ...(await storageBlossomMetadata(row, getEffectiveRequestUrl(c.req.raw).origin)),
     object_id: row.id,
     size_bytes: buffer.byteLength,
     content_type: row.content_type,
@@ -195,7 +195,7 @@ storageRouter.post('/:objectId/complete', async (c) => {
   if (!row) return c.json({ error: 'storage object not found or not writable by this npub' }, 404);
 
   return c.json({
-    ...(await storageBlossomMetadata(row, new URL(c.req.url).origin)),
+    ...(await storageBlossomMetadata(row, getEffectiveRequestUrl(c.req.raw).origin)),
     object_id: row.id,
     owner_npub: row.owner_npub,
     owner_group_id: row.owner_group_id,
@@ -204,7 +204,7 @@ storageRouter.post('/:objectId/complete', async (c) => {
     file_name: row.file_name,
     content_type: row.content_type,
     size_bytes: row.size_bytes,
-    content_url: `${new URL(c.req.url).origin}/api/v4/storage/${row.id}/content`,
+    content_url: `${getEffectiveRequestUrl(c.req.raw).origin}/api/v4/storage/${row.id}/content`,
     completed_at: row.completed_at instanceof Date ? row.completed_at.toISOString() : row.completed_at,
   });
 });
@@ -216,7 +216,7 @@ storageRouter.get('/:objectId/download-url', async (c) => {
   // Check if public first
   const obj = await getStorageObject(objectId);
   if (obj?.is_public) {
-    const origin = new URL(c.req.url).origin;
+    const origin = getEffectiveRequestUrl(c.req.raw).origin;
     return c.json({
       ...(await storageBlossomMetadata(obj, origin)),
       object_id: obj.id,
@@ -232,9 +232,9 @@ storageRouter.get('/:objectId/download-url', async (c) => {
   const row = await resolveReadablePrivateStorageObject(objectId, authNpub);
   if (!row) return c.json({ error: 'storage object not found or not readable by this npub' }, 404);
 
-  const origin = new URL(c.req.url).origin;
+  const origin = getEffectiveRequestUrl(c.req.raw).origin;
   return c.json({
-    ...(await storageBlossomMetadata(row, new URL(c.req.url).origin)),
+    ...(await storageBlossomMetadata(row, getEffectiveRequestUrl(c.req.raw).origin)),
     object_id: row.id,
     content_url: `${origin}/api/v4/storage/${row.id}/content`,
     download_url: (await getStorageDownloadUrl(row.id)) || `${origin}/api/v4/storage/${row.id}/content`,

@@ -1840,7 +1840,7 @@ flightDeckPgRouter.get('/workspaces', async (c) => {
   if (auth instanceof Response) return auth;
 
   const appNpub = optionalAppNpubFromRequest(c);
-  const towerBaseUrl = new URL(c.req.url).origin;
+  const towerBaseUrl = getEffectiveRequestUrl(c.req.raw).origin;
   const workspaces = await listFlightDeckPgWorkspacesForActor({
     actorNpub: auth.userNpub,
     appNpub,
@@ -2043,7 +2043,7 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/apps/:appNpub/storage/prepare'
     const row = await prepareAppStorageObject({ workspaceId: context.workspace.id,
       workspaceOwnerNpub: context.workspace.workspace_owner_npub, appNpub, actorId: context.actor.id,
       actorNpub: auth.userNpub, body });
-    const origin = new URL(c.req.url).origin;
+    const origin = getEffectiveRequestUrl(c.req.raw).origin;
     const uploadUrl = await getStorageUploadUrl(row.id);
     const downloadUrl = await getStorageDownloadUrl(row.id);
     return c.json({
@@ -2119,7 +2119,7 @@ flightDeckPgRouter.get('/workspaces/:workspaceId/descriptor', async (c) => {
   if (!decision.allowed) return authorizationError(c, decision, identity, 'workspace.read');
 
   return c.json(serializeFlightDeckPgWorkspaceDescriptor(context.workspace, {
-    towerBaseUrl: new URL(c.req.url).origin,
+    towerBaseUrl: getEffectiveRequestUrl(c.req.raw).origin,
   }));
 });
 
@@ -2224,7 +2224,7 @@ flightDeckPgRouter.patch('/workspaces/:workspaceId', async (c) => {
   return c.json({
     identity: buildFlightDeckPgIdentity(workspace, workspace.app_npub),
     workspace: serializeFlightDeckPgWorkspaceDescriptor(workspace, {
-      towerBaseUrl: new URL(c.req.url).origin,
+      towerBaseUrl: getEffectiveRequestUrl(c.req.raw).origin,
     }),
     name: workspace.name,
     description: workspace.description ?? '',
@@ -2690,7 +2690,7 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/storage/prepare', async (c) =>
       access_group_ids: [],
       is_public: body.is_public === true && isWorkspaceProfileAvatar,
     }, auth.userNpub, { workspaceId: context.workspace.id });
-    const origin = new URL(c.req.url).origin;
+    const origin = getEffectiveRequestUrl(c.req.raw).origin;
     const uploadUrl = await getStorageUploadUrl(row.id);
     const downloadUrl = await getStorageDownloadUrl(row.id);
     return c.json({

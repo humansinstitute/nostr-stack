@@ -53,9 +53,9 @@ function sha256Hex(input: string | Uint8Array): string {
   return createHash('sha256').update(input).digest('hex');
 }
 
-function authHeader(path: string, method: string, secret: Uint8Array, body?: unknown) {
+function authHeader(path: string, method: string, secret: Uint8Array, body?: unknown, origin = 'http://localhost') {
   const tags = [
-    ['u', `http://localhost${path}`],
+    ['u', `${origin}${path}`],
     ['method', method.toUpperCase()],
   ];
   if (body !== undefined) {
@@ -396,6 +396,47 @@ afterAll(async () => {
 });
 
 describe('Flight Deck PG API routes', () => {
+  test('workspace locators advertise forwarded HTTPS with canonical public URL authentication', async () => {
+    const { workspaceId } = await seedWorkspace(`forwarded-origin-${randomUUID()}`);
+    const origin = 'https://fresh-nstack.example';
+    const root = `/api/v4/flightdeck-pg/workspaces/${workspaceId}`;
+    async function forwarded(path: string, method = 'GET', body?: unknown, signedOrigin = origin) {
+      const res = await app.request(`http://internal:3100${path}`, {
+        method,
+        headers: {
+          'x-forwarded-proto': 'https',
+          'x-forwarded-host': 'fresh-nstack.example',
+          ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+          Authorization: authHeader(path, method, ownerSecret, body, signedOrigin),
+        },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      return { res, json: await res.json() };
+    }
+    const list = await forwarded('/api/v4/flightdeck-pg/workspaces');
+    expect(list.res.status).toBe(200);
+    expect(list.json.workspaces.find((w: any) => w.workspace_id === workspaceId || w.identity?.workspace_id === workspaceId)?.tower_base_url).toBe(origin);
+    const descriptor = await forwarded(`${root}/descriptor`);
+    expect(descriptor.res.status).toBe(200);
+    expect(descriptor.json.tower_base_url).toBe(origin);
+    const profile = await forwarded(root, 'PATCH', { name: 'Forwarded HTTPS workspace' });
+    expect(profile.res.status).toBe(200);
+    expect(profile.json.workspace.tower_base_url).toBe(origin);
+    const prepared = await forwarded(`${root}/storage/prepare`, 'POST', {
+      file_name: 'forwarded.txt', content_type: 'text/plain', size_bytes: 4,
+    });
+    expect(prepared.res.status).toBe(201);
+    const objectPath = `/api/v4/storage/${prepared.json.object_id}`;
+    for (const field of ['complete_url', 'content_url']) {
+      expect(prepared.json[field]).toStartWith(origin + '/');
+    }
+    const metadata = await forwarded(objectPath);
+    expect(metadata.res.status).toBe(200);
+    expect(metadata.json.content_url).toBe(`${origin}${objectPath}/content`);
+    const mismatched = await forwarded(`${root}/descriptor`, 'GET', undefined, 'http://internal:3100');
+    expect(mismatched.res.status).toBe(401);
+  });
+
   test('atomic person enrollment creates member/default group, preserves duplicate attribution and publishes safe invalidation', async () => {
     const { workspaceId, ownerId, groupId } = await seedWorkspace(`enroll-${randomUUID()}`);
     const path = `/api/v4/flightdeck-pg/workspaces/${workspaceId}/groups/${groupId}/members`;
