@@ -1,3 +1,4 @@
+import { descriptorDigest, type Selection } from '../source-snapshots/descriptor';
 import { nativeDigest, nativeIdentifier } from '../services/app-db-native';
 import { AppDbError } from '../services/app-db';
 import Ajv from 'ajv';
@@ -9,7 +10,7 @@ export function fields(value: any, keys: string[]) {
 }
 export type Column = {type:'uuid'|'text'|'int'|'bigint'|'bool'|'timestamptz'|'json';nullable?:boolean;default?:any;max_len?:number;enum?:string[];max_bytes?:number;schema?:any;immutable?:boolean;monotonic?:'increase'|'decrease';transitions?:Record<string,string[]>;initial?:string[];server?:'now'|'counter'};
 export type Table = {profile:'MR'|'IH';key_scope?:'global'|'actor';columns:Record<string,Column>;indexes:string[][];unique?:string[][];foreign_keys?:{columns:string[];table:string;references:string[];on_delete:'restrict'}[];policy:{mode:'owner_only'|'container'|'owner_or_grant';owner_column?:string;delegation?:string;grants?:{table:string;grantee_column:string;read_column?:string;write_column?:string};read?:string;insert?:string;update_own?:string;update_any?:string;delete_own?:string;delete_any?:string}};
-export type Manifest = {legacy_read_version?:number;version:number;app_slug:string;verbs:Record<string,string>;tables:Record<string,Table>};
+export type Manifest = {source_providers?:Record<string,Selection>;legacy_read_version?:number;version:number;app_slug:string;verbs:Record<string,string>;tables:Record<string,Table>};
 /** Existing channel-anchored registered permissions an app verb may alias, by class. Grant-management
  * (channel.manage/grant/grants.*) and every workspace/scope-anchored permission are deliberately absent. */
 export const readAliases=['channel.read','task.read','doc.read','file.read','audio_note.read'];
@@ -26,7 +27,15 @@ function schema(s:any, depth=0) {
   try {new Ajv({strict:true}).compile(s);} catch {fail('bad_json_schema');}
 }
 export function validateManifest(m:any): asserts m is Manifest {
-  fields(m,['version','app_slug','verbs','tables','legacy_read_version']);
+  fields(m,['version','app_slug','verbs','tables','legacy_read_version','source_providers']);
+  if(m.source_providers!==undefined) {
+    fields(m.source_providers,Object.keys(m.source_providers??{}));
+    if(Object.keys(m.source_providers).length>32) fail('source_provider_limit');
+    for(const [name,selection] of Object.entries(m.source_providers) as [string,Selection][]) {
+      ident(name); fields(selection,['provider_id','provider_version','checksum']);
+      if(!/^[a-z][a-z0-9-]{0,63}$/.test(selection.provider_id)||!Number.isSafeInteger(selection.provider_version)||selection.provider_version<1||!/^[a-f0-9]{64}$/.test(selection.checksum)) fail('bad_source_provider');
+    }
+  }
   if(m.legacy_read_version !== undefined && (!Number.isSafeInteger(m.legacy_read_version) || m.legacy_read_version < 1 || m.legacy_read_version >= m.version)) fail('bad_read_profile');
   if(!Number.isSafeInteger(m.version)||m.version<1||!/^[a-z][a-z0-9_]{0,31}$/.test(m.app_slug)) fail('bad_manifest');
   fields(m.verbs,Object.keys(m.verbs??{}));
@@ -111,6 +120,7 @@ export function value(d:Column,v:any) {
 }
 export function additive(old:Manifest|undefined,m:Manifest) {
   if(!old) return;
+  for(const [name,selection] of Object.entries(old.source_providers??{})) if(descriptorDigest(selection)!==descriptorDigest(m.source_providers?.[name]??null)) fail('non_additive',409);
   if(old.app_slug!==m.app_slug) fail('non_additive',409);
   for(const [v,a] of Object.entries(old.verbs)) if(m.verbs[v]!==a) fail('non_additive',409);
   for(const [n,t] of Object.entries(old.tables)) {

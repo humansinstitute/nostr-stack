@@ -1,3 +1,5 @@
+export type { Selection as SourceSnapshotProviderSelection } from './source-snapshots/descriptor';
+export type { Page as SourceSnapshotPage, SnapshotRow as SourceSnapshotRevisionRow } from './source-snapshots/engine';
 export type { Manifest as AppDataManifest, Table as AppDataTable, Column as AppDataColumn } from './app-data/manifest';
 export type { CollectionRef as ManagedStorageCollectionRef, CollectionMetadata as ManagedStorageCollectionMetadata } from './managed-storage/collections-contract';
 // ---- Space learning API ----

@@ -123,7 +123,7 @@ export function createApp(options: CreateAppOptions = {}) {
 
   // Shared exhaustion boundary applies to all UUID PG/Drive/WApp mutations. Reads, export and payments remain accessible.
   const hostedWriteBoundary: import('hono').MiddlewareHandler = async (c, next) => {
-    const appDataRead = c.req.method === 'POST' && /^\/api\/v5\/workspaces\/[^/]+\/apps\/[^/]+\/(sync|tables\/[^/]+\/query)$/.test(c.req.path);
+    const appDataRead = c.req.method === 'POST' && /^\/api\/v5\/workspaces\/[^/]+\/apps\/[^/]+\/(sync|tables\/[^/]+\/query|sources\/[a-z][a-z0-9_]{0,62}\/snapshot)$/.test(c.req.path);
     const appRowsRead = c.req.method === 'POST'
       && /^\/api\/v4\/flightdeck-pg\/workspaces\/[^/]+\/apps\/[^/]+\/rows-v1\/[^/]+\/(status|read|query|grants)$/.test(c.req.path);
     if (!['GET','HEAD','OPTIONS'].includes(c.req.method) && !appRowsRead && !appDataRead) {

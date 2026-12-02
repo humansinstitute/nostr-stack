@@ -1,3 +1,4 @@
+import { validateSourceProviders } from '../source-snapshots/runtime';
 import { nip19 } from 'nostr-tools';
 import { randomUUID } from 'crypto';
 import { authorizeFlightDeckPgOperation } from '../services/flightdeck-pg-authorization';
@@ -48,7 +49,7 @@ export async function stage(ctx:Context,input:any) {
   if(same) {if(same.checksum!==h) fail('manifest_version_reused',409);return {manifest_version:m.version,checksum:h,approved:same.approved};}
   const [last]=await sql`SELECT version,manifest FROM nstack_app.manifests WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} ORDER BY version DESC LIMIT 1`;
   if((last?.version??0)!==input.expected_manifest_version||m.version!==(last?.version??0)+1) fail('manifest_conflict',409);
-  additive(last?.manifest,m);await validateDeclaredProfile(sql,ctx,m);await aliasesRegistered(sql,m);
+  additive(last?.manifest,m);await validateDeclaredProfile(sql,ctx,m);await aliasesRegistered(sql,m);await validateSourceProviders(m.source_providers);
   await sql`INSERT INTO nstack_app.manifests(workspace_id,app_npub,version,checksum,manifest) VALUES(${ctx.workspace},${ctx.app},${m.version},${h},${sql.json(m as any)})`;
   return {manifest_version:m.version,checksum:h,approved:false};
  });
@@ -104,7 +105,7 @@ export async function approve(ctx:Context,input:any) {
   if(next.approved) return {manifest_version:next.version,checksum:next.checksum,approved:true};
   const [prior]=await sql`SELECT manifest,version FROM nstack_app.manifests WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND approved ORDER BY version DESC LIMIT 1`;
   if((prior?.version??0)!==next.version-1) fail('approval_order_conflict',409);
-  validateManifest(next.manifest);additive(prior?.manifest,next.manifest);await validateDeclaredProfile(sql,ctx,next.manifest);await aliasesRegistered(sql,next.manifest);
+  validateManifest(next.manifest);additive(prior?.manifest,next.manifest);await validateDeclaredProfile(sql,ctx,next.manifest);await aliasesRegistered(sql,next.manifest);await validateSourceProviders(next.manifest.source_providers);
   const m:Manifest=next.manifest,s=ident(r.schema_name);
   if(!prior) await sql.unsafe(`CREATE SCHEMA ${s} AUTHORIZATION nstack_app_owner`);
   for(const [name,t] of Object.entries(m.tables)) {

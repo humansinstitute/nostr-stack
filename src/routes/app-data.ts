@@ -1,3 +1,5 @@
+import { sourceSnapshot } from '../source-snapshots/runtime';
+import { SourceSnapshotError } from '../source-snapshots/descriptor';
 import { createHash } from 'crypto';
 import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
@@ -20,6 +22,7 @@ appDataRouter.all('/:workspaceId/apps/:appNpub/*',async c=>{
  if(requested!==undefined&&!/^[1-9][0-9]{0,8}$/.test(requested))return c.json({code:'unsupported_read_profile'},400);
  const ctx={readVersion:requested===undefined?0:Number(requested),workspace:c.req.param('workspaceId'),app:c.req.param('appNpub'),actor:auth.signerNpub};
  const suffix=c.req.path.split(`/apps/${ctx.app}/`)[1],method=c.req.method;
+ if(suffix?.startsWith('sources/'))c.header('Cache-Control','private, no-store');
  try {
   const body=['GET','HEAD'].includes(method)?{}:await c.req.json();
   let result:any;
@@ -28,6 +31,7 @@ appDataRouter.all('/:workspaceId/apps/:appNpub/*',async c=>{
   else if(suffix==='manifest/approve'&&method==='POST')result=await service.approve(ctx,body);
   else if(suffix==='capabilities'&&method==='GET')result=await service.capabilities(ctx);
   else if(suffix==='sync'&&method==='POST')result=await service.sync(ctx,body);
+  else if(/^sources\/[a-z][a-z0-9_]{0,62}\/snapshot$/.test(suffix??'')&&method==='POST')result=await sourceSnapshot({workspace:ctx.workspace,app:ctx.app,actor:ctx.actor,readVersion:ctx.readVersion},suffix!.split('/')[1]!,body);
   else if(suffix==='batch'&&method==='POST')result=await service.batch(ctx,body);
   else {
    const match=/^tables\/([a-z][a-z0-9_]*)\/(query|rows(?:\/([^/]+))?)$/.exec(suffix??'');
@@ -40,6 +44,10 @@ appDataRouter.all('/:workspaceId/apps/:appNpub/*',async c=>{
   }
   return c.json(result,result.conflict?409:200);
  }catch(e:any){
+  if(e instanceof SourceSnapshotError) {
+   const status=e.code==='unavailable'?404:['reset_required','access_changed','retention_incomplete','schema_changed','unsupported_read_profile'].includes(e.code)?409:e.code==='snapshot_limit'?413:e.code==='snapshot_quota'?429:['invalid_request','descriptor_invalid'].includes(e.code)?400:503;
+   return c.json({code:e.code},status as any);
+  }
   if(e instanceof AppDbError)return c.json({code:e.code,...(e as any).details},e.status as any);
   if(e instanceof SyntaxError)return c.json({code:'invalid_json'},400);
   if(['23503','23505','23514','23502','22P02','22007','22003'].includes(e.code))return c.json({code:'constraint_violation'},422);

@@ -23,6 +23,9 @@ const entityPermissions: Record<FlightDeckPgStorageEntityType, { read: FlightDec
   message: { read: 'channel.read', write: 'channel.write' },
 };
 
+/** Existing evaluator arguments exposed for installation descriptor validation. */
+export const flightDeckPgStorageReadEntityTypes: readonly string[] = Object.freeze(Object.keys(entityPermissions));
+
 export type FlightDeckPgStorageAccessResult =
   | {
       allowed: true;
