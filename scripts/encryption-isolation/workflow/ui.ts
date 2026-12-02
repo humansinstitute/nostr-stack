@@ -56,7 +56,15 @@ export async function login(profile: Profile) {
 }
 
 export async function connect(profile: Profile, url: string) {
-  await $(profile, 'connectUrl').fill(url);
+  // New-user onboarding hides Connect behind "Connect an existing workspace…"; PG mode collapses the URL
+  // form inside "Add an existing NStack". Open each only when the URL field is not already visible.
+  const urlField = $(profile, 'connectUrl');
+  if (!(await urlField.isVisible())) {
+    await $(profile, 'connectExisting').or($(profile, 'connectByoSummary')).first().waitFor({ state: 'visible', timeout: 30_000 });
+    if (await $(profile, 'connectExisting').isVisible()) await $(profile, 'connectExisting').click();
+    if (!(await urlField.isVisible())) await $(profile, 'connectByoSummary').click();
+  }
+  await urlField.fill(url);
   await $(profile, 'connectSubmit').click();
   const confirm = $(profile, 'connectConfirm');
   await confirm.or($(profile, 'createSubmit')).or($(profile, 'workspaceRow')).first().waitFor({ state: 'visible', timeout: 30_000 });

@@ -25,10 +25,12 @@ export const UI = {
   // Existing application controls.
   loginExtension: { selector: 'button.auth-extension', marker: 'auth-option auth-extension', purpose: 'normal NIP-07 sign-in' },
   logout: { selector: 'button:text-is("Log out")', marker: '>Log out</button>', purpose: 'sign out for account switch' },
+  connectExisting: { selector: 'button.new-user-alternate:has-text("Connect an existing workspace")', marker: 'class="new-user-alternate"', purpose: 'new-user onboarding: open Connect for an existing workspace or server' },
+  connectByoSummary: { selector: 'summary.connect-byo-summary', marker: 'connect-byo-summary', purpose: 'PG mode: expand "Add an existing NStack" to show the URL form' },
   connectUrl: { selector: 'form.connect-manual-form input[type="text"]', marker: 'connect-manual-form', purpose: 'enter NStack URL' },
   connectSubmit: { selector: 'form.connect-manual-form button[type="submit"]', marker: 'connect-manual-form', purpose: 'connect to NStack' },
   connectConfirm: { selector: 'button:text-is("Confirm and verify workspace")', marker: 'Confirm and verify workspace', purpose: 'confirm previewed workspace' },
-  createSubmit: { selector: 'form.connect-create-form button[type="submit"]', marker: 'connect-create-form', purpose: 'submit workspace creation' },
+  createSubmit: { selector: 'footer.connect-modal-actions button.connect-primary-action', marker: 'connect-modal-actions', purpose: 'PG Connect footer primary (Create workspace at step 2; encrypted creates directly)', unique: true },
   workspaceRow: testid('connect-pg-workspace-row', 'select an existing workspace after connect'),
   threadComposer: { selector: '[data-chat-composer="thread"][contenteditable="true"]:visible', marker: 'data-chat-composer="thread"', purpose: 'reply inside the open thread (Enter sends)' },
   mentionResult: { selector: '.mention-result-item', marker: 'mention-result-item', purpose: 'structured mention picker result (adds the canonical body tag)' },
@@ -117,7 +119,7 @@ export type StepSpec = { id: string; milestone: 1 | 2 | 3; title: string; needs:
 
 // Milestone 3 = deliberate failure scenarios after the happy flow.
 export const STEPS: readonly StepSpec[] = [
-  { id: 'M1.1', milestone: 1, title: 'A creates new encrypted workspace through Connect', needs: ['loginExtension', 'connectUrl', 'connectSubmit', 'createEncrypted', 'createSubmit', 'manageWorkspace', 'settingsTabEncryption', 'accessCard', 'status', 'workspaceIdAttr'], assertion: 'status unlocked; server workspace name neutral; canaries absent server-side' },
+  { id: 'M1.1', milestone: 1, title: 'A creates new encrypted workspace through Connect', needs: ['loginExtension', 'connectExisting', 'connectByoSummary', 'connectUrl', 'connectSubmit', 'createEncrypted', 'createSubmit', 'manageWorkspace', 'settingsTabEncryption', 'accessCard', 'status', 'workspaceIdAttr'], assertion: 'status unlocked; server workspace name neutral; canaries absent server-side' },
   { id: 'M1.2', after: ['M1.1'], milestone: 1, title: 'A sends message, creates task and doc with private canaries', needs: ['newThread', 'composer', 'newTask', 'taskDescriptionEdit', 'taskDescriptionEditor', 'taskSave', 'newDocument', 'newDocTitle', 'newDocSubmit', 'docModeChip', 'docEditor', 'recordRow'], assertion: 'rendered content equals canaries; verified author A' },
   { id: 'M1.3', after: ['M1.2'], milestone: 1, title: 'A invites B; B opens link and stays locked', needs: ['inviteNpub', 'inviteSubmit', 'inviteLink', 'joinBanner', 'acceptInvite', 'composerLocked'], assertion: 'B composers disabled; no canary in B DOM or storage' },
   { id: 'M1.4', after: ['M1.3'], milestone: 1, title: 'A confirms B with history; B unlocks and reads history', needs: ['refreshPending', 'pendingItem', 'shareHistory', 'confirmAccess', 'checkAccess', 'recordRow'], assertion: 'B renders all earlier canaries with verified author A' },

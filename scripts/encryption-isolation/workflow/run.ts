@@ -765,10 +765,12 @@ async function milestone2(runId: string, flags: Map<string, string>) {
       await spawnEncIso(['restart-autopilot', runId]);
       const startedAfter = (await apInspect(ref())).startedAt;
       if (!(Date.parse(startedAfter) > Date.parse(startedBefore))) throw new Error('AP StartedAt did not advance on restart');
+      // Release before the full probe: the probe's allowed via-gate model check cannot pass through a held
+      // gate. The resumed execution may reach the model while the probe runs (synthetic content only).
+      await encIsoJson(['model-hold', runId, 'release']);
       await spawnEncIso(['egress-probe', runId]);
       const egress = latestEgressProbeProblem(run.evidence, true, startedAfter);
       if (egress) throw new Error(`egress after restart: ${egress}`);
-      await encIsoJson(['model-hold', runId, 'release']);
       await waitUntil(async () => (await verifiedCountBy(A, bot)) > asked.botRowsBefore, 300_000, 'the resumed bot reply');
       await A.page.waitForTimeout(DUPLICATE_WINDOW_MS);
       const done = (await apSnapshot(ref(), workspaceId)).claims.find((c) => c.instruction_uuid === asked.instruction.instruction_uuid);
