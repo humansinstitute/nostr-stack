@@ -156,3 +156,20 @@ Without the header, `manifest_version` is `"1"`, `manifest_sha256` is the exact
 approved v1 digest, and the storage identity still reports version2. These are
 protocol examples; they do not establish that any live workspace was upgraded.
 The earlier experimental file-in-legacy-table declaration/digest is superseded.
+
+## Discovery before approval
+
+Start with an **unversioned** v5 capabilities request. On an old runtime, missing
+`manifest_read_profiles_v1` / storage-profile fields means continue the established
+legacy generic path. On this runtime before approval, it reports selected1 and
+storage1; an explicit header2 request returns `409` with
+`{"code":"unsupported_read_profile"}`. Continue profile1 reads/watermark writes,
+keep file/new inbox controls unavailable and retry discovery after the rollout.
+This changes the read profile, never the canonical authority or to a typed fallback.
+
+After the same unversioned discovery reports verified profile1/storage2 and
+`manifest_read_profiles_v1`, probe capabilities with header2, verify the exact
+approved v2 schema/digest and binding, then use header2 consistently on v5 requests.
+A 409 during opt-in means rediscover; do not silently select latest. A revoked or
+unverified binding holds the family. Unified v4 hydration/inbox calls do not use
+the header; file viewed writes and bulk mark-viewed also use those existing routes.

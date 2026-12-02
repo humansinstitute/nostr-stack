@@ -833,6 +833,12 @@ describe.skipIf(!url)('resource_view_state compatibility gate (typed API over Ap
       expect(latest.body).toMatchObject({manifest_version:'2',manifest_sha256:JSON.parse(readFileSync(new URL('./fixtures/ambulando-app-data.release.v5.3.json',import.meta.url),'utf8')).checksum});
       expect(latest.body.tables.map((t:any)=>t.name)).toContain('file_resource_view_states');
       expect((await http(v5()+'/capabilities','GET',undefined,'alice',42)).status).toBe(409);
+      const before=`/api/v5/workspaces/${trap.id}/apps/${appNpub}/capabilities`;
+      const discovery=await http(before,'GET',undefined,'alice');
+      expect(discovery.body).toMatchObject({manifest_version:'1',storage_manifest_version:'1',read_profile:{verified:true}});
+      const unavailable=await http(before,'GET',undefined,'alice',2);
+      expect(unavailable.status).toBe(409);expect(unavailable.body.code).toBe('unsupported_read_profile');
+
       expect((await http(v5()+'/capabilities','GET',undefined,'outsider')).status).toBe(404);
     });
     test('legacy read/write and replay preserve inbox fields and emit only the selected schema', async () => {
