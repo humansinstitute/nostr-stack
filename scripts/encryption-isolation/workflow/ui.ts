@@ -1,0 +1,240 @@
+// Normal-UI helpers and the step machinery shared by every milestone. All actions go through the
+// selector contract; page.evaluate is used only for read-only storage inspection (browser.ts).
+import { CANARY_IDS, type Canaries, type CanaryHit, type CanaryScanner } from './canaries';
+import { STEPS, UI, prerequisiteBlock, type StepStatus, type UiKey } from './contract';
+import { dumpProfileLocal, pageSurface, type Profile } from './browser';
+
+// ---------- step machinery ----------
+export type StepResult = { id: string; title: string; status: StepStatus; detail: string; at: string };
+
+export class Session {
+  readonly results = new Map<string, StepStatus>();
+  readonly rows: StepResult[] = [];
+  readonly secretsInMemory: string[] = [];
+
+  constructor(readonly canaries: Canaries, readonly missing: readonly UiKey[]) {}
+
+  /** Never let a canary, invitation link or backup reach evidence through an error message. */
+  scrub(text: string): string {
+    let out = text;
+    for (const id of CANARY_IDS) out = out.split(this.canaries[id]).join(`<canary:${id}>`);
+    for (const secret of this.secretsInMemory) if (secret) out = out.split(secret).join('<secret>');
+    return out.slice(0, 600);
+  }
+
+  async step(id: string, body: () => Promise<string | void>) {
+    const spec = STEPS.find((s) => s.id === id);
+    if (!spec) throw new Error(`unknown step ${id}`);
+    const at = new Date().toISOString();
+    const record = (status: StepStatus, detail: string) => {
+      this.results.set(id, status);
+      this.rows.push({ id, title: spec.title, status, detail: this.scrub(detail), at });
+      console.log(`[workflow] ${status.toUpperCase().padEnd(8)} ${id} ${spec.title}${detail ? ` — ${this.scrub(detail)}` : ''}`);
+    };
+    const missing = spec.needs.filter((key) => this.missing.includes(key));
+    if (missing.length) return record('blocked', `missing UI selectors: ${missing.join(', ')}`);
+    const prerequisite = prerequisiteBlock(spec, this.results);
+    if (prerequisite) return record('blocked', prerequisite);
+    try {
+      record('pass', (await body()) ?? '');
+    } catch (error) {
+      record('fail', (error as Error).message);
+    }
+  }
+}
+
+export const $ = (profile: Profile, key: UiKey) => profile.page.locator(UI[key].selector);
+export const STATUS_TEXT = { unlocked: 'Key held on this device', locked: 'Locked on this device', waiting: 'No key on this device' } as const;
+
+export async function visible(profile: Profile, key: UiKey, timeout = 30_000) { await $(profile, key).first().waitFor({ state: 'visible', timeout }); }
+
+/** Signs in through the normal extension button when the sign-in screen is showing; no-op when already signed in. */
+export async function login(profile: Profile) {
+  const button = $(profile, 'loginExtension');
+  if (await button.isVisible()) await button.click();
+}
+
+export async function connect(profile: Profile, url: string) {
+  await $(profile, 'connectUrl').fill(url);
+  await $(profile, 'connectSubmit').click();
+  const confirm = $(profile, 'connectConfirm');
+  await confirm.or($(profile, 'createSubmit')).or($(profile, 'workspaceRow')).first().waitFor({ state: 'visible', timeout: 30_000 });
+  if (await confirm.isVisible()) await confirm.click();
+}
+
+/** Settings > Encryption, reached through the normal Manage Workspace path. */
+export async function openPanel(profile: Profile) {
+  if (!(await $(profile, 'accessCard').isVisible())) {
+    if (!(await $(profile, 'settingsTabEncryption').isVisible())) await $(profile, 'manageWorkspace').first().click();
+    await $(profile, 'settingsTabEncryption').click();
+  }
+  await visible(profile, 'accessCard');
+}
+
+/** Back from Settings to the conversation view through the sidebar Chat button. */
+export async function backToWorkspace(profile: Profile) {
+  if (await $(profile, 'composer').first().isVisible()) return;
+  await $(profile, 'navChat').first().click();
+  await $(profile, 'composer').first().waitFor({ state: 'visible', timeout: 15_000 }).catch(() => {
+    throw new Error('the conversation composer did not return after the sidebar Chat button');
+  });
+}
+
+/** Bounded wait on an observable condition (never a fixed sleep on a race window). */
+export async function waitUntil(condition: () => boolean | Promise<boolean>, timeoutMs: number, what: string) {
+  for (const deadline = Date.now() + timeoutMs; Date.now() < deadline;) {
+    if (await condition()) return;
+    await Bun.sleep(250);
+  }
+  throw new Error(`timed out waiting for ${what}`);
+}
+
+/** Check access, then wait for a fresh encryption-state response body (policy generation evidence). */
+export async function syncAndAwaitState(profile: Profile) {
+  const before = profile.stateBodies.length;
+  await openPanel(profile);
+  await $(profile, 'sync').click();
+  await waitUntil(() => profile.stateBodies.length > before, 30_000, `a fresh encryption state response for ${profile.name}`);
+}
+
+/** Members list (admins): Manage Workspace -> Groups & Members -> members sub-tab. */
+export async function openMembers(profile: Profile) {
+  if (!(await $(profile, 'membersTab').isVisible())) {
+    if (!(await $(profile, 'groupsMembersTab').isVisible())) await $(profile, 'manageWorkspace').first().click();
+    await $(profile, 'groupsMembersTab').click();
+  }
+  await $(profile, 'membersTab').click();
+}
+
+/** Normal removal flow: Remove -> Preview removal -> type the member's full npub -> confirm; waits until the row is gone. */
+export async function removeMember(profile: Profile, memberNpub: string) {
+  await openMembers(profile);
+  const row = profile.page.locator(`${UI.memberRemove.selector}[data-member-npub="${memberNpub}"]`);
+  await row.click();
+  await visible(profile, 'memberAdmin');
+  await $(profile, 'memberRemovePreview').click();
+  await $(profile, 'memberRemoveNpub').fill(memberNpub);
+  await $(profile, 'memberRemoveConfirm').click();
+  await row.waitFor({ state: 'detached', timeout: 60_000 });
+}
+
+export async function sendMessage(profile: Profile, text: string) {
+  await backToWorkspace(profile);
+  await $(profile, 'composer').first().fill(text);
+  await $(profile, 'composer').first().press('Enter');
+}
+
+/** Task description: Edit description -> type -> Save (no blur/Enter commit). */
+export async function editTaskDescription(profile: Profile, taskTitle: string, text: string) {
+  await verifiedRecord(profile, taskTitle).first().click();
+  await $(profile, 'taskDescriptionEdit').click();
+  await $(profile, 'taskDescriptionEditor').first().fill(text);
+  await $(profile, 'taskSave').click();
+  await $(profile, 'taskSave').waitFor({ state: 'hidden', timeout: 30_000 });
+}
+
+/** Document body: mode chip (enter edit, takes the lease) -> type -> mode chip (save and exit). */
+export async function editDocumentBody(profile: Profile, text: string) {
+  await $(profile, 'docModeChip').first().click();
+  await $(profile, 'docEditor').first().fill(text);
+  await $(profile, 'docModeChip').first().click();
+}
+
+export async function expectStatus(profile: Profile, text: string, timeout = 60_000) {
+  await profile.page.locator(`${UI.status.selector}:text-is("${text}")`).waitFor({ state: 'visible', timeout });
+}
+
+/** A record the UI rendered as verified, authored by `npub`, containing `text`. */
+export function verifiedRecord(profile: Profile, text: string, npub?: string) {
+  const author = npub ? `[data-author-npub="${npub}"]` : '';
+  return profile.page.locator(`[data-e1-state="verified"]${author}`).filter({ hasText: text });
+}
+
+export async function expectRendered(profile: Profile, text: string, npub?: string, timeout = 60_000) {
+  await verifiedRecord(profile, text, npub).first().waitFor({ state: 'visible', timeout });
+}
+
+export function hitsIn(scanner: CanaryScanner, source: string, content: string): CanaryHit[] { return scanner.scan(source, content); }
+
+export async function assertNoLocalPlaintext(profile: Profile, scanner: CanaryScanner, label: string, ids: readonly string[] = CANARY_IDS) {
+  const found = [
+    ...hitsIn(scanner, `${profile.name}:${label}:storage`, await dumpProfileLocal(profile)),
+    ...hitsIn(scanner, `${profile.name}:${label}:dom`, await pageSurface(profile.page)),
+  ].filter((hit) => ids.includes(hit.id));
+  if (found.length) throw new Error(`plaintext canaries present: ${found.map((h) => `${h.id}@${h.source}`).join(', ')}`);
+}
+
+export async function invite(owner: Profile, recipient: Profile, recipientNpub: string, secretsInMemory: string[]): Promise<string> {
+  await openPanel(owner);
+  await $(owner, 'inviteNpub').fill(recipientNpub);
+  await $(owner, 'inviteSubmit').click();
+  await visible(owner, 'inviteLink');
+  const link = await $(owner, 'inviteLink').inputValue();
+  secretsInMemory.push(link, new URL(link).hash);
+  // Same application on the recipient's own origin; path and secret fragment are unchanged.
+  const target = new URL(link);
+  const local = new URL(recipient.origin);
+  target.protocol = local.protocol; target.host = local.host;
+  await recipient.page.goto(target.toString(), { waitUntil: 'domcontentloaded' });
+  return link;
+}
+
+
+/** Fresh encrypted workspace through Connect > New workspace > Encrypted; returns its UUID from the access card. */
+export async function createEncryptedWorkspace(profile: Profile, connectUrl: string): Promise<string> {
+  await login(profile);
+  await connect(profile, connectUrl);
+  await $(profile, 'createEncrypted').locator('input[type="checkbox"]').check();
+  await $(profile, 'createSubmit').click();
+  await openPanel(profile);
+  await expectStatus(profile, STATUS_TEXT.unlocked);
+  const workspaceId = (await $(profile, 'accessCard').getAttribute('data-workspace-id')) ?? '';
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(workspaceId)) throw new Error('access card exposes no workspace UUID');
+  return workspaceId;
+}
+
+/** Starts a thread with a root message and opens it (replies then go to the thread composer). */
+export async function startThread(profile: Profile, rootText: string) {
+  await backToWorkspace(profile);
+  await $(profile, 'newThread').first().click();
+  await sendMessage(profile, rootText);
+  await expectRendered(profile, rootText, profile.npub);
+  await verifiedRecord(profile, rootText).first().click();
+  await visible(profile, 'threadComposer');
+}
+
+export async function sendThreadReply(profile: Profile, text: string) {
+  await $(profile, 'threadComposer').first().fill(text);
+  await $(profile, 'threadComposer').first().press('Enter');
+}
+
+/**
+ * Reply that mentions an agent through the normal picker: typing '@' + query and choosing the result
+ * inserts the structured mention and the canonical visible body tag; then the rest of the text is typed.
+ */
+export async function sendThreadMention(profile: Profile, mentionQuery: string, agentNpub: string, text: string) {
+  const composer = $(profile, 'threadComposer').first();
+  await composer.click();
+  await composer.pressSequentially(`@${mentionQuery}`, { delay: 30 });
+  const result = profile.page.locator(UI.mentionResult.selector).filter({ hasText: mentionQuery }).first();
+  await result.waitFor({ state: 'visible', timeout: 15_000 });
+  await result.click();
+  await composer.pressSequentially(` ${text}`, { delay: 10 });
+  const tagged = (await composer.innerHTML()).includes(agentNpub) || (await composer.innerText()).includes(mentionQuery);
+  if (!tagged) throw new Error('mention picker did not insert the agent mention');
+  await composer.press('Enter');
+}
+
+/** Manual rotation: Rotate key -> recipient preview -> Confirm. */
+export async function rotateKey(profile: Profile) {
+  await openPanel(profile);
+  await $(profile, 'rotate').click();
+  await visible(profile, 'rotationPreview');
+  await $(profile, 'rotateConfirm').click();
+  await expectStatus(profile, STATUS_TEXT.unlocked);
+}
+
+/** Verified rows authored by `npub` (count), e.g. bot replies. */
+export async function verifiedCountBy(profile: Profile, npub: string): Promise<number> {
+  return profile.page.locator(`[data-e1-state="verified"][data-author-npub="${npub}"]`).count();
+}

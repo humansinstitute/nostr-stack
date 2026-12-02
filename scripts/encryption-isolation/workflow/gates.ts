@@ -53,6 +53,16 @@ export const MILESTONE_GATES = {
 } as const satisfies Record<string, readonly Component[]>;
 export type Milestone = keyof typeof MILESTONE_GATES;
 
+/** Everything the run Tower process loads from its checkout: source and schema, dependency lock and Bun/TS config. */
+export const API_LOADED_PATHS: readonly string[] = ['src', 'package.json', 'bun.lock', 'bunfig.toml', 'tsconfig.json'];
+
+/** Pure: a path-scoped api gate must cover every loaded path (an unscoped gate covers the whole repo). */
+export function apiGateCoverageProblems(gate: Pick<ComponentGate, 'paths'> | undefined): string[] {
+  if (!gate?.paths?.length) return [];
+  const covered = (path: string) => gate.paths!.some((spec) => spec === '.' || spec === path || path.startsWith(`${spec.replace(/\/$/, '')}/`));
+  return API_LOADED_PATHS.filter((path) => !covered(path)).map((path) => `api gate paths do not cover loaded ${path}`);
+}
+
 export const EMPTY_SHA256 = createHash('sha256').update('').digest('hex');
 
 export function parseGateManifest(text: string): GateManifest {
@@ -142,6 +152,7 @@ export function guardRun({ config, manifest, canonicalWebRoot, realpath = realpa
   if (!webGate) problems.push('gates.json has no web component naming the isolated web checkout');
   else if (safeReal(webGate.repo) !== web) problems.push(`run web source ${web} is not the gated web checkout ${safeReal(webGate.repo)}`);
   else if (!webGate.branch) problems.push('web gate must pin the isolated branch');
+  problems.push(...apiGateCoverageProblems(manifest?.components.api));
   // Every gated component must be the source this run actually executes.
   const bindings: [string, ComponentGate | undefined, string][] = [
     ['api', manifest?.components.api, config.sources.tower],

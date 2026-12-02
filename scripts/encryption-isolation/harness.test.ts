@@ -22,7 +22,7 @@ describe('run naming', () => {
   test('owned Docker names are an exact generated set that never matches live patterns', () => {
     const names = ownedDockerNames('rn1');
     expect(names).toEqual(['enc-iso-rn1-net', 'enc-iso-rn1-int', 'enc-iso-rn1-egress', 'enc-iso-rn1-pg', 'enc-iso-rn1-s3',
-      'enc-iso-rn1-relay', 'enc-iso-rn1-egress-broker', 'enc-iso-rn1-ap', 'enc-iso-rn1-ap-fwd', 'enc-iso-rn1-netadmin-probe', 'enc-iso-rn1-model', 'enc-iso-rn1-model-probe', 'enc-iso-rn1-ap-data',
+      'enc-iso-rn1-relay', 'enc-iso-rn1-egress-broker', 'enc-iso-rn1-ap', 'enc-iso-rn1-ap-fwd', 'enc-iso-rn1-netadmin-probe', 'enc-iso-rn1-model', 'enc-iso-rn1-model-probe', 'enc-iso-rn1-model-hold', 'enc-iso-rn1-uid-probe', 'enc-iso-rn1-ap-data',
       'enc-iso-rn1-ap-autopilot-1', 'enc-iso-rn1-ap_runtime-data']);
     for (const value of names) { expect(isOwnedName('rn1', value)).toBe(true); expect(isLiveName(value)).toBe(false); }
     expect(runNames('rn1').autopilotImage).toBe('autopilot-two-user-runtime:enc-iso-rn1');

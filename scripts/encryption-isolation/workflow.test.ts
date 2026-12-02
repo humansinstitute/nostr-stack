@@ -1,17 +1,21 @@
 // Unit tests for the real-browser workflow runner's safety rules. These exercise the decisions that
 // keep a run honest: privacy scanning, gate refusal, run guard, step blocking and the injected signer.
 import { afterAll, describe, expect, test } from 'bun:test';
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { format } from 'node:util';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { generateSecretKey, getPublicKey, nip44, verifyEvent } from 'nostr-tools';
 import { gzipSync } from 'node:zlib';
-import { newIdentity, parseWebDefines } from './lib';
+import { LOCAL_MODEL, MODEL_HOLD_PORT, allocatePorts, e1ExecutorLaunchArgs, egressPlan, formatForwardRule, modelHoldRunArgs, newIdentity, ownedDockerNames, parseHoldLog, parseWebDefines, runNames } from './lib';
 import { CanaryScanner, answerCarriesFact, assertQuestionExcludesFact, canaryRef, encodedForms, generateCanaries } from './workflow/canaries';
 import { SENSITIVE_SELECTORS, STEPS, UI, blockedSteps, checkSelectors, forcedRollProblems, postRevocationDenials, postRevocationLeaks, prerequisiteBlock, protectedIds, streamsUsed, unclassifiedAfterRevocation } from './workflow/contract';
 import { incompleteRequired, isTransientHit } from './workflow/server-scan';
-import { EMPTY_SHA256, compareFingerprint, fingerprintDrift, guardRun, loadedSourceProblem, judgeEgressProbe, latestEgressProbeProblem, milestoneGateProblems, observeFingerprint, parseGateManifest, type ComponentGate, type Fingerprint } from './workflow/gates';
+import { API_LOADED_PATHS, EMPTY_SHA256, apiGateCoverageProblems, compareFingerprint, fingerprintDrift, guardRun, loadedSourceProblem, judgeEgressProbe, latestEgressProbeProblem, milestoneGateProblems, observeFingerprint, parseGateManifest, type ComponentGate, type Fingerprint } from './workflow/gates';
 import { keyMaterialFindings } from './workflow/browser';
+import { TAMPER_VARIANTS, tamperFirstE1Row } from './workflow/inject';
+import { acceptInviteBody, judgeEmissions, judgeThreadReadBinding, lockBody, parseBrokerAudits, parseInviteToken, parseToolAudits, recordsDigest, restoreBody, splitEmissionQueries, tokenFromInviteLink, tokenMismatches, type ClaimRow, type ToolAudit } from './workflow/bot';
 import { assertNpub, bootstrapIdentities, bootstrapSql, durableIdentityQuery, parseBootstrapOutput, parseDurableRows } from './workflow/identities';
 import { e1ExecutorEnv } from './lib';
 import { attachSigner, secretOf } from './web-contexts';
@@ -452,5 +456,240 @@ describe('B1: bootstrap never gives an existing actor a second kind', () => {
     expect(report.inserted).toEqual(['A']);
     expect(report.skippedExistingActor).toEqual(['bot']);
     expect(report.alreadyPresent).toEqual([]);
+  });
+});
+
+describe('model hold gate (real sockets, loopback only)', () => {
+  test('holds new and keep-alive requests until release, forwards bytes unchanged, logs no body', async () => {
+    const received: string[] = [];
+    const upstream = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: async (req) => { received.push(await req.text()); return new Response('pong'); } });
+    const port = 47000 + Math.floor(Math.random() * 900);
+    const gate = Bun.spawn(['bun', join(import.meta.dir, 'model-hold.ts'), String(port), '127.0.0.1', String(upstream.port), '127.0.0.1'], { stdout: 'pipe', stderr: 'pipe' });
+    const reader = gate.stdout.getReader();
+    let log = '';
+    const waitLog = async (needle: string) => {
+      for (const deadline = Date.now() + 5000; !log.includes(needle) && Date.now() < deadline;) {
+        const chunk = await Promise.race([reader.read(), Bun.sleep(100).then(() => null)]);
+        if (chunk && !chunk.done) log += new TextDecoder().decode(chunk.value);
+      }
+      expect(log).toContain(needle);
+    };
+    try {
+      await waitLog('"listening"');
+      const url = `http://127.0.0.1:${port}/v1/chat`;
+      expect(await (await fetch(url, { method: 'POST', body: 'first-body-marker' })).text()).toBe('pong');
+      gate.kill('SIGUSR1');
+      await waitLog('"held":true');
+      const pending = fetch(url, { method: 'POST', body: 'second-body-marker' }).then((r) => r.text());
+      await Bun.sleep(500);
+      expect(received).toEqual(['first-body-marker']); // nothing reached the model while held
+      gate.kill('SIGUSR2');
+      expect(await pending).toBe('pong');
+      expect(received).toEqual(['first-body-marker', 'second-body-marker']);
+      await waitLog('"released"');
+      expect(log).not.toContain('body-marker'); // no bodies in the gate log
+      const parsed = parseHoldLog(log);
+      expect(parsed.held).toBe(false);
+      expect(parsed.events.some((e) => e.released_at !== null)).toBe(true);
+    } finally {
+      gate.kill();
+      upstream.stop(true);
+    }
+  }, 20_000);
+});
+
+describe('model hold gate and executor launch wiring', () => {
+  test('gate container: internal network only, no published port, read-only, non-root, IPv4 target', () => {
+    const args = modelHoldRunArgs({ internalNetwork: 'enc-iso-r-int', scriptPath: '/abs/model-hold.ts', modelIp: '10.9.0.5', bunImage: 'oven/bun:1' });
+    expect(args).toEqual(expect.arrayContaining(['--network', 'enc-iso-r-int', '--read-only', '--cap-drop', 'ALL', '--user', '65534:65534']));
+    for (const forbidden of ['-p', '--publish', '-e', '--env', '--privileged']) expect(args).not.toContain(forbidden);
+    expect(args.slice(-3)).toEqual([String(MODEL_HOLD_PORT), '10.9.0.5', String(LOCAL_MODEL.containerPort)]);
+    expect(() => modelHoldRunArgs({ internalNetwork: 'x', scriptPath: '/abs/h.ts', modelIp: 'model.local', bunImage: 'b' })).toThrow(/IPv4/);
+    expect(() => modelHoldRunArgs({ internalNetwork: 'x', scriptPath: 'rel.ts', modelIp: '10.0.0.1', bunImage: 'b' })).toThrow();
+  });
+  test('sidecar maps the canonical model port to the gate, never to a broker or host route', () => {
+    const ports = allocatePorts('hold', () => false);
+    const plan = egressPlan({ ports }, '10.9.0.2', '10.9.0.7', MODEL_HOLD_PORT);
+    expect(plan.sidecar('10.9.0.3').map(formatForwardRule)).toContain(`127.0.0.1:${ports.model}=10.9.0.7:${MODEL_HOLD_PORT}`);
+    expect(plan.broker.map((r) => r.listen)).not.toContain(ports.model);
+  });
+  test('gate and uid probe are exact owned names (teardown covers them)', () => {
+    const n = runNames('rn9');
+    expect(ownedDockerNames('rn9')).toEqual(expect.arrayContaining([n.modelHold, n.uidProbe]));
+  });
+  test('restricted executor: private noexec tmpfs owned by the image user, no swap; refuses root or unknown uid', () => {
+    expect(e1ExecutorLaunchArgs({}, null)).toEqual([]);
+    const args = e1ExecutorLaunchArgs({ e1Executor: true }, { uid: 1001, gid: 1001 });
+    expect(args).toContain('/app/data/workspace-e1-executor:rw,noexec,nosuid,nodev,size=16m,mode=0700,uid=1001,gid=1001');
+    expect(args[args.indexOf('--memory') + 1]).toBe(args[args.indexOf('--memory-swap') + 1]);
+    expect(() => e1ExecutorLaunchArgs({ e1Executor: true }, { uid: 0, gid: 0 })).toThrow();
+    expect(() => e1ExecutorLaunchArgs({ e1Executor: true }, null)).toThrow();
+  });
+  test('hold log parsing: latest gate state, one record per connection, released time kept', () => {
+    const log = [
+      '{"type":"gate","held":false,"listening":8090}', '{"type":"conn","seq":1,"received_at":"t1","status":"forwarded"}',
+      '{"type":"gate","held":true}', '{"type":"conn","seq":2,"received_at":"t2","status":"held"}',
+      '{"type":"gate","held":false}', '{"type":"conn","seq":2,"released_at":"t3","status":"released"}', 'garbage', '{"type":"conn","seq":2,"released_at":"t3","status":"client_closed"}',
+    ].join('\n');
+    const state = parseHoldLog(log);
+    expect(state.held).toBe(false);
+    expect(state.events).toEqual([{ seq: 1, received_at: 't1', released_at: null, status: 'forwarded' }, { seq: 2, received_at: 't2', released_at: 't3', status: 'client_closed' }]);
+  });
+});
+
+describe('M2 bot helpers', () => {
+  // fixtures/e1-invite-token-v1.json is a verbatim copy of the shared contract vectors (Autopilot
+  // src/signing/__fixtures__/, web tests/fixtures/). The drift test below fails if the copies diverge.
+  const vectors = JSON.parse(readFileSync(join(import.meta.dir, 'fixtures/e1-invite-token-v1.json'), 'utf8')) as {
+    encoded: string; fragment: string; token: Record<string, string>; named_negatives: Record<string, string>;
+  };
+
+  test('parses the shared vector exactly and refuses every named negative', () => {
+    const token = parseInviteToken(vectors.encoded);
+    expect(token).toEqual({
+      towerBaseUrl: vectors.token.tower_base_url, workspaceId: vectors.token.workspace_id, inviterPubkey: vectors.token.inviter_pubkey,
+      anchorEventId: vectors.token.anchor_event_id, epochManifestDigest: vectors.token.epoch_manifest_digest,
+      keyCommitment: vectors.token.key_commitment, inviteSecret: vectors.token.invite_secret_b64url,
+    });
+    for (const [name, bad] of Object.entries(vectors.named_negatives)) {
+      expect(() => parseInviteToken(bad), name).toThrow('invalid_invite_token');
+    }
+  });
+
+  test('refusal messages never echo the token or its secret', () => {
+    for (const bad of Object.values(vectors.named_negatives)) {
+      try { parseInviteToken(bad); } catch (error) { expect((error as Error).message).not.toContain(bad.slice(0, 24)); }
+    }
+  });
+
+  test('token comes only from the URL fragment, never a query string', () => {
+    expect(tokenFromInviteLink(`http://127.0.0.1:47101/${vectors.fragment}`)).toBe(vectors.encoded);
+    expect(() => tokenFromInviteLink(`http://127.0.0.1:47101/?e1-invite=${vectors.encoded}`)).toThrow('query string');
+    expect(() => tokenFromInviteLink('http://127.0.0.1:47101/#other=1')).toThrow('no e1-invite fragment');
+  });
+
+  test('token must name the run workspace, inviter and Tower origin', () => {
+    const token = parseInviteToken(vectors.encoded);
+    const ok = { workspaceId: token.workspaceId, inviterHex: token.inviterPubkey, towerOrigin: 'https://tower.example/' };
+    expect(tokenMismatches(token, ok)).toEqual([]);
+    expect(tokenMismatches(token, { ...ok, workspaceId: '00000000-0000-4000-8000-000000000000' })).toHaveLength(1);
+    expect(tokenMismatches(token, { ...ok, inviterHex: 'f'.repeat(64) })).toHaveLength(1);
+    expect(tokenMismatches(token, { ...ok, towerOrigin: 'http://127.0.0.1:47911' })).toHaveLength(1);
+    expect(tokenMismatches({ ...token, towerBaseUrl: '' }, { ...ok, towerOrigin: 'http://127.0.0.1:47911' })).toEqual([]);
+  });
+
+  test('control bodies carry exactly the contract keys (no grant, trust or policy)', () => {
+    expect(Object.keys(JSON.parse(acceptInviteBody('npub1x', 'tok')))).toEqual(['botNpub', 'inviteToken']);
+    expect(Object.keys(JSON.parse(lockBody('npub1x')))).toEqual(['botNpub']);
+    expect(Object.keys(JSON.parse(restoreBody('npub1x', 'w')))).toEqual(['botNpub', 'workspaceId']);
+  });
+
+  test('parses AP daily log audit lines rendered by util.format (inspect style, incl. multi-line)', () => {
+    const tool = { sessionId: 'e1-exec-11111111-2222-4333-8444-555555555555', execution_id: 'exec-abc', instruction_uuid: '0f8e4c1a-2b3d-4e5f-8a9b-0c1d2e3f4a5b', action: 'thread_read', status: 200, record_count: 3, records_digest: 'a'.repeat(64) };
+    const broker = { capabilityId: 'cap-1', sessionId: tool.sessionId, botNpub: 'npub1bot', operation: 'identity.read', outcome: 'allowed' };
+    const text = [
+      `2026-12-02T17:00:00.000Z INFO ${format('[workspace-e1-tool]', tool)}`,
+      `2026-12-02T17:00:00.001Z INFO ${format('[capability-broker]', broker)}`,
+      `2026-12-02T17:00:00.002Z INFO ${format('[workspace-e1-tool]', { ...tool, records_digest: null, record_count: 0, status: 404 })}`,
+      '2026-12-02T17:00:00.003Z INFO [capability-broker] migrated stable agent identity npub1…',
+    ].join('\n');
+    expect(parseToolAudits(text)).toEqual([tool, { ...tool, records_digest: null, record_count: 0, status: 404 }]);
+    expect(parseBrokerAudits(text)).toEqual([{ sessionId: tool.sessionId, operation: 'identity.read', outcome: 'allowed' }]);
+  });
+
+  test('records digest matches the AP gateway definition (ASCII sort, newline join, no trailing newline)', () => {
+    const ids = ['c'.repeat(64), 'a'.repeat(64), 'b'.repeat(64)];
+    expect(recordsDigest(ids)).toBe(createHash('sha256').update(`${'a'.repeat(64)}\n${'b'.repeat(64)}\n${'c'.repeat(64)}`, 'utf8').digest('hex'));
+    expect(() => recordsDigest(['ABC'])).toThrow();
+  });
+
+  const claim = (state: string, extra: Partial<ClaimRow> = {}): ClaimRow => ({ instruction_uuid: 'i-1', execution_id: 'x-1', state, lease_generation: 1, result_ref: null, ...extra });
+  const session = 'e1-exec-aaaa';
+  const audit = (extra: Partial<ToolAudit> = {}): ToolAudit => ({ sessionId: session, execution_id: 'x-1', instruction_uuid: 'i-1', action: 'thread_read', status: 200, record_count: 2, records_digest: 'd'.repeat(64), ...extra });
+  const allowed = { sessionId: session, operation: 'identity.read', outcome: 'allowed' };
+  const base = { before: { claims: [], outcomes: [] }, after: { claims: [claim('completed', { result_ref: 'r' })], outcomes: [] }, toolAudits: [audit()], brokerAudits: [allowed], expectedDigest: 'd'.repeat(64) };
+
+  test('binding judge: passes only for one completed claim, one session, bound audit, matching digest and count', () => {
+    expect(judgeThreadReadBinding(base)).toEqual({ problems: [], executionId: 'x-1', sessionId: session, threadReads: 1 });
+  });
+
+  test('binding judge rejects every ambiguity', () => {
+    const cases: [string, Partial<typeof base>][] = [
+      ['two completed claims', { after: { claims: [claim('completed'), claim('completed', { instruction_uuid: 'i-2', execution_id: 'x-2' })], outcomes: [] } }],
+      ['no completed claim', { after: { claims: [claim('claimed')], outcomes: [] } }],
+      ['two sessions', { brokerAudits: [allowed, { ...allowed, sessionId: 'e1-exec-bbbb' }] }],
+      ['audit bound to another claim', { toolAudits: [audit({ execution_id: 'x-9' })] }],
+      ['digest mismatch', { toolAudits: [audit({ records_digest: 'e'.repeat(64) })] }],
+      ['no successful read', { toolAudits: [audit({ status: 404, record_count: 0, records_digest: null })] }],
+      ['broker count differs', { brokerAudits: [allowed, allowed] }],
+      ['answer without any tool call', { toolAudits: [], brokerAudits: [] }],
+    ];
+    for (const [name, change] of cases) expect(judgeThreadReadBinding({ ...base, ...change }).problems.length, name).toBeGreaterThan(0);
+  });
+
+  test('emission queries split from the vendored 293 SQL and the judge flags every unexpected emission', () => {
+    const queries = splitEmissionQueries(readFileSync(join(import.meta.dir, 'workflow/sql/m2-bot-emission-counts.sql'), 'utf8'));
+    expect(Object.keys(queries)).toEqual(['Q1', 'Q2', 'Q3', 'Q4', 'Q5']);
+    for (const sql of Object.values(queries)) expect(sql).toMatch(/^SELECT/);
+    for (const sql of Object.values(queries)) expect(sql).not.toMatch(/\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE)\b/i);
+    const clean = { botInstructionsAfterT0: 0, foreignAuthorInstructions: 0, botRevisions: [{ m_event_id: 'm', notify_count: 0 }], botNotificationItems: 0, agentNotifications: 0 };
+    expect(judgeEmissions(clean)).toEqual([]);
+    expect(judgeEmissions({ ...clean, botInstructionsAfterT0: 1 })).toHaveLength(1);
+    expect(judgeEmissions({ ...clean, botRevisions: [] })).toHaveLength(1);
+    expect(judgeEmissions({ ...clean, botRevisions: [...clean.botRevisions, { m_event_id: 'm2', notify_count: 0 }] })).toHaveLength(1);
+    expect(judgeEmissions({ ...clean, botRevisions: [{ m_event_id: 'm', notify_count: 1 }] })).toHaveLength(1);
+    expect(judgeEmissions({ ...clean, botNotificationItems: 2, agentNotifications: 1 })).toHaveLength(2);
+  });
+
+  test('vendored token vectors equal the Autopilot copy when that checkout is present', () => {
+    const apCopy = join(import.meta.dir, '../../../autopilot/src/signing/__fixtures__/e1-invite-token-v1.json');
+    if (!existsSync(apCopy)) return; // drift is checked wherever the sibling checkout exists
+    expect(readFileSync(join(import.meta.dir, 'fixtures/e1-invite-token-v1.json'), 'utf8')).toBe(readFileSync(apCopy, 'utf8'));
+  });
+});
+
+describe('api gate covers everything the run Tower loads', () => {
+  test('path-scoped api gates must include src, package.json, bun.lock, bunfig.toml and tsconfig.json', () => {
+    expect(apiGateCoverageProblems({ paths: [...API_LOADED_PATHS] })).toEqual([]);
+    expect(apiGateCoverageProblems({ paths: ['.'] })).toEqual([]);
+    expect(apiGateCoverageProblems(undefined)).toEqual([]);
+    expect(apiGateCoverageProblems({ paths: undefined })).toEqual([]);
+    expect(apiGateCoverageProblems({ paths: ['src'] })).toEqual(['package.json', 'bun.lock', 'bunfig.toml', 'tsconfig.json'].map((p) => `api gate paths do not cover loaded ${p}`));
+    expect(apiGateCoverageProblems({ paths: ['src/routes', 'package.json', 'bun.lock', 'bunfig.toml', 'tsconfig.json'] })).toEqual(['api gate paths do not cover loaded src']);
+  });
+});
+
+describe('F.1 tamper transform (harness injection)', () => {
+  const pulled = () => ({
+    messages: [
+      { id: 'plain-1', body: 'standard row', metadata: {} },
+      { id: 'rec-1', workspace_id: '0f8e4c1a-2b3d-4e5f-8a9b-0c1d2e3f4a5b', channel_id: '11111111-2222-4333-8444-555555555555',
+        metadata: { e1: { family: 'message', container_b64url: 'AAAAQUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo', m_event: { id: 'e'.repeat(64), pubkey: 'a'.repeat(64), sig: 's' } } } },
+      { id: 'rec-2', metadata: { e1: { container_b64url: 'ZZZZ', m_event: { pubkey: 'b'.repeat(64) } } } },
+    ],
+    next_cursor: null,
+  });
+
+  test('each variant changes exactly its field on the first E1 row and nothing else', () => {
+    const original = pulled();
+    const ciphertext = tamperFirstE1Row(original, 'ciphertext', 'c'.repeat(64));
+    expect(ciphertext.recordId).toBe('rec-1');
+    const row = (ciphertext.body as any).messages[1];
+    expect(row.metadata.e1.container_b64url).not.toBe(original.messages[1]!.metadata.e1!.container_b64url);
+    expect(row.metadata.e1.container_b64url.length).toBe(original.messages[1]!.metadata.e1!.container_b64url.length);
+    expect((ciphertext.body as any).messages[2]).toEqual(original.messages[2]);
+    expect((ciphertext.body as any).messages[0]).toEqual(original.messages[0]);
+    expect((tamperFirstE1Row(pulled(), 'author', 'c'.repeat(64)).body as any).messages[1].metadata.e1.m_event.pubkey).toBe('c'.repeat(64));
+    const route = (tamperFirstE1Row(pulled(), 'route', 'c'.repeat(64)).body as any).messages[1];
+    expect(route.channel_id).not.toBe(original.messages[1]!.channel_id);
+    expect(route.workspace_id).not.toBe(original.messages[1]!.workspace_id);
+    expect((tamperFirstE1Row(pulled(), 'metadata', 'c'.repeat(64)).body as any).messages[1].metadata.e1).toBeUndefined();
+    expect(original).toEqual(pulled()); // input never mutated
+  });
+
+  test('bodies without E1 rows are returned unchanged with no tampered record', () => {
+    const body = { messages: [{ id: 'x', metadata: {} }] };
+    expect(tamperFirstE1Row(body, 'ciphertext', 'c'.repeat(64))).toEqual({ body, recordId: null });
+    expect(TAMPER_VARIANTS).toEqual(['ciphertext', 'author', 'route', 'metadata']);
   });
 });

@@ -20,6 +20,7 @@ import {
   envFileText, generateSecrets, isLiveName, isOwnedContainer, isOwnedName, isOwnedProcess, ownedDockerNames, ownerMarker,
   parseDockerPs, parseLabels, parseLsofPorts, relayEnv, runNames, seaweedEnv, storageInitEnv, towerEnv, validateRunId,
   egressPlan, formatForwardRule, LOCAL_MODEL, modelRunArgs, assessModelSmoke, canonicalWebRoot, parseWebDefines, e1ExecutorEnv,
+  MODEL_HOLD_PORT, modelHoldRunArgs, parseHoldLog, e1ExecutorLaunchArgs,
   type LiveSnapshot, type ProcessRecord, type RunConfig, type RunResources, type RunSecrets,
 } from './lib';
 
@@ -431,6 +432,39 @@ async function modelFetch(runId: string) {
   log(`model weights verified for run: sha256 ${LOCAL_MODEL.sha256}`);
 }
 
+/** Numeric runtime uid/gid of the built Autopilot image (restricted executor tmpfs ownership). */
+async function imageRuntimeUser(runId: string, config: RunConfig): Promise<{ uid: number; gid: number } | null> {
+  if (!config.e1Executor) return null;
+  const n = config.names;
+  if (!isOwnedName(runId, n.uidProbe)) throw new Error('uid probe name is not an owned run name');
+  const out = await must(['docker', 'run', '--rm', '--name', n.uidProbe, ...LABEL(runId), '--network', 'none', '--cap-drop', 'ALL',
+    '--security-opt', 'no-new-privileges:true', '--read-only', '--entrypoint', 'id', n.autopilotImage, '-u'], { timeoutMs: 60_000 });
+  const gid = await must(['docker', 'run', '--rm', '--name', n.uidProbe, ...LABEL(runId), '--network', 'none', '--cap-drop', 'ALL',
+    '--security-opt', 'no-new-privileges:true', '--read-only', '--entrypoint', 'id', n.autopilotImage, '-g'], { timeoutMs: 60_000 });
+  return { uid: Number(out), gid: Number(gid) };
+}
+
+/** Holds, releases or reports the model hold gate. Signals go only to the exact recorded, owned gate container. */
+async function modelHold(runId: string, action: string) {
+  const { config } = load(runId);
+  if (!config.model || config.topology !== 'egress-v1') throw new Error('model-hold requires an egress-v1 run with --with-model');
+  const n = config.names;
+  const row = (await allContainers()).find((r) => r.name === n.modelHold);
+  if (!row || !isOwnedContainer(runId, loadState(runId), row)) throw new Error(`${n.modelHold} is not running or not provably owned`);
+  if (action === 'hold') await must(['docker', 'kill', '--signal', 'USR1', row.id]);
+  else if (action === 'release') await must(['docker', 'kill', '--signal', 'USR2', row.id]);
+  else if (action !== 'status') throw new Error('model-hold action must be hold, release or status');
+  const read = async () => { const logs = await run(['docker', 'logs', row.id]); return parseHoldLog(`${logs.out}\n${logs.err}`); };
+  let state = await read();
+  // Wait (bounded) until the gate itself reports the requested state; never assume the signal landed.
+  for (const deadline = Date.now() + 10_000; action !== 'status' && state.held !== (action === 'hold') && Date.now() < deadline;) {
+    await Bun.sleep(100);
+    state = await read();
+  }
+  if (action !== 'status' && state.held !== (action === 'hold')) throw new Error(`model hold gate did not confirm ${action}`);
+  console.log(JSON.stringify({ held: state.held, connections: state.events.length, events: state.events.slice(-20) }));
+}
+
 async function upAutopilot(runId: string, config: RunConfig) {
   const p = paths(runId);
   const n = config.names;
@@ -492,6 +526,7 @@ async function upAutopilot(runId: string, config: RunConfig) {
 
   const hardened = ['--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true', '--dns', '127.0.0.1'];
   let modelIp: string | undefined;
+  let modelGateIp: string | undefined;
   const modelEnv: string[] = [];
   if (config.model) {
     if ((await run(['docker', 'image', 'inspect', LOCAL_MODEL.image])).code !== 0) {
@@ -500,6 +535,9 @@ async function upAutopilot(runId: string, config: RunConfig) {
     await assertVerifiedWeights(modelWeightsPath(runId));
     await dockerRunOwned(runId, n.model, modelRunArgs({ internalNetwork: n.internalNetwork, weightsPath: modelWeightsPath(runId), keyPath: modelKeyPath(runId) }));
     modelIp = await must(['docker', 'inspect', '-f', `{{(index .NetworkSettings.Networks "${n.internalNetwork}").IPAddress}}`, loadState(runId).containers[n.model]!]);
+    // Hold gate in front of the model; the Autopilot's canonical model URL reaches the model only through it.
+    await dockerRunOwned(runId, n.modelHold, modelHoldRunArgs({ internalNetwork: n.internalNetwork, scriptPath: join(HARNESS, 'model-hold.ts'), modelIp, bunImage: BUN_IMAGE }));
+    modelGateIp = await must(['docker', 'inspect', '-f', `{{(index .NetworkSettings.Networks "${n.internalNetwork}").IPAddress}}`, loadState(runId).containers[n.modelHold]!]);
     // Fixed endpoint facts for the runtime-owned Pi provider seam; the key is a read-only file, not env.
     modelEnv.push('-e', `ENC_ISO_MODEL_BASE_URL=http://127.0.0.1:${config.ports.model}/v1`, '-e', `ENC_ISO_MODEL_ID=${LOCAL_MODEL.id}`,
       '-e', 'ENC_ISO_MODEL_KEY_FILE=/run/secrets/enc-iso-model.key', '-v', `${modelKeyPath(runId)}:/run/secrets/enc-iso-model.key:ro`);
@@ -508,11 +546,11 @@ async function upAutopilot(runId: string, config: RunConfig) {
     '--network', n.internalNetwork, ...hardened, '-v', `${n.autopilotData}:/app/data`,
     '-e', 'WINGMAN_ISOLATED_TEST_RUNTIME=1', '-e', `WAPP_TOWER_URL=${config.urls.tower}`,
     '-e', `CONNECT_RELAYS=${config.urls.relay}`, '-e', `WINGMAN_BASE_URL=${config.urls.autopilot}`,
-    ...modelEnv, ...e1ExecutorEnv(config), n.autopilotImage,
+    ...modelEnv, ...e1ExecutorEnv(config), ...e1ExecutorLaunchArgs(config, await imageRuntimeUser(runId, config)), n.autopilotImage,
   ]);
   const apId = loadState(runId).containers[n.autopilot]!;
   const apIp = await must(['docker', 'inspect', '-f', `{{(index .NetworkSettings.Networks "${n.internalNetwork}").IPAddress}}`, apId]);
-  const plan = egressPlan(config, apIp, modelIp);
+  const plan = egressPlan(config, apIp, modelGateIp, MODEL_HOLD_PORT);
   const forwarderMount = ['-v', `${join(HARNESS, 'forwarder.ts')}:/enc-iso/forwarder.ts:ro`];
   await dockerRunOwned(runId, n.broker, [
     '--network', n.egressNetwork, ...hardened, '--read-only', '--user', '65534:65534',
@@ -531,7 +569,7 @@ async function upAutopilot(runId: string, config: RunConfig) {
   const agent = agents?.agents?.[0];
   (config as RunConfig & { autopilot?: unknown }).autopilot = {
     container: n.autopilot, image: await must(['docker', 'inspect', '--format', '{{.Image}}', apId]),
-    internalIp: apIp, brokerIp, modelIp: modelIp ?? null,
+    internalIp: apIp, brokerIp, modelIp: modelIp ?? null, modelGateIp: modelGateIp ?? null,
     agentId: agent?.agentId ?? null, botNpub: agent?.botNpub ?? null,
     defaultAgentProfileId: agents?.defaults?.defaultAgentProfileId ?? null,
   };
@@ -573,11 +611,12 @@ async function restartAutopilot(runId: string) {
   const row = (await allContainers()).find((r) => r.name === n.autopilot);
   if (!row || !isOwnedContainer(runId, state, row)) throw new Error(`${n.autopilot} is not running or not provably owned`);
   await must(['docker', 'restart', row.id], { timeoutMs: 120_000 });
-  const ap = (config as { autopilot?: { internalIp: string; brokerIp: string; modelIp?: string | null } }).autopilot;
+  const ap = (config as { autopilot?: { internalIp: string; brokerIp: string; modelIp?: string | null; modelGateIp?: string | null } }).autopilot;
   if (!ap) throw new Error('autopilot runtime facts missing from run.json');
   const apIp = await must(['docker', 'inspect', '-f', `{{(index .NetworkSettings.Networks "${n.internalNetwork}").IPAddress}}`, row.id]);
   if (apIp !== ap.internalIp) throw new Error(`autopilot internal IP changed on restart (${ap.internalIp} -> ${apIp}); rerun up`);
-  await startSidecar(runId, config, row.id, egressPlan(config, apIp, ap.modelIp ?? undefined).sidecar(ap.brokerIp));
+  if (config.model && !ap.modelGateIp) throw new Error('model run has no recorded model hold gate; rerun up');
+  await startSidecar(runId, config, row.id, egressPlan(config, apIp, ap.modelGateIp ?? undefined, MODEL_HOLD_PORT).sidecar(ap.brokerIp));
   await waitFor('autopilot health', async () => (await must(['docker', 'inspect', '--format', '{{.State.Health.Status}}', row.id])) === 'healthy', 300_000);
   log(`restarted ${n.autopilot}; network policy is container config and persists`);
 }
@@ -784,6 +823,14 @@ async function egressProbe(runId: string) {
       '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true', '--user', '65534:65534', '--read-only',
       '-e', `ENC_ISO_PROBES=${JSON.stringify(modelSpecs)}`, BUN_IMAGE, 'bun', '-e', PROBE_RUNNER], { timeoutMs: 300_000 });
     modelNsResults = modelNs.code === 0 ? JSON.parse(modelNs.out.split('\n').at(-1)!) : [{ name: 'model namespace probe', expect: 'open', actual: `error:${modelNs.err.slice(-200)}` }];
+    // The hold gate's namespace has no egress either (it may reach only the model on the internal net).
+    const gateRow = (await allContainers()).find((r) => r.name === n.modelHold);
+    if (!gateRow || !isOwnedContainer(runId, loadState(runId), gateRow)) throw new Error('model hold gate missing or not owned');
+    const gateNs = await run(['docker', 'run', '--rm', '--name', n.modelProbe, ...LABEL(runId), '--network', `container:${gateRow.id}`,
+      '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true', '--user', '65534:65534', '--read-only',
+      '-e', `ENC_ISO_PROBES=${JSON.stringify(modelSpecs)}`, BUN_IMAGE, 'bun', '-e', PROBE_RUNNER], { timeoutMs: 300_000 });
+    const gateResults: typeof results = gateNs.code === 0 ? JSON.parse(gateNs.out.split('\n').at(-1)!) : [{ name: 'model gate namespace probe', expect: 'open', actual: `error:${gateNs.err.slice(-200)}` }];
+    modelNsResults = [...modelNsResults, ...gateResults.map((r) => ({ ...r, name: `gate: ${r.name}` }))];
   }
   const all = [
     ...modelNsResults.map((r) => ({ ...r, identity: 'model-container-namespace' })),
@@ -900,6 +947,7 @@ async function down(runId: string) {
   await removeOwned(n.forwarder);
   if (config.topology === 'egress-v1') {
     await removeOwned(n.autopilot);
+    await removeOwned(n.modelHold);
     await removeOwned(n.model);
     await removeOwned(n.broker);
   } else {
@@ -980,7 +1028,7 @@ for (let i = 0; i < rest.length; i += 1) {
   if (next !== undefined && !next.startsWith('--')) { flags.set(rest[i]!.slice(2), next); i += 1; } else flags.set(rest[i]!.slice(2), '');
 }
 try {
-  if (!command || !runIdArg) throw new Error('usage: enc-iso.ts <init|preflight|up|status|stop|down|snapshot|egress-probe|restart-autopilot|model-fetch|model-smoke> <run> [options]');
+  if (!command || !runIdArg) throw new Error('usage: enc-iso.ts <init|preflight|up|status|stop|down|snapshot|egress-probe|restart-autopilot|model-fetch|model-smoke|model-hold> <run> [options]');
   const runId = validateRunId(runIdArg);
   if (command === 'init') await init(runId, flags);
   else if (command === 'preflight') await preflight(runId);
@@ -996,6 +1044,7 @@ try {
   else if (command === 'restart-autopilot') await restartAutopilot(runId);
   else if (command === 'model-fetch') await modelFetch(runId);
   else if (command === 'model-smoke') await modelSmoke(runId);
+  else if (command === 'model-hold') await modelHold(runId, rest[0] ?? 'status');
   else if (command === 'snapshot') await snapshot(runId, rest[0] ?? 'manual');
   else throw new Error(`unknown command ${command}`);
 } catch (error) {

@@ -6,21 +6,29 @@
 //   bun scripts/encryption-isolation/workflow/run.ts scan <run>          # server-side canary scan only
 //   bun scripts/encryption-isolation/workflow/run.ts identities <run>    # read-only F12 durable-identity precondition check
 //   bun scripts/encryption-isolation/workflow/run.ts bootstrap-identities <run>  # trusted fixture provisioning of the run's synthetic npubs (gated)
-//   bun scripts/encryption-isolation/workflow/run.ts milestone2 <run>    # gate check; bot steps blocked until their contract exists
+//   bun scripts/encryption-isolation/workflow/run.ts milestone2 <run>    # M2.0-M2.3 real bot, then F.6/F.4/F.5 (restarts only this run's AP)
+//   bun scripts/encryption-isolation/workflow/run.ts failures <run>      # F.1-F.3 UI-side failure scenarios (labelled HTTP-layer injection)
 //
-// The stack must already be up (`enc-iso.ts up <run>`); this runner never starts, stops or restarts
-// services. Every UI action goes through the selector contract in contract.ts. Private canaries,
+// The stack must already be up (`enc-iso.ts up <run>`); this runner never starts or stops services. The
+// only restart is milestone 2's ownership-verified `enc-iso restart-autopilot` of this run's AP (M2.3, F.4),
+// each followed by a fresh egress probe against the new container start. Every UI action goes through the selector contract in contract.ts. Private canaries,
 // identities, invitation links and backups stay in memory or in the run's 0700 private directory.
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { randomBytes } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { nip19 } from 'nostr-tools';
+import { createHash, randomBytes } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { canonicalWebRoot, diffLiveSnapshots, isOwnedProcess, newIdentity, validateRunId, type Identity, type LiveSnapshot, type RunConfig, type RunResources, type RunSecrets } from '../lib';
-import { CanaryScanner, canaryRef, generateCanaries, CANARY_IDS, type Canaries, type CanaryHit } from './canaries';
-import { STEPS, UI, blockedSteps, checkSelectors, forcedRollProblems, postRevocationDenials, postRevocationLeaks, prerequisiteBlock, protectedIds, streamsUsed, unclassifiedAfterRevocation, type StepStatus, type UiKey } from './contract';
+import { CanaryScanner, canaryRef, generateCanaries, CANARY_IDS, type Canaries } from './canaries';
+import { STEPS, UI, blockedSteps, checkSelectors, forcedRollProblems, postRevocationDenials, postRevocationLeaks, protectedIds, streamsUsed, unclassifiedAfterRevocation, type StepStatus, type UiKey } from './contract';
 import { fingerprintDrift, guardRun, latestEgressProbeProblem, loadedSourceProblem, milestoneGateProblems, newestSourceMtime, observeFingerprint, parseGateManifest, type Component, type Fingerprint, type GateManifest, type Milestone } from './gates';
 import { SIGNER_KIND, dumpProfileLocal, keyMaterialFindings, openProfile, pageSurface, safeScreenshot, scanProfileRequests, writeProfileEvidence, type Profile } from './browser';
 import { ownedContainerId, scanServerSide } from './server-scan';
+import { $, STATUS_TEXT, Session, createEncryptedWorkspace, rotateKey, sendThreadMention, sendThreadReply, startThread, verifiedCountBy, assertNoLocalPlaintext, backToWorkspace, connect, editDocumentBody, editTaskDescription, expectRendered, expectStatus, invite, login, removeMember, openPanel, sendMessage, syncAndAwaitState, verifiedRecord, visible, waitUntil } from './ui';
 import { bootstrapIdentities, checkDurableIdentities, runSqlInRunPostgres } from './identities';
+import { towerQuery, apControl, apGet, apHasExecutable, apInspect, apLogLines, apSnapshot, emissionCounts, latestInstruction, threadDigestFromTower, windowAudits } from './ap';
+import { CONTROL_PATHS, acceptInviteBody, judgeEmissions, judgeThreadReadBinding, lockBody, parseInviteToken, restoreBody, tokenFromInviteLink, tokenMismatches } from './bot';
+import { answerCarriesFact, assertQuestionExcludesFact } from './canaries';
+import { TAMPER_VARIANTS, loseFirstAcceptedResponse, tamperPulls } from './inject';
 
 const HARNESS = resolve(import.meta.dir, '..');
 const TOWER_ROOT = resolve(HARNESS, '../..');
@@ -133,107 +141,6 @@ async function plan(runId: string) {
   console.log(JSON.stringify(out, null, 2));
 }
 
-// ---------- step machinery ----------
-type StepResult = { id: string; title: string; status: StepStatus; detail: string; at: string };
-
-class Session {
-  readonly results = new Map<string, StepStatus>();
-  readonly rows: StepResult[] = [];
-  readonly secretsInMemory: string[] = [];
-
-  constructor(readonly canaries: Canaries, readonly missing: readonly UiKey[]) {}
-
-  /** Never let a canary, invitation link or backup reach evidence through an error message. */
-  scrub(text: string): string {
-    let out = text;
-    for (const id of CANARY_IDS) out = out.split(this.canaries[id]).join(`<canary:${id}>`);
-    for (const secret of this.secretsInMemory) if (secret) out = out.split(secret).join('<secret>');
-    return out.slice(0, 600);
-  }
-
-  async step(id: string, body: () => Promise<string | void>) {
-    const spec = STEPS.find((s) => s.id === id);
-    if (!spec) throw new Error(`unknown step ${id}`);
-    const at = new Date().toISOString();
-    const record = (status: StepStatus, detail: string) => {
-      this.results.set(id, status);
-      this.rows.push({ id, title: spec.title, status, detail: this.scrub(detail), at });
-      console.log(`[workflow] ${status.toUpperCase().padEnd(8)} ${id} ${spec.title}${detail ? ` — ${this.scrub(detail)}` : ''}`);
-    };
-    const missing = spec.needs.filter((key) => this.missing.includes(key));
-    if (missing.length) return record('blocked', `missing UI selectors: ${missing.join(', ')}`);
-    const prerequisite = prerequisiteBlock(spec, this.results);
-    if (prerequisite) return record('blocked', prerequisite);
-    try {
-      record('pass', (await body()) ?? '');
-    } catch (error) {
-      record('fail', (error as Error).message);
-    }
-  }
-}
-
-const $ = (profile: Profile, key: UiKey) => profile.page.locator(UI[key].selector);
-const STATUS_TEXT = { unlocked: 'Key held on this device', locked: 'Locked on this device', waiting: 'No key on this device' } as const;
-
-async function visible(profile: Profile, key: UiKey, timeout = 30_000) { await $(profile, key).first().waitFor({ state: 'visible', timeout }); }
-
-/** Signs in through the normal extension button when the sign-in screen is showing; no-op when already signed in. */
-async function login(profile: Profile) {
-  const button = $(profile, 'loginExtension');
-  if (await button.isVisible()) await button.click();
-}
-
-async function connect(profile: Profile, url: string) {
-  await $(profile, 'connectUrl').fill(url);
-  await $(profile, 'connectSubmit').click();
-  const confirm = $(profile, 'connectConfirm');
-  await confirm.or($(profile, 'createSubmit')).or($(profile, 'workspaceRow')).first().waitFor({ state: 'visible', timeout: 30_000 });
-  if (await confirm.isVisible()) await confirm.click();
-}
-
-async function openPanel(profile: Profile) {
-  if (!(await $(profile, 'accessCard').isVisible())) await $(profile, 'openAccessPanel').click();
-  await visible(profile, 'accessCard');
-}
-
-async function expectStatus(profile: Profile, text: string, timeout = 60_000) {
-  await profile.page.locator(`${UI.status.selector}:text-is("${text}")`).waitFor({ state: 'visible', timeout });
-}
-
-/** A record the UI rendered as verified, authored by `npub`, containing `text`. */
-function verifiedRecord(profile: Profile, text: string, npub?: string) {
-  const author = npub ? `[data-author-npub="${npub}"]` : '';
-  return profile.page.locator(`[data-e1-state="verified"]${author}`).filter({ hasText: text });
-}
-
-async function expectRendered(profile: Profile, text: string, npub?: string, timeout = 60_000) {
-  await verifiedRecord(profile, text, npub).first().waitFor({ state: 'visible', timeout });
-}
-
-function hitsIn(scanner: CanaryScanner, source: string, content: string): CanaryHit[] { return scanner.scan(source, content); }
-
-async function assertNoLocalPlaintext(profile: Profile, scanner: CanaryScanner, label: string, ids: readonly string[] = CANARY_IDS) {
-  const found = [
-    ...hitsIn(scanner, `${profile.name}:${label}:storage`, await dumpProfileLocal(profile)),
-    ...hitsIn(scanner, `${profile.name}:${label}:dom`, await pageSurface(profile.page)),
-  ].filter((hit) => ids.includes(hit.id));
-  if (found.length) throw new Error(`plaintext canaries present: ${found.map((h) => `${h.id}@${h.source}`).join(', ')}`);
-}
-
-async function invite(owner: Profile, recipient: Profile, recipientNpub: string, session: Session): Promise<void> {
-  await openPanel(owner);
-  await $(owner, 'inviteNpub').fill(recipientNpub);
-  await $(owner, 'inviteSubmit').click();
-  await visible(owner, 'inviteLink');
-  const link = await $(owner, 'inviteLink').inputValue();
-  session.secretsInMemory.push(link, new URL(link).hash);
-  // Same application on the recipient's own origin; path and secret fragment are unchanged.
-  const target = new URL(link);
-  const local = new URL(recipient.origin);
-  target.protocol = local.protocol; target.host = local.host;
-  await recipient.page.goto(target.toString(), { waitUntil: 'domcontentloaded' });
-}
-
 // ---------- milestone 1 ----------
 async function milestone1(runId: string, flags: Map<string, string>) {
   const run = loadRun(runId);
@@ -279,33 +186,25 @@ async function milestone1(runId: string, flags: Map<string, string>) {
     const B = await open('B', 'webB', ids.userB);
 
     await session.step('M1.1', async () => {
-      await login(A);
-      await connect(A, connectUrl ?? A.origin);
-      await $(A, 'createEncrypted').locator('input[type="checkbox"]').check();
-      await $(A, 'createSubmit').click();
-      await openPanel(A);
-      await expectStatus(A, STATUS_TEXT.unlocked);
-      workspaceId = (await $(A, 'accessCard').getAttribute('data-workspace-id')) ?? '';
-      if (!/^[0-9a-f-]{36}$/.test(workspaceId)) throw new Error('access card exposes no workspace UUID');
+      workspaceId = await createEncryptedWorkspace(A, connectUrl ?? A.origin);
       await shot(A, 'm1-1-created');
       return `workspace ${workspaceId}`;
     });
 
     await session.step('M1.2', async () => {
+      await backToWorkspace(A);
       await $(A, 'newThread').first().click();
-      await $(A, 'composer').first().fill(canaries.message);
-      await $(A, 'composer').first().press('Enter');
+      await sendMessage(A, canaries.message);
       await expectRendered(A, canaries.message, A.npub);
       await $(A, 'newTask').fill(canaries.taskTitle);
       await $(A, 'newTask').press('Enter');
       await expectRendered(A, canaries.taskTitle, A.npub);
-      await verifiedRecord(A, canaries.taskTitle).first().click();
-      await $(A, 'taskDescription').fill(canaries.taskBody);
-      await $(A, 'taskDescription').press('Tab');
+      await editTaskDescription(A, canaries.taskTitle, canaries.taskBody);
+      await expectRendered(A, canaries.taskBody, A.npub);
       await $(A, 'newDocument').first().click();
-      await $(A, 'docTitleInput').fill(canaries.docTitle);
-      await $(A, 'docCreateSubmit').click();
-      await $(A, 'docEditor').first().fill(canaries.docBody);
+      await $(A, 'newDocTitle').first().fill(canaries.docTitle);
+      await $(A, 'newDocSubmit').click();
+      await editDocumentBody(A, canaries.docBody);
       await expectRendered(A, canaries.docTitle, A.npub);
       await shot(A, 'm1-2-records');
     });
@@ -313,7 +212,7 @@ async function milestone1(runId: string, flags: Map<string, string>) {
     await session.step('M1.3', async () => {
       // F12: every synthetic identity signs in (durable identity) before it is exposed in an invite.
       await login(B);
-      await invite(A, B, B.npub, session);
+      await invite(A, B, B.npub, session.secretsInMemory);
       await login(B);
       await visible(B, 'joinBanner');
       await $(B, 'acceptInvite').click();
@@ -337,20 +236,20 @@ async function milestone1(runId: string, flags: Map<string, string>) {
     });
 
     await session.step('M1.5', async () => {
-      await verifiedRecord(B, canaries.taskTitle).first().click();
-      await $(B, 'taskDescription').fill(`${canaries.taskBody} ${canaries.editByB}`);
-      await $(B, 'taskDescription').press('Tab');
+      await backToWorkspace(B);
+      await editTaskDescription(B, canaries.taskTitle, `${canaries.taskBody} ${canaries.editByB}`);
       await expectRendered(A, canaries.editByB, B.npub, 90_000);
     });
 
     await session.step('M1.6', async () => {
       const C = await open('C', 'webB', extra.userC);
       await login(C);
-      await invite(A, C, C.npub, session);
+      await invite(A, C, C.npub, session.secretsInMemory);
       await login(C);
       await $(C, 'acceptInvite').click();
       await visible(C, 'composerLocked');
       if (await C.page.locator('input[type="file"]:enabled').count()) throw new Error('an enabled file input is available to a member without a grant');
+      await $(C, 'paletteOpen').click();
       await $(C, 'searchInput').fill(canaries.message.split(' ').at(-1)!);
       await C.page.waitForTimeout(2000);
       await assertNoLocalPlaintext(C, scanner, 'no-grant');
@@ -379,15 +278,22 @@ async function milestone1(runId: string, flags: Map<string, string>) {
       await B.context.setOffline(true);
       await openPanel(A);
       await $(A, 'rotate').click();
+      await visible(A, 'rotationPreview');
+      await $(A, 'rotateConfirm').click();
       await expectStatus(A, STATUS_TEXT.unlocked);
       if (await $(A, 'retry').isVisible()) throw new Error('rotation left an unconfirmed change');
-      await $(A, 'composer').first().fill(canaries.postRollMessage);
-      await $(A, 'composer').first().press('Enter');
+      await sendMessage(A, canaries.postRollMessage);
       await expectRendered(A, canaries.postRollMessage, A.npub);
       await B.context.setOffline(false);
       await openPanel(B);
       await $(B, 'sync').click();
+      await expectStatus(B, STATUS_TEXT.unlocked, 90_000);
+      await B.page.locator(`${UI.notice.selector}:has-text("This device holds the current workspace key.")`).waitFor({ state: 'visible', timeout: 30_000 });
+      await backToWorkspace(B);
       await expectRendered(B, canaries.postRollMessage, A.npub, 90_000);
+      // F1: the roll grant was durable on the server; A has nothing left to redeliver.
+      await openPanel(A);
+      if (await $(A, 'retrySharing').isVisible()) throw new Error('A still has undelivered roll grants after B caught up');
     });
 
     await session.step('M1.9', async () => {
@@ -413,23 +319,18 @@ async function milestone1(runId: string, flags: Map<string, string>) {
 
     await session.step('M1.10', async () => {
       // A's state before removal: the policy generation the no-forced-roll check compares against.
-      await openPanel(A);
-      await $(A, 'sync').click();
-      await A.page.waitForTimeout(3000);
-      await $(A, 'memberAdmin').waitFor({ state: 'visible', timeout: 30_000 }).catch(async () => { await openPanel(A); });
-      await A.page.locator(`${UI.memberRemove.selector}[data-member-npub="${B.npub}"]`).click();
+      await syncAndAwaitState(A);
+      await removeMember(A, B.npub);
       const revokedAt = new Date().toISOString();
-      await $(A, 'composer').first().fill(canaries.afterRevokeByA);
-      await $(A, 'composer').first().press('Enter');
+      await sendMessage(A, canaries.afterRevokeByA);
       await expectRendered(A, canaries.afterRevokeByA, A.npub);
       await openPanel(B);
       await $(B, 'sync').click();
+      await backToWorkspace(B).catch(() => {});
       const composer = $(B, 'composer').first();
       if (await composer.isEditable().catch(() => false)) { await composer.fill(canaries.postRevokeWriteByB); await composer.press('Enter'); }
-      await B.page.waitForTimeout(10_000);
-      await openPanel(A);
-      await $(A, 'sync').click();
-      await A.page.waitForTimeout(3000);
+      await waitUntil(() => B.responses.some((r) => r.at > revokedAt && r.url.includes(workspaceId) && r.status >= 400), 60_000, 'a denied request for the removed member');
+      await syncAndAwaitState(A);
       const ids = protectedIds([...A.requests, ...B.requests], workspaceId, revokedAt);
       const leaks = postRevocationLeaks(B.responses, ids, revokedAt);
       if (leaks.length) throw new Error(`removed member still served: ${JSON.stringify(leaks.slice(0, 5))}`);
@@ -558,16 +459,456 @@ async function scanOnly(runId: string) {
   else if (report.incompleteRequired.length) process.exitCode = 9;
 }
 
-async function milestone2(runId: string) {
+/** Runs `enc-iso <args>` and returns its last stdout line parsed as JSON (e.g. model-hold status). */
+async function encIsoJson(args: string[]): Promise<Record<string, unknown>> {
+  const proc = Bun.spawn(['bun', join(HARNESS, 'enc-iso.ts'), ...args], { cwd: TOWER_ROOT, stdout: 'pipe', stderr: 'inherit' });
+  const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+  if (code !== 0) throw new Error(`enc-iso ${args[0]} failed`);
+  return JSON.parse(out.trim().split('\n').at(-1) ?? '{}');
+}
+
+const hexOf = (npub: string) => nip19.decode(npub).data as string;
+// After the first bot reply, keep watching this long so a duplicate reply would be seen (not a race wait).
+const DUPLICATE_WINDOW_MS = 20_000;
+const BOT_QUESTION = 'What is the code word I mentioned earlier in this thread? Reply with the code word.';
+const NEUTRAL_ROOT = 'Pilot thread';
+
+/** Shared setup for milestone 2: guard, gates, identities, canaries, evidence and the fixed bot facts. */
+async function milestone2Context(runId: string) {
   const run = loadRun(runId);
   const r = await readiness(run, 'milestone2');
   const problems = [...r.runProblems, ...r.gateProblems];
   if (!run.config.e1Executor) problems.push('autopilot: run not initialised with --e1-executor (restricted executor mode)');
-  // The bot join (shared OOB invite token + Autopilot fetching its own grants) has no agreed contract
-  // yet; the runner refuses to improvise one. See the handoff PATH.md, question Q2.
-  problems.push('bot join contract (OOB invite token format and Autopilot self-fetch of grants) not agreed');
-  console.log(JSON.stringify({ milestone2: 'blocked', problems }, null, 2));
-  process.exitCode = 6;
+  const botNpub = (run.config as RunConfig & { autopilot?: { botNpub?: string | null } }).autopilot?.botNpub ?? null;
+  if (!botNpub) problems.push('autopilot: no recorded bot npub (run up first)');
+  return { run, r, problems, botNpub };
+}
+
+async function milestone2(runId: string, flags: Map<string, string>) {
+  const { run, r, problems, botNpub } = await milestone2Context(runId);
+  if (problems.length) {
+    console.error(JSON.stringify({ refused: true, problems }, null, 2));
+    process.exitCode = 6;
+    return;
+  }
+  const bot = botNpub!;
+  const botHex = hexOf(bot);
+  const canaries = runPrivate<Canaries>(run, 'canaries.json', generateCanaries);
+  const extra = runPrivate<{ userC: Identity }>(run, 'workflow-identities.json', () => ({ userC: newIdentity() }));
+  const durable = await checkDurableIdentities(runId, run.config, run.state, workflowNpubs(run, extra.userC, true));
+  if (durable.missing.length) {
+    console.error(JSON.stringify({ refused: true, reason: 'durable identity precondition (F12) not met; run bootstrap-identities after up', missing: durable.missing }, null, 2));
+    process.exitCode = 6;
+    return;
+  }
+  const scanner = new CanaryScanner(canaries);
+  const session = new Session(canaries, r.selectors.missing);
+  const evidence = join(run.evidence, `workflow-m2-${stamp()}`);
+  mkdirSync(evidence, { recursive: true });
+  const ids = run.secrets.identities;
+  const aHex = ids.userA.pubkeyHex;
+  const ref = () => ({ config: run.config, state: loadRun(runId).state });
+  const scrub = (text: string) => session.scrub(text);
+  const connectUrl = flags.get('connect-url') === 'origin' ? null : run.config.urls.tower;
+  const profiles: Profile[] = [];
+  let workspaceId = '';
+  let threadReady = false;
+  const evidenceRows: Record<string, unknown> = {};
+  await spawnEncIso(['snapshot', runId, 'workflow2-pre']);
+
+  /** One bot question under the given control; returns the instruction plus before/after evidence. */
+  const askBot = async (A: Profile, label: string, control: { beforeRelease?: (instruction: { instruction_uuid: string; m_event_id: string }) => Promise<void> } = {}) => {
+    const t0 = new Date(Date.now() - 1000).toISOString();
+    const lock = await apControl(ref(), CONTROL_PATHS.lock, lockBody(bot), scrub);
+    if (!lock.ok) throw new Error(`bot lock refused: ${lock.error}`);
+    const apBefore = await apSnapshot(ref(), workspaceId);
+    const logsBefore = await apLogLines(ref());
+    const botRowsBefore = await verifiedCountBy(A, bot);
+    await sendThreadMention(A, bot.slice(0, 12), bot, BOT_QUESTION);
+    let instruction: { instruction_uuid: string; m_event_id: string; status: string } | null = null;
+    await waitUntil(async () => { instruction = await latestInstruction(ref(), workspaceId, aHex, t0); return instruction?.status === 'admitted'; }, 60_000, `${label}: the question admitted by Tower as an instruction`);
+    const queued = await apSnapshot(ref(), workspaceId);
+    if (queued.claims.some((c) => c.instruction_uuid === instruction!.instruction_uuid)) throw new Error(`${label}: the instruction was claimed while the bot was locked`);
+    const expected = await threadDigestFromTower(ref(), workspaceId, instruction!.m_event_id);
+    if (control.beforeRelease) await control.beforeRelease(instruction!);
+    return { t0, apBefore, logsBefore, botRowsBefore, instruction: instruction!, expected };
+  };
+  const release = async () => {
+    const restore = await apControl(ref(), CONTROL_PATHS.restore, restoreBody(bot, workspaceId), scrub);
+    if (!restore.ok) throw new Error(`bot restore refused: ${restore.error}`);
+  };
+
+  try {
+    await session.step('M2.0', async () => {
+      const inspect = await apInspect(ref());
+      const env = new Set(inspect.env);
+      const findings: string[] = [];
+      if (!env.has('WINGMAN_E1_RESTRICTED_EXECUTOR_HOST=1')) findings.push('restricted executor flag not set');
+      for (const key of ['ENC_ISO_MODEL_BASE_URL', 'ENC_ISO_MODEL_ID', 'ENC_ISO_MODEL_KEY_FILE']) if (![...env].some((e) => e.startsWith(`${key}=`))) findings.push(`${key} missing`);
+      if ([...env].some((e) => /deterministic/i.test(e))) findings.push('deterministic executor configured');
+      const tmpfs = inspect.tmpfs['/app/data/workspace-e1-executor'] ?? '';
+      for (const option of ['noexec', 'nosuid', 'nodev', 'mode=0700']) if (!tmpfs.includes(option)) findings.push(`executor tmpfs lacks ${option}`);
+      if (!(inspect.memory > 0 && inspect.memory === inspect.memorySwap)) findings.push('swap not disabled (memory != memory-swap)');
+      if (!(await apHasExecutable(ref(), 'test -x "${WINGMAN_E1_PI_CLI:-/usr/local/bin/pi}" && command -v "${WINGMAN_E1_NODE:-node}" >/dev/null'))) findings.push('pi or node missing');
+      if (!latestModelSmokePassedAfter(run.evidence, inspect.startedAt)) findings.push('no passing model-smoke evidence after the current AP start');
+      const agents = await apGet(ref(), '/api/agent-chat/agents');
+      writeFileSync(join(evidence, 'm2-0-agents.json'), JSON.stringify(agents, null, 2) + '\n');
+      if (findings.length) throw new Error(findings.join('; '));
+      return `AP ${inspect.image.slice(0, 19)} started ${inspect.startedAt}; restricted executor, pinned model env, private tmpfs, no swap`;
+    });
+
+    const A = await openProfile({ name: 'A', origin: run.config.urls.webA, identity: ids.userA, profileDir: join(run.dir, 'browsers', `workflow2-A-${stamp()}`), towerOrigin: run.config.urls.tower, headed: flags.has('headed') });
+    profiles.push(A);
+
+    await session.step('M2.1', async () => {
+      workspaceId = await createEncryptedWorkspace(A, connectUrl ?? A.origin);
+      await openPanel(A);
+      await $(A, 'inviteNpub').fill(bot);
+      await $(A, 'inviteSubmit').click();
+      await visible(A, 'inviteLink');
+      const link = await $(A, 'inviteLink').inputValue();
+      session.secretsInMemory.push(link);
+      const tokenText = tokenFromInviteLink(link);
+      session.secretsInMemory.push(tokenText);
+      const token = parseInviteToken(tokenText);
+      session.secretsInMemory.push(token.inviteSecret);
+      const mismatch = tokenMismatches(token, { workspaceId, inviterHex: aHex, towerOrigin: run.config.urls.tower });
+      if (mismatch.length) throw new Error(`invite token mismatch: ${mismatch.join('; ')}`);
+      const accepted = await apControl(ref(), CONTROL_PATHS.acceptInvite, acceptInviteBody(bot, tokenText), scrub);
+      if (!accepted.ok) throw new Error(`accept-invite refused: ${accepted.error}`);
+      if (!['rp_accepted', 'rp_pending'].includes(String(accepted.json.state))) throw new Error(`unexpected accept-invite state ${String(accepted.json.state)}`);
+      await $(A, 'refreshPending').click();
+      const row = $(A, 'pendingItem').and(A.page.locator(`[data-recipient-npub="${bot}"]`));
+      await row.waitFor({ state: 'visible', timeout: 90_000 });
+      if (!(await $(A, 'shareHistory').isChecked())) throw new Error('share-history is not checked by default');
+      await row.locator(UI.confirmAccess.selector).click();
+      await waitUntil(async () => (await apSnapshot(ref(), workspaceId)).pendingInvites.some((p) => p.bot_pubkey === botHex && p.state === 'installed'), 180_000, 'the bot to self-install its grant');
+      return `accept-invite ${String(accepted.json.state)}; grant installed by the AP poll`;
+    });
+
+    await session.step('M2.2', async () => {
+      assertQuestionExcludesFact(BOT_QUESTION, canaries.botFact);
+      assertQuestionExcludesFact(NEUTRAL_ROOT, canaries.botFact);
+      await startThread(A, NEUTRAL_ROOT);
+      await sendThreadReply(A, `Remember this code word: ${canaries.botFact}`);
+      await expectRendered(A, canaries.botFact, A.npub);
+      threadReady = true;
+      const asked = await askBot(A, 'M2.2');
+      if (asked.expected.count < 2) throw new Error('thread T must hold the fact reply and the question');
+      await release();
+      await waitUntil(async () => (await verifiedCountBy(A, bot)) > asked.botRowsBefore, 300_000, 'a verified bot reply');
+      await A.page.waitForTimeout(DUPLICATE_WINDOW_MS);
+      const replies = A.page.locator(`[data-e1-state="verified"][data-author-npub="${bot}"]`);
+      const replyText = await replies.nth(asked.botRowsBefore).innerText();
+      const apAfter = await apSnapshot(ref(), workspaceId);
+      const window = windowAudits(asked.logsBefore, await apLogLines(ref()));
+      const binding = judgeThreadReadBinding({ before: asked.apBefore, after: apAfter, toolAudits: window.tool, brokerAudits: window.broker, expectedDigest: asked.expected.digest });
+      const emissions = await emissionCounts(ref(), { ws: workspaceId, bot_hex: botHex, bot_npub: bot, harness_hex: aHex, t0: asked.t0 });
+      const findings = [
+        ...binding.problems,
+        ...judgeEmissions(emissions),
+        ...window.actions.filter((action) => action !== 'thread_read').map((action) => `unexpected tool action ${action}`),
+        ...(answerCarriesFact(replyText, canaries.botFact) ? [] : ['bot reply does not carry the private fact']),
+        ...((await verifiedCountBy(A, bot)) !== asked.botRowsBefore + 1 ? ['more than one bot reply'] : []),
+      ];
+      evidenceRows.m22 = { instruction: asked.instruction.instruction_uuid, executionId: binding.executionId, sessionId: binding.sessionId, threadReads: binding.threadReads, expectedCount: asked.expected.count, emissions: { ...emissions, botRevisions: emissions.botRevisions.length }, actions: window.actions };
+      if (findings.length) throw new Error(findings.join('; '));
+      return `execution ${binding.executionId}; ${binding.threadReads} thread_read; digest over ${asked.expected.count} signed M ids matched`;
+    });
+
+    await session.step('M2.3', async () => {
+      const before = (await apInspect(ref())).startedAt;
+      await spawnEncIso(['restart-autopilot', runId]);
+      const after = (await apInspect(ref())).startedAt;
+      if (!(Date.parse(after) > Date.parse(before))) throw new Error('AP StartedAt did not advance on restart');
+      await spawnEncIso(['egress-probe', runId]);
+      const problem = latestEgressProbeProblem(run.evidence, true, after);
+      if (problem) throw new Error(`egress after restart: ${problem}`);
+      return `restart ${before} -> ${after}; fresh egress probe passed`;
+    });
+
+    await session.step('F.6', async () => {
+      if (!threadReady) throw new Error('thread not prepared');
+      const asked = await askBot(A, 'F.6', { beforeRelease: async () => { await rotateKey(A); await backToWorkspace(A); } });
+      await release();
+      await waitUntil(async () => {
+        const snap = await apSnapshot(ref(), workspaceId);
+        return snap.outcomes.some((o) => o.instruction_uuid === asked.instruction.instruction_uuid) || (await A.page.locator(UI.staleInstruction.selector).count()) > 0;
+      }, 180_000, 'a refusal outcome or a stale notice for the stale instruction');
+      const after = await apSnapshot(ref(), workspaceId);
+      if (after.claims.some((c) => c.instruction_uuid === asked.instruction.instruction_uuid && c.state === 'completed')) throw new Error('the stale instruction was executed');
+      await A.page.locator(UI.staleInstruction.selector).last().waitFor({ state: 'visible', timeout: 60_000 });
+      const repliesBefore = await verifiedCountBy(A, bot);
+      await A.page.locator(UI.askAgain.selector).last().click();
+      await waitUntil(async () => (await verifiedCountBy(A, bot)) > repliesBefore, 300_000, 'one bot reply to the explicit resend');
+      await A.page.waitForTimeout(DUPLICATE_WINDOW_MS);
+      const finalCount = await verifiedCountBy(A, bot);
+      if (finalCount !== repliesBefore + 1) throw new Error(`expected exactly one reply after resend, saw ${finalCount - repliesBefore}`);
+      const outcome = after.outcomes.find((o) => o.instruction_uuid === asked.instruction.instruction_uuid)?.outcome ?? 'not listed';
+      return `stale instruction outcome ${outcome}; one reply after Ask again`;
+    });
+
+    await session.step('F.4', async () => {
+      if (!threadReady) throw new Error('thread not prepared');
+      const asked = await askBot(A, 'F.4', { beforeRelease: async () => { await encIsoJson(['model-hold', runId, 'hold']); } });
+      await release();
+      let claim: { execution_id: string; lease_generation: number } | undefined;
+      await waitUntil(async () => {
+        claim = (await apSnapshot(ref(), workspaceId)).claims.find((c) => c.instruction_uuid === asked.instruction.instruction_uuid && c.state === 'claimed');
+        return Boolean(claim);
+      }, 180_000, 'the claim (lease 1) while the model is held');
+      const gate = await encIsoJson(['model-hold', runId, 'status']);
+      if (!(gate.held === true && Number(gate.connections) > 0)) throw new Error('no held model connection observed before restart');
+      const startedBefore = (await apInspect(ref())).startedAt;
+      await spawnEncIso(['restart-autopilot', runId]);
+      const startedAfter = (await apInspect(ref())).startedAt;
+      if (!(Date.parse(startedAfter) > Date.parse(startedBefore))) throw new Error('AP StartedAt did not advance on restart');
+      await spawnEncIso(['egress-probe', runId]);
+      const egress = latestEgressProbeProblem(run.evidence, true, startedAfter);
+      if (egress) throw new Error(`egress after restart: ${egress}`);
+      await encIsoJson(['model-hold', runId, 'release']);
+      await waitUntil(async () => (await verifiedCountBy(A, bot)) > asked.botRowsBefore, 300_000, 'the resumed bot reply');
+      await A.page.waitForTimeout(DUPLICATE_WINDOW_MS);
+      const done = (await apSnapshot(ref(), workspaceId)).claims.find((c) => c.instruction_uuid === asked.instruction.instruction_uuid);
+      const findings: string[] = [];
+      if (!done || done.state !== 'completed') findings.push(`claim not completed (${done?.state ?? 'missing'})`);
+      if (done && done.execution_id !== claim!.execution_id) findings.push('execution_id changed across the restart');
+      if (done && !(done.lease_generation > claim!.lease_generation)) findings.push('lease generation did not advance across the restart');
+      if ((await verifiedCountBy(A, bot)) !== asked.botRowsBefore + 1) findings.push('not exactly one bot reply');
+      if (findings.length) throw new Error(findings.join('; '));
+      return `execution ${done!.execution_id} lease ${claim!.lease_generation} -> ${done!.lease_generation}; one reply; fresh egress`;
+    });
+
+    await session.step('F.5', async () => {
+      if (!threadReady) throw new Error('thread not prepared');
+      const gateBefore = await encIsoJson(['model-hold', runId, 'status']);
+      const asked = await askBot(A, 'F.5', { beforeRelease: async () => {
+        await removeMember(A, bot);
+        await backToWorkspace(A);
+      } });
+      await release();
+      await waitUntil(async () => (await apSnapshot(ref(), workspaceId)).outcomes.some((o) => o.instruction_uuid === asked.instruction.instruction_uuid), 120_000, 'an outcome for the revoked instruction')
+        .catch(() => { /* not listed for a removed bot is also acceptable; judged below */ });
+      const after = await apSnapshot(ref(), workspaceId);
+      const gateAfter = await encIsoJson(['model-hold', runId, 'status']);
+      const findings: string[] = [];
+      if (after.claims.some((c) => c.instruction_uuid === asked.instruction.instruction_uuid)) findings.push('the revoked instruction was claimed');
+      if (Number(gateAfter.connections) !== Number(gateBefore.connections)) findings.push('a model connection was made after revocation');
+      if ((await verifiedCountBy(A, bot)) !== asked.botRowsBefore) findings.push('the bot replied after revocation');
+      if (findings.length) throw new Error(findings.join('; '));
+      const outcome = after.outcomes.find((o) => o.instruction_uuid === asked.instruction.instruction_uuid)?.outcome ?? 'not listed (bot removed)';
+      return `queued then revoked: outcome ${outcome}; no claim, no model connection, no reply`;
+    });
+  } finally {
+    const findings: string[] = [];
+    for (const profile of profiles) {
+      writeProfileEvidence(evidence, profile);
+      const reqHits = scanProfileRequests(profile, scanner);
+      if (reqHits.length) findings.push(`request canaries ${profile.name}: ${reqHits.map((h) => `${h.id}@${h.source}`).join('; ')}`);
+      if (profile.requests.some((req) => session.secretsInMemory.some((secret) => secret.length > 8 && `${req.url}\n${req.bodyBase64 ? Buffer.from(req.bodyBase64, 'base64').toString('latin1') : ''}`.includes(secret.replace(/^#/, ''))))) findings.push(`client-only invite secret sent to server by ${profile.name}`);
+    }
+    const server = await scanServerSide({ runDir: run.dir, config: run.config, secrets: run.secrets, state: loadRun(runId).state, scanner, milestone: 2 });
+    writeFileSync(join(evidence, 'server-scan.json'), JSON.stringify(server, null, 2) + '\n');
+    if (server.hits.length) findings.push(`server-side canaries: ${server.hits.map((h) => `${h.id}@${h.source}`).join('; ')}`);
+    if (server.incompleteRequired.length) findings.push(`required server sources not read: ${server.incompleteRequired.join('; ')}`);
+    const drift = fingerprintDrift(r.observed, await observeGated(r.manifest));
+    if (drift.length) findings.push(`gated source changed during the run: ${drift.join(', ')}`);
+    await spawnEncIso(['snapshot', runId, 'workflow2-post']);
+    const diff = diffLiveSnapshots(runId, readSnapshot(run, 'workflow2-pre'), readSnapshot(run, 'workflow2-post'));
+    writeFileSync(join(evidence, 'live-diff.json'), JSON.stringify(diff, null, 2) + '\n');
+    if (!diff.ok) findings.push(`live containers changed: ${JSON.stringify(diff)}`);
+    session.rows.push({ id: 'M2.privacy', title: 'Milestone 2 privacy scan, signer audit, source drift and live diff', status: findings.length ? 'fail' : 'pass', detail: session.scrub(findings.join(' | ')), at: new Date().toISOString() });
+    for (const profile of profiles) await profile.context.close().catch(() => {});
+    const summary = {
+      run: runId, at: new Date().toISOString(), signer: SIGNER_KIND, workspaceId, bot,
+      sources: Object.fromEntries(Object.entries(r.observed).map(([k, fp]) => [k, { commit: fp.commit, diffSha256: fp.diffSha256 }])),
+      canaries: CANARY_IDS.map((id) => canaryRef(id, canaries[id])),
+      evidence: evidenceRows,
+      notes: ['Tower request access log: not available (not used as evidence)', 'workspace key absence from model input: not directly observable; relies on AP review'],
+      steps: [
+        ...session.rows,
+        ...STEPS.filter((step) => step.milestone >= 2 && !session.results.has(step.id) && !['F.1', 'F.2', 'F.3'].includes(step.id))
+          .map((step) => ({ id: step.id, title: step.title, status: 'blocked' as StepStatus, detail: 'not executed: run aborted before this step', at: '' })),
+      ],
+    };
+    writeFileSync(join(evidence, 'results.json'), JSON.stringify(summary, null, 2) + '\n');
+    console.log(`[workflow] evidence: ${evidence}`);
+    if (summary.steps.some((row) => row.status !== 'pass')) process.exitCode = 7;
+  }
+}
+
+/**
+ * F.1-F.3 (UI-side failure scenarios) in a fresh encrypted workspace with A and B. Harness HTTP-layer
+ * injection is labelled as such in evidence; every user action is still the normal UI.
+ */
+async function failures(runId: string, flags: Map<string, string>) {
+  const run = loadRun(runId);
+  const r = await readiness(run, 'milestone1');
+  if (r.runProblems.length || r.gateProblems.length) {
+    console.error(JSON.stringify({ refused: true, runProblems: r.runProblems, gateProblems: r.gateProblems }, null, 2));
+    process.exitCode = 6;
+    return;
+  }
+  const canaries = runPrivate<Canaries>(run, 'canaries.json', generateCanaries);
+  const extra = runPrivate<{ userC: Identity }>(run, 'workflow-identities.json', () => ({ userC: newIdentity() }));
+  const durable = await checkDurableIdentities(runId, run.config, run.state, workflowNpubs(run, extra.userC, false));
+  if (durable.missing.length) { console.error(JSON.stringify({ refused: true, missing: durable.missing }, null, 2)); process.exitCode = 6; return; }
+  const scanner = new CanaryScanner(canaries);
+  const session = new Session(canaries, r.selectors.missing);
+  const evidence = join(run.evidence, `workflow-failures-${stamp()}`);
+  mkdirSync(evidence, { recursive: true });
+  const ids = run.secrets.identities;
+  const connectUrl = flags.get('connect-url') === 'origin' ? null : run.config.urls.tower;
+  const headed = flags.has('headed');
+  const profiles: Profile[] = [];
+  const injections: Record<string, unknown> = {};
+  const dirA = join(run.dir, 'browsers', `workflow-f-A-${stamp()}`);
+  const open = async (name: string, role: 'webA' | 'webB', identity: Identity, profileDir: string) => {
+    const profile = await openProfile({ name, origin: run.config.urls[role], identity, profileDir, towerOrigin: run.config.urls.tower, headed });
+    profiles.push(profile);
+    return profile;
+  };
+  let workspaceId = '';
+  const ref = () => ({ config: run.config, state: loadRun(runId).state });
+  await spawnEncIso(['snapshot', runId, 'failures-pre']);
+  try {
+    let A = await open('A', 'webA', ids.userA, dirA);
+    const B = await open('B', 'webB', ids.userB, join(run.dir, 'browsers', `workflow-f-B-${stamp()}`));
+    // Fixture for F.1: a workspace with one A message that B holds the key for (normal UI invite flow).
+    await session.step('M1.1', async () => { workspaceId = await createEncryptedWorkspace(A, connectUrl ?? A.origin); return `workspace ${workspaceId}`; });
+
+    await session.step('F.1', async () => {
+      await backToWorkspace(A);
+      await $(A, 'newThread').first().click();
+      await sendMessage(A, canaries.message);
+      await expectRendered(A, canaries.message, A.npub);
+      await login(B);
+      await invite(A, B, B.npub, session.secretsInMemory);
+      await login(B);
+      await $(B, 'acceptInvite').click();
+      await openPanel(A);
+      await $(A, 'refreshPending').click();
+      const row = $(A, 'pendingItem').and(A.page.locator(`[data-recipient-npub="${B.npub}"]`));
+      await row.waitFor({ state: 'visible', timeout: 60_000 });
+      await row.locator(UI.confirmAccess.selector).click();
+      await $(B, 'checkAccess').click();
+      await expectRendered(B, canaries.message, A.npub, 90_000);
+      const results: Record<string, string> = {};
+      for (const variant of TAMPER_VARIANTS) {
+        const seen: string[] = [];
+        const stop = await tamperPulls(B.context, /\/api\/v4\/flightdeck-pg\/workspaces\/[^/]+\/channels\/[^/]+\/messages/, variant, extra.userC.pubkeyHex, seen);
+        const writesBefore = B.requests.filter((q) => q.method !== 'GET').length;
+        await B.page.reload({ waitUntil: 'domcontentloaded' });
+        await login(B);
+        await waitUntil(() => seen.length > 0, 60_000, `a pulled E1 row to tamper (${variant})`);
+        const tampered = B.page.locator(`[data-record-id="${seen[0]}"]`);
+        await waitUntil(async () => (await tampered.count()) === 0 || (await tampered.first().getAttribute('data-e1-state')) !== 'verified', 30_000, `tampered row not verified (${variant})`)
+          .catch(() => { throw new Error(`tampered row rendered as verified (${variant})`); });
+        if (await verifiedRecord(B, canaries.message).count()) throw new Error(`tampered message canary rendered as verified (${variant})`);
+        if (B.requests.filter((q) => q.method !== 'GET').length !== writesBefore) throw new Error(`B wrote after a tampered pull (${variant})`);
+        await stop();
+        results[variant] = (await tampered.count()) ? String(await tampered.first().getAttribute('data-e1-state')) : 'not rendered';
+      }
+      await B.page.reload({ waitUntil: 'domcontentloaded' });
+      await login(B);
+      await expectRendered(B, canaries.message, A.npub, 90_000);
+      injections.F1 = { kind: 'harness response tamper on B pulls', results };
+      return `tampered rows: ${JSON.stringify(results)}; clean pull verified again`;
+    });
+
+    await session.step('F.2', async () => {
+      await backToWorkspace(A);
+      const t0 = new Date(Date.now() - 1000).toISOString();
+      const lost = await loseFirstAcceptedResponse(A.context, /\/api\/v4\/flightdeck-pg\/workspaces\/[^/]+\/channels\/[^/]+\/messages$/);
+      await sendMessage(A, canaries.lostAckMessage);
+      const first = await lost.done;
+      if (first.status >= 300) throw new Error(`the injected write was not accepted by Tower (${first.status})`);
+      await waitUntil(() => A.requests.some((q) => q.at > t0 && /\/encryption\/receipts\//.test(q.url)) || A.requests.filter((q) => q.at > t0 && q.method === 'POST' && /\/messages$/.test(q.url)).length > 1, 120_000, 'receipt reconciliation or an exact retry after the lost response');
+      await expectRendered(A, canaries.lostAckMessage, A.npub, 120_000);
+      await A.page.waitForTimeout(DUPLICATE_WINDOW_MS);
+      const rendered = await verifiedRecord(A, canaries.lostAckMessage).count();
+      const revisions = await towerQuery(ref(), `SELECT count(*) FROM flightdeck_pg_e1_record_revisions WHERE workspace_id = :'ws'::uuid AND author_pubkey = :'a' AND family = 'message' AND created_at >= :'t0'::timestamptz`, { ws: workspaceId, a: ids.userA.pubkeyHex, t0 });
+      const count = Number(revisions[0]?.[0] ?? NaN);
+      injections.F2 = { kind: 'harness: request delivered, response aborted', acceptedStatus: first.status, revisionsSince: count, rendered };
+      if (rendered !== 1 || count !== 1) throw new Error(`expected one revision and one rendered row, saw ${count} revision(s) and ${rendered} row(s)`);
+      return 'one revision server-side, one rendered row; reconciled after a lost accepted response';
+    });
+
+    await session.step('F.3', async () => {
+      await syncAndAwaitState(A);
+      const generationOf = (body: string) => Number(/"policy_generation"\s*:\s*(\d+)/.exec(body)?.[1] ?? NaN);
+      const before = generationOf(A.stateBodies.at(-1)!.body);
+      const policyPattern = /\/api\/v4\/flightdeck-pg\/workspaces\/[^/]+\/encryption\/policy$/;
+      let heldBody: Buffer | null = null;
+      let delivered: () => void;
+      const deliveredOnce = new Promise<void>((resolve) => { delivered = resolve; });
+      await A.context.route(policyPattern, async (route) => {
+        if (route.request().method() !== 'POST') return route.continue();
+        heldBody = route.request().postDataBuffer();
+        await route.fetch();          // Tower accepts the rotation...
+        delivered();
+        await new Promise(() => {}); // ...but the browser never sees the response before it crashes.
+      });
+      await openPanel(A);
+      await $(A, 'rotate').click();
+      await visible(A, 'rotationPreview');
+      await $(A, 'rotateConfirm').click();
+      await deliveredOnce;
+      await A.context.close().catch(() => {});
+      profiles.splice(profiles.indexOf(A), 1);
+      A = await open('A-reopened', 'webA', ids.userA, dirA);
+      await login(A);
+      await openPanel(A);
+      await visible(A, 'pendingChange', 60_000);
+      const retryFrom = A.requests.length;
+      await $(A, 'retry').click();
+      await $(A, 'pendingChange').waitFor({ state: 'hidden', timeout: 60_000 });
+      const replay = A.requests.slice(retryFrom).find((q) => q.method === 'POST' && policyPattern.test(new URL(q.url).pathname));
+      const sha = (b: Buffer | null) => (b ? createHash('sha256').update(b).digest('hex') : null);
+      const replayBody = replay?.bodyBase64 ? Buffer.from(replay.bodyBase64, 'base64') : null;
+      await syncAndAwaitState(A);
+      const after = generationOf(A.stateBodies.at(-1)!.body);
+      injections.F3 = { kind: 'harness: policy POST delivered, response withheld, context closed', heldSha256: sha(heldBody), replaySha256: sha(replayBody), generation: [before, after] };
+      const findings: string[] = [];
+      if (!replay) findings.push('no policy replay after reopening');
+      else if (sha(replayBody) !== sha(heldBody)) findings.push('retry did not replay the identical frozen bytes');
+      if (after !== before + 1) findings.push(`policy generation moved ${before} -> ${after} (expected exactly +1)`);
+      if (findings.length) throw new Error(findings.join('; '));
+      return `pending change retried with identical bytes; generation ${before} -> ${after}`;
+    });
+  } finally {
+    const findings: string[] = [];
+    for (const profile of profiles) {
+      writeProfileEvidence(evidence, profile);
+      const reqHits = scanProfileRequests(profile, scanner);
+      if (reqHits.length) findings.push(`request canaries ${profile.name}: ${reqHits.map((h) => `${h.id}@${h.source}`).join('; ')}`);
+    }
+    const server = await scanServerSide({ runDir: run.dir, config: run.config, secrets: run.secrets, state: loadRun(runId).state, scanner, milestone: 1 });
+    writeFileSync(join(evidence, 'server-scan.json'), JSON.stringify(server, null, 2) + '\n');
+    if (server.hits.length) findings.push(`server-side canaries: ${server.hits.map((h) => `${h.id}@${h.source}`).join('; ')}`);
+    if (server.incompleteRequired.length) findings.push(`required server sources not read: ${server.incompleteRequired.join('; ')}`);
+    const drift = fingerprintDrift(r.observed, await observeGated(r.manifest));
+    if (drift.length) findings.push(`gated source changed during the run: ${drift.join(', ')}`);
+    await spawnEncIso(['snapshot', runId, 'failures-post']);
+    const diff = diffLiveSnapshots(runId, readSnapshot(run, 'failures-pre'), readSnapshot(run, 'failures-post'));
+    if (!diff.ok) findings.push(`live containers changed: ${JSON.stringify(diff)}`);
+    session.rows.push({ id: 'F.privacy', title: 'Failure-run privacy scan, source drift and live diff', status: findings.length ? 'fail' : 'pass', detail: session.scrub(findings.join(' | ')), at: new Date().toISOString() });
+    for (const profile of profiles) await profile.context.close().catch(() => {});
+    const steps = [...session.rows, ...['F.1', 'F.2', 'F.3'].filter((id) => !session.results.has(id)).map((id) => ({ id, title: STEPS.find((s) => s.id === id)!.title, status: 'blocked' as StepStatus, detail: 'not executed: run aborted before this step', at: '' }))];
+    writeFileSync(join(evidence, 'results.json'), JSON.stringify({ run: runId, workspaceId, signer: SIGNER_KIND, injections, steps }, null, 2) + '\n');
+    console.log(`[workflow] evidence: ${evidence}`);
+    if (steps.some((row) => row.status !== 'pass')) process.exitCode = 7;
+  }
+}
+
+/** Latest model-smoke evidence passed and was taken after the given AP start. */
+function latestModelSmokePassedAfter(evidenceDir: string, startedAt: string): boolean {
+  if (!existsSync(evidenceDir)) return false;
+  const files = readdirSync(evidenceDir).filter((f) => /^model-smoke-\d+\.json$/.test(f)).sort((a, b) => Number(a.match(/\d+/)![0]) - Number(b.match(/\d+/)![0]));
+  const last = files.at(-1);
+  if (!last) return false;
+  const report = JSON.parse(readFileSync(join(evidenceDir, last), 'utf8')) as { at: string; passed: boolean };
+  return report.passed === true && Date.parse(report.at) > Date.parse(startedAt);
 }
 
 if (import.meta.main) {
@@ -579,10 +920,11 @@ if (import.meta.main) {
     if (next && !next.startsWith('--')) { flags.set(rest[i]!.slice(2), next); i += 1; } else flags.set(rest[i]!.slice(2), '');
   }
   try {
-    if (!command || !runId) throw new Error('usage: run.ts <plan|identities|bootstrap-identities|milestone1|milestone2|scan> <run> [--headed] [--connect-url tower|origin]');
+    if (!command || !runId) throw new Error('usage: run.ts <plan|identities|bootstrap-identities|milestone1|milestone2|failures|scan> <run> [--headed] [--connect-url tower|origin]');
     if (command === 'plan') await plan(runId);
     else if (command === 'milestone1') await milestone1(runId, flags);
-    else if (command === 'milestone2') await milestone2(runId);
+    else if (command === 'milestone2') await milestone2(runId, flags);
+    else if (command === 'failures') await failures(runId, flags);
     else if (command === 'scan') await scanOnly(runId);
     else if (command === 'identities') await identities(runId);
     else if (command === 'bootstrap-identities') await bootstrap(runId);

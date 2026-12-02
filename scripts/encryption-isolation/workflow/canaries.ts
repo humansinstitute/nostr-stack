@@ -17,7 +17,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { constants as zlibConstants, inflateRawSync } from 'node:zlib';
 
 export const CANARY_IDS = [
-  'message', 'taskTitle', 'taskBody', 'docTitle', 'docBody', 'editByB', 'postRollMessage', 'postRevokeWriteByB', 'afterRevokeByA', 'botFact',
+  'message', 'taskTitle', 'taskBody', 'docTitle', 'docBody', 'editByB', 'postRollMessage', 'postRevokeWriteByB', 'afterRevokeByA', 'lostAckMessage', 'botFact',
 ] as const;
 export type CanaryId = typeof CANARY_IDS[number];
 export type Canaries = Record<CanaryId, string>;

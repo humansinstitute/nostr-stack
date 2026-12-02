@@ -143,7 +143,29 @@ bun scripts/encryption-isolation/workflow/run.ts plan <run>         # read-only:
 bun scripts/encryption-isolation/workflow/run.ts milestone1 <run>   # two-browser encrypted flow + privacy scan
 bun scripts/encryption-isolation/workflow/run.ts scan <run>         # server-side canary scan only
 bun scripts/encryption-isolation/workflow/run.ts identities <run>   # read-only durable-identity precondition
+bun scripts/encryption-isolation/workflow/run.ts failures <run>     # F.1-F.3: tamper, lost accepted write, crash during rotation
+bun scripts/encryption-isolation/workflow/run.ts milestone2 <run>   # real bot (M2.0-M2.3), then F.6 stale, F.4 restart mid-claim, F.5 queued revocation
+bun scripts/encryption-isolation/enc-iso.ts model-hold <run> hold|release|status
 ```
+
+- **Milestone 2 (real bot).** It needs a `--with-model --e1-executor` run and the `ap` and `model` gates. Steps, in order:
+  - **M2.0 boot gate:** checks the restricted-executor flag, the pinned model env, the private executor tmpfs (`noexec`, mode 0700), no swap, `pi` and `node` present, no deterministic executor, and passing model-smoke evidence after the current AP start.
+  - **M2.1 bot join:** a normal UI invite, which also creates the membership. The `wm-e1-invite` v1 token is read from the link fragment, checked against the shared contract and the run, and sent only over stdin to the AP owner control plane (`accept-invite`, body keys exactly `botNpub` and `inviteToken`). The holder confirms the exact bot npub, and the AP poll self-installs the grant.
+  - **M2.2 the bot answers from the thread:**
+    - **Setup:** the bot is paused with the control-plane `lock`. A starts a thread with a neutral root, posts the private fact as a reply, then asks a fixed question that excludes it, mentioning the bot through the normal picker.
+    - **Before release:** the harness recomputes the expected `thread_read` digest from Tower revisions (read-only SQL), then releases the bot with `restore`.
+    - **Pass:** exactly one verified bot reply carrying the fact. The binding judge must also pass: exactly one completed claim and one `e1-exec` session in the window, the `[workspace-e1-tool]` audit bound to that claim's `execution_id`/`instruction_uuid`, a digest match, and the broker `identity.read` count equal to the audit count. The audit actions must be `thread_read` only. The vendored ENC-03 read-only emission counts must show no bot instructions or notifications and exactly one reply revision.
+  - **M2.3 egress after restart:** an ownership-verified `restart-autopilot`, a later `StartedAt`, and a fresh egress probe.
+- **Failure scenarios (bot):** these use the `lock`/`restore` pause and the model hold gate. There are no sleep races: waits use bounded polling on Tower instruction rows, AP claim and outcome rows and rendered rows, and duplicate checks keep a fixed observation window.
+  - **F.6:** a policy roll while the instruction is queued; it must be refused, then the explicit "Ask again" gets exactly one reply.
+  - **F.4:** the claim is observed under hold, then the AP restarts (fresh egress); the same `execution_id` must complete once at a higher lease.
+  - **F.5:** the instruction is observed queued, then the bot is removed; there must be no claim, no model connection and no reply.
+- **Failure scenarios (UI):** F.1 tampers pulled rows (ciphertext, author, route, metadata). F.2 loses the response to an accepted write; reconciliation must leave exactly one revision and one row. F.3 closes the browser after an accepted rotation POST whose response was withheld; the retry must replay identical bytes, and the generation must advance exactly once. All injections are made at the HTTP layer by the harness and are labelled as such.
+- **Model hold gate.** `enc-iso-<run>-model-hold` (`model-hold.ts`) is a fixed-target forwarder on the internal network in front of llama.cpp. The sidecar maps the canonical model port to it.
+  - **Control:** only container signals on the exact owned container (`USR1` hold, `USR2` release); `model-hold` waits for the gate to confirm the new state.
+  - **Logging:** only `{seq, received_at, released_at, status}` per connection. No bodies, lengths or digests.
+  - **Scope:** it is a test control, not a security boundary. The egress probe also proves that the gate's namespace has no egress.
+- **Restricted executor launch.** `--e1-executor` adds a private `noexec,nosuid,nodev` 16 MiB tmpfs (mode 0700, owned by the image runtime user) at `/app/data/workspace-e1-executor`, and sets `--memory` equal to `--memory-swap` (no swap). No content exemption exists anywhere in the scan.
 
 - **Durable identities first.** Every synthetic npub the workflow exposes (A, B, C and the bot) must already be a durable Tower identity, meaning a `user_profiles` or `flightdeck_pg_actors` row, before it appears in an invitation. Otherwise the npub could be pre-claimed as someone's workspace key.
   - This is a fixture precondition, not a proof-of-possession fix.
@@ -185,7 +207,8 @@ bun scripts/encryption-isolation/workflow/run.ts identities <run>   # read-only 
   - If streams were used, the step fails until a dedicated stream probe exists. The E1 UI is pull-only, so streams are normally `not_exercised`.
   - Removal must not roll the key: no policy POST afterwards, and the holder's observed policy generation is unchanged.
 - **Source binding.** Gated fingerprints are re-observed at the end of a run, and any change fails it.
-  - **Path-scoped gates** (for example the API with `paths: ["src"]`): unrelated commits may land, but the qualified commit must be an ancestor of HEAD, the gated paths must have no committed diff since it, and the working tree must match the gated diff and untracked set. Gates without paths keep exact HEAD equality.
+  - **API gate coverage.** A path-scoped API gate must cover everything the run Tower loads: `src`, `package.json`, `bun.lock`, `bunfig.toml` and `tsconfig.json`.
+  - **Path-scoped gates** (for example the API with the paths above): unrelated commits may land, but the qualified commit must be an ancestor of HEAD, the gated paths must have no committed diff since it, and the working tree must match the gated diff and untracked set. Gates without paths keep exact HEAD equality.
   - **The run Tower** must have started after the newest modification of any gated API file, so the loaded source is the gated source. Otherwise restart it with `stop`/`up --only tower`.
   - **The Autopilot** image revision recorded in `run.json` must equal the `ap` gate commit, and in milestone 2 the running container must use the exact recorded image ID. The `ap` and `model` gates must be the run's Autopilot and Tower sources, and the web gate must pin its branch. Milestone-2 egress evidence must be complete, failure-free and newer than the exact Autopilot container's start.
 - **`plan` writes nothing.** Interrupted runs list every unexecuted step as blocked or untested.

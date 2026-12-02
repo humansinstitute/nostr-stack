@@ -72,6 +72,9 @@ export function runNames(runId: string) {
     netAdminProbe: `${base}-netadmin-probe`,
     model: `${base}-model`,
     modelProbe: `${base}-model-probe`,
+    // Harness-owned hold gate in front of the model (failure tests); never reachable from the Autopilot side.
+    modelHold: `${base}-model-hold`,
+    uidProbe: `${base}-uid-probe`,
     // compose-v0 topology (runs created before egress-v1); kept so their teardown stays exact.
     autopilotProject: `${base}-ap`,
     autopilotContainer: `${base}-ap-autopilot-1`,
@@ -87,7 +90,7 @@ export function ownedDockerNames(runId: string): string[] {
   const n = runNames(runId);
   return [
     n.network, n.internalNetwork, n.egressNetwork,
-    n.postgres, n.s3, n.relay, n.broker, n.autopilot, n.forwarder, n.netAdminProbe, n.model, n.modelProbe, n.autopilotData,
+    n.postgres, n.s3, n.relay, n.broker, n.autopilot, n.forwarder, n.netAdminProbe, n.model, n.modelProbe, n.modelHold, n.uidProbe, n.autopilotData,
     n.autopilotContainer, n.autopilotVolume,
   ];
 }
@@ -158,7 +161,7 @@ export function parseForwardRule(arg: string): ForwardRule {
  * API. There is deliberately no provider rule: the inference path stays disabled until a dedicated key
  * and exact upstream are configured and qualified (see docs/encryption-isolation.md).
  */
-export function egressPlan(config: Pick<RunConfig, 'ports'>, autopilotIp: string, modelIp?: string): { broker: ForwardRule[]; sidecar: (brokerIp: string) => ForwardRule[] } {
+export function egressPlan(config: Pick<RunConfig, 'ports'>, autopilotIp: string, modelIp?: string, modelPort: number = LOCAL_MODEL.containerPort): { broker: ForwardRule[]; sidecar: (brokerIp: string) => ForwardRule[] } {
   if (!/^(?:\d{1,3}\.){3}\d{1,3}$/.test(autopilotIp)) throw new Error('autopilot IP must be an IPv4 literal');
   if (modelIp !== undefined && !/^(?:\d{1,3}\.){3}\d{1,3}$/.test(modelIp)) throw new Error('model IP must be an IPv4 literal');
   if (modelIp !== undefined && !config.ports.model) throw new Error('this run has no model port');
@@ -179,7 +182,8 @@ export function egressPlan(config: Pick<RunConfig, 'ports'>, autopilotIp: string
       // The Autopilot's own canonical base URL resolves back to its local listener.
       { bind: '127.0.0.1', listen: config.ports.autopilot, host: '127.0.0.1', port: 3600 },
       // Fixed local inference endpoint: the model container on the same --internal network.
-      ...(modelIp !== undefined ? [{ bind: '127.0.0.1', listen: config.ports.model, host: modelIp, port: LOCAL_MODEL.containerPort }] : []),
+      // With the hold gate, modelIp/modelPort are the gate's, which forwards only to the model.
+      ...(modelIp !== undefined ? [{ bind: '127.0.0.1', listen: config.ports.model, host: modelIp, port: modelPort }] : []),
     ];
   };
   return { broker, sidecar };
@@ -497,4 +501,61 @@ export function e1ExecutorEnv(config: Pick<RunConfig, 'topology' | 'model' | 'e1
   if (!config.e1Executor) return [];
   if (config.topology !== 'egress-v1' || !config.model) throw new Error('--e1-executor requires an egress-v1 run with --with-model');
   return ['-e', 'WINGMAN_E1_RESTRICTED_EXECUTOR_HOST=1'];
+}
+
+// ---------- model hold gate (failure tests) ----------
+// A forwarder container on the run's internal network between the Autopilot sidecar and llama.cpp.
+// The harness holds and releases it only with container signals on the exact owned container
+// (SIGUSR1 hold, SIGUSR2 release): there is no network control surface. It logs only per-connection
+// {seq, received_at, released_at, status}: never bodies, lengths or digests.
+export const MODEL_HOLD_PORT = 8090;
+
+export function modelHoldRunArgs(input: { internalNetwork: string; scriptPath: string; modelIp: string; bunImage: string }): string[] {
+  if (!/^(?:\d{1,3}\.){3}\d{1,3}$/.test(input.modelIp)) throw new Error('model IP must be an IPv4 literal');
+  if (!input.scriptPath.startsWith('/') || /[\s,]/.test(input.scriptPath)) throw new Error('hold script must be an absolute path without whitespace or commas');
+  return [
+    '--network', input.internalNetwork, '--dns', '127.0.0.1',
+    '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true', '--user', '65534:65534',
+    '--memory', '128m', '--memory-swap', '128m', '--pids-limit', '64',
+    '-v', `${input.scriptPath}:/enc-iso/model-hold.ts:ro`,
+    input.bunImage, 'bun', '/enc-iso/model-hold.ts', String(MODEL_HOLD_PORT), input.modelIp, String(LOCAL_MODEL.containerPort),
+  ];
+}
+
+export type HoldEvent = { seq: number; received_at: string; released_at: string | null; status: string };
+export type HoldState = { held: boolean; events: HoldEvent[] };
+
+/** Parses the gate's JSON log lines into the latest hold state and one record per connection. */
+export function parseHoldLog(text: string): HoldState {
+  const events = new Map<number, HoldEvent>();
+  let held = false;
+  for (const line of text.split('\n')) {
+    if (!line.startsWith('{')) continue;
+    let entry: Record<string, unknown>;
+    try { entry = JSON.parse(line); } catch { continue; }
+    if (entry.type === 'gate') held = entry.held === true;
+    if (entry.type === 'conn' && typeof entry.seq === 'number') {
+      const prior = events.get(entry.seq);
+      events.set(entry.seq, {
+        seq: entry.seq,
+        received_at: String(entry.received_at ?? prior?.received_at ?? ''),
+        released_at: (entry.released_at as string | null | undefined) ?? prior?.released_at ?? null,
+        status: String(entry.status ?? prior?.status ?? 'unknown'),
+      });
+    }
+  }
+  return { held, events: [...events.values()].sort((a, b) => a.seq - b.seq) };
+}
+
+/**
+ * Restricted-executor launch hardening for the Autopilot: a small private tmpfs for the per-turn
+ * executor dir (no plaintext may persist on disk) and no swap. The uid/gid are the image's runtime user.
+ */
+export function e1ExecutorLaunchArgs(config: Pick<RunConfig, 'e1Executor'>, runtimeUser: { uid: number; gid: number } | null): string[] {
+  if (!config.e1Executor) return [];
+  if (!runtimeUser || !Number.isInteger(runtimeUser.uid) || !Number.isInteger(runtimeUser.gid) || runtimeUser.uid < 1 || runtimeUser.gid < 1) throw new Error('restricted executor needs the non-root image runtime uid/gid');
+  return [
+    '--tmpfs', `/app/data/workspace-e1-executor:rw,noexec,nosuid,nodev,size=16m,mode=0700,uid=${runtimeUser.uid},gid=${runtimeUser.gid}`,
+    '--memory', '4g', '--memory-swap', '4g',
+  ];
 }
