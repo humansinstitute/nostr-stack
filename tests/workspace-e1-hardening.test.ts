@@ -135,7 +135,7 @@ async function createEncrypted(creator: TestUser) {
 
 async function addMember(ws: Awaited<ReturnType<typeof createEncrypted>>, owner: TestUser, member: TestUser, kind: 'human' | 'agent') {
   const added = await api(`${P}/workspaces/${ws.workspaceId}/members`, 'POST', owner, {
-    npub: member.npub, kind, role: 'member', display_name: kind === 'agent' ? 'Agent' : 'Member',
+    npub: member.npub, kind, role: 'member',
   });
   expect(added.status).toBe(201);
   const group = kind === 'agent' ? ws.groups.Agents : ws.groups.People;
@@ -606,5 +606,216 @@ describe('ENC-03 E1 hardening (qualification findings)', () => {
     expect(prepare.status).toBe(409);
     expect(prepare.text).toContain('unsupported_crypto_capability');
     expect((await sql`SELECT count(*)::int AS n FROM v4_storage_objects WHERE file_name = 'Project Falcon.txt'`)[0].n).toBe(0);
+  });
+
+  test('N1: signed E1 event objects with extra keys are refused before persistence', async () => {
+    const alice = makeUser();
+    const bot = makeUser();
+    const marker = `N1_PLAINTEXT_${randomUUID()}`;
+    const workspaceId = randomUUID();
+    const gen = await genesis(workspaceId, alice);
+    const genesisBody = { workspace_id: workspaceId, name: 'Workspace 1', initial_scope_name: 'Scope 1', initial_channel_name: 'general' };
+    for (const [epoch_event, policy_event] of [[{ ...gen.epochEvent, note: marker }, gen.policyEvent], [gen.epochEvent, { ...gen.policyEvent, note: marker }]]) {
+      const r = await api(`${P}/workspaces/encrypted`, 'POST', alice, { ...genesisBody, epoch_event, policy_event });
+      expect(r.status).toBe(422);
+      expect(r.json.code).toBe(E1_ERROR_CODES.INVALID_E1_ENVELOPE);
+    }
+    expect((await api(`${P}/workspaces/encrypted`, 'POST', alice, { ...genesisBody, epoch_event: gen.epochEvent, policy_event: gen.policyEvent })).status).toBe(201);
+    const ws = { workspaceId, gen, scopeId: '', channelId: '', groups: {} as Record<string, string>, serviceNpub: '', res: null as any };
+    const [scope] = await sql`SELECT id, default_channel_id FROM flightdeck_pg_scopes WHERE workspace_id = ${workspaceId}`;
+    ws.scopeId = scope.id; ws.channelId = scope.default_channel_id;
+    ws.groups = Object.fromEntries((await sql`SELECT name, id FROM flightdeck_pg_groups WHERE workspace_id = ${workspaceId}`).map((g: any) => [g.name, g.id]));
+    await addMember(ws as any, alice, bot, 'agent');
+
+    const w = await sealWrite({ ws: ws as any, family: 'message', author: alice, text: 'n1' });
+    const extraM = await api(`${P}/workspaces/${workspaceId}/channels/${ws.channelId}/messages`, 'POST', alice, {
+      e1: { m_event: { ...w.mEvent, note: marker }, container_b64url: w.b64 }, expected_policy_generation: 1,
+    });
+    expect(extraM.status).toBe(422);
+    const iEvent = instructionFor(w, alice, [['agent', bot.pubkeyHex, 'explicit_mention', '']]);
+    const extraI = await api(`${P}/workspaces/${workspaceId}/channels/${ws.channelId}/messages`, 'POST', alice, {
+      e1: { m_event: w.mEvent, container_b64url: w.b64, i_event: { ...iEvent, note: marker } }, expected_policy_generation: 1,
+    });
+    expect(extraI.status).toBe(422);
+    const protoKey = JSON.parse(`{"e1":{"m_event":${JSON.stringify(w.mEvent).replace(/}$/, ',"__proto__":{"x":1}}')},"container_b64url":"${w.b64}"},"expected_policy_generation":1}`);
+    expect((await api(`${P}/workspaces/${workspaceId}/channels/${ws.channelId}/messages`, 'POST', alice, protoKey)).status).toBe(422);
+
+    const fence = { ...ws.gen.policyEvent, note: marker };
+    expect((await api(`${P}/workspaces/${workspaceId}/encryption/policy`, 'POST', alice, { policy_event: fence, expected_policy_generation: 1 })).status).toBe(422);
+
+    const ok = await postMessage(ws as any, alice, w, iEvent);
+    expect(ok.status).toBe(201);
+    const dump = (await sql<{ s: string }[]>`
+      SELECT row_to_json(t)::text AS s FROM flightdeck_pg_e1_governance_events t WHERE workspace_id = ${workspaceId}
+      UNION ALL SELECT row_to_json(t)::text FROM flightdeck_pg_e1_record_revisions t WHERE workspace_id = ${workspaceId}
+      UNION ALL SELECT row_to_json(t)::text FROM flightdeck_pg_e1_instructions t WHERE workspace_id = ${workspaceId}
+      UNION ALL SELECT row_to_json(t)::text FROM flightdeck_pg_outbox_events t WHERE workspace_id = ${workspaceId}
+    `).map((r) => r.s).join('\n');
+    expect(dump).not.toContain(marker);
+    const [stored] = await sql`SELECT m_event FROM flightdeck_pg_e1_record_revisions WHERE workspace_id = ${workspaceId} AND m_event_id = ${w.mEvent.id}`;
+    expect(Object.keys(stored.m_event).sort()).toEqual(['content', 'created_at', 'id', 'kind', 'pubkey', 'sig', 'tags']);
+  });
+
+  test('N2: encrypted membership writes refuse caller display names; standard keeps them', async () => {
+    const alice = makeUser();
+    const bob = makeUser();
+    const ws = await createEncrypted(alice);
+    const labelled = await api(`${P}/workspaces/${ws.workspaceId}/members`, 'POST', alice, { npub: bob.npub, kind: 'human', role: 'member', display_name: 'Falcon Legal Counsel' });
+    expect(labelled.status).toBe(422);
+    expect(labelled.json.code).toBe(E1_ERROR_CODES.PLAINTEXT_WRITE_REJECTED);
+    const plain = await api(`${P}/workspaces/${ws.workspaceId}/members`, 'POST', alice, { npub: bob.npub, kind: 'human', role: 'member' });
+    expect(plain.status).toBe(201);
+    const [actor] = await sql`SELECT display_name FROM flightdeck_pg_actors WHERE npub = ${bob.npub}`;
+    expect(actor.display_name).not.toBe('Falcon Legal Counsel');
+
+    const owner = makeUser();
+    const carol = makeUser();
+    const setup = await setupFlightDeckPgDevWorkspace({ towerServiceNpub: makeUser().npub, creatorNpub: owner.npub, workspaceName: 'Standard N2 WS' }, sql);
+    expect((await api(`${P}/workspaces/${setup.workspace_id}/members`, 'POST', owner, { npub: carol.npub, kind: 'human', role: 'member', display_name: 'Carol' })).status).toBe(201);
+  });
+
+  test('N3: encrypted task/scope edit leases refuse field_path', async () => {
+    const alice = makeUser();
+    const ws = await createEncrypted(alice);
+    const task = await sealWrite({ ws, family: 'task', author: alice, text: 'n3 task' });
+    expect((await api(`${P}/workspaces/${ws.workspaceId}/channels/${ws.channelId}/tasks`, 'POST', alice, {
+      e1: { m_event: task.mEvent, container_b64url: task.b64 }, expected_policy_generation: 1, state: 'new',
+    })).status).toBe(201);
+    for (const [entity_type, entity_id] of [['task', task.recordUuid], ['scope', ws.scopeId]]) {
+      const r = await api(`${P}/workspaces/${ws.workspaceId}/edit-leases/acquire`, 'POST', alice, { entity_type, entity_id, field_path: 'SECRET Falcon field' });
+      expect([entity_type, r.status]).toEqual([entity_type, 400]);
+    }
+    expect((await sql`SELECT count(*)::int AS n FROM flightdeck_pg_edit_leases WHERE workspace_id = ${ws.workspaceId} AND field_path IS NOT NULL`)[0].n).toBe(0);
+    const whole = await api(`${P}/workspaces/${ws.workspaceId}/edit-leases/acquire`, 'POST', alice, { entity_type: 'task', entity_id: task.recordUuid });
+    expect(whole.status).toBeLessThan(300);
+  });
+
+  test('N4: a write queued behind a removal or an access revocation is refused under the E1 fence', async () => {
+    const alice = makeUser();
+    const bob = makeUser();
+    const ws = await createEncrypted(alice);
+    const bobActorId = await addMember(ws, alice, bob, 'human');
+    const holdFence = async () => {
+      const holder = await sql.reserve();
+      await holder`BEGIN`;
+      await holder`SELECT pg_advisory_xact_lock(hashtextextended(${`${ws.workspaceId}:e1-policy`}, 0))`;
+      return async () => { await holder`COMMIT`; holder.release(); };
+    };
+
+    // 1) Workspace removal queued ahead of Bob's write.
+    const preview = await api(`${P}/workspaces/${ws.workspaceId}/members/${bobActorId}/removal-preview`, 'POST', alice, {});
+    expect(preview.status).toBe(200);
+    let release = await holdFence();
+    const removal = api(`${P}/workspaces/${ws.workspaceId}/members/${bobActorId}/remove`, 'POST', alice, {
+      confirmation_token: preview.json.preview.confirmation_token, confirm_npub: bob.npub,
+    });
+    await Bun.sleep(400);
+    const w1 = await sealWrite({ ws, family: 'message', author: bob, text: 'queued after removal' });
+    const write1 = postMessage(ws, bob, w1);
+    await Bun.sleep(400);
+    await release();
+    expect((await removal).status).toBe(200);
+    expect((await write1).status).toBe(403);
+    expect((await sql`SELECT count(*)::int AS n FROM flightdeck_pg_messages WHERE id = ${w1.recordUuid}`)[0].n).toBe(0);
+
+    // 2) Channel access revocation (group + grants) queued ahead of Carol's write.
+    const carol = makeUser();
+    const carolActorId = await addMember(ws, alice, carol, 'human');
+    release = await holdFence();
+    const revoker = await sql.reserve();
+    const revocation = (async () => {
+      await revoker`BEGIN`;
+      await revoker`DELETE FROM flightdeck_pg_group_memberships WHERE workspace_id = ${ws.workspaceId} AND actor_id = ${carolActorId} AND group_id = ${ws.groups.People}`;
+      await revoker`UPDATE flightdeck_pg_permission_grants SET revoked_at = NOW() WHERE workspace_id = ${ws.workspaceId} AND resource_channel_id = ${ws.channelId} AND principal_group_id = ${ws.groups.Workspace}`;
+      await revoker`COMMIT`;
+      revoker.release();
+    })();
+    await Bun.sleep(400);
+    const w2 = await sealWrite({ ws, family: 'message', author: carol, text: 'queued after revocation' });
+    const write2 = postMessage(ws, carol, w2);
+    await Bun.sleep(400);
+    await release();
+    await revocation;
+    expect((await write2).status).toBe(403);
+    expect((await sql`SELECT count(*)::int AS n FROM flightdeck_pg_messages WHERE id = ${w2.recordUuid}`)[0].n).toBe(0);
+  });
+
+  test('N5: registered-app storage never binds to an E1 workspace and keeps standard bindings for the same owner', async () => {
+    const appPrepare = (owner: TestUser, appKey: TestUser, fileName: string) => {
+      const bytes = new TextEncoder().encode(`${fileName} bytes`);
+      return api(`/api/v4/workspaces/${owner.npub}/apps/${appKey.npub}/storage/prepare`, 'POST', appKey, {
+        idempotency_key: randomUUID(), file_name: fileName, content_type: 'text/plain', size_bytes: bytes.length, sha256_hex: sha256Hex(bytes),
+      }).then((r) => ({ ...r, bytes }));
+    };
+    const register = (owner: TestUser, appKey: TestUser) => sql`
+      INSERT INTO workspace_apps (workspace_owner_npub, app_npub, app_name, created_by_npub) VALUES (${owner.npub}, ${appKey.npub}, 'Fixture', ${owner.npub})`;
+
+    // (a) 8bf alias repro: owner has a canonical v4 workspace AND an E1 workspace. The binding is
+    //     the canonical v4 one (standard), not the E1 workspace, and E1 members cannot reach it.
+    const alice = makeUser();
+    const appA = makeUser();
+    const bob = makeUser();
+    const e1 = await createEncrypted(alice);
+    await addMember(e1, alice, bob, 'human');
+    await sql`
+      INSERT INTO v4_workspaces (workspace_owner_npub, creator_npub, name, wrapped_workspace_nsec, wrapped_by_npub)
+      VALUES (${alice.npub}, ${alice.npub}, 'Canonical v4', 'wrapped', ${alice.npub})`;
+    await register(alice, appA);
+    const std = await appPrepare(alice, appA, 'Standard canonical.txt');
+    expect(std.status).toBe(201);
+    const objectId = std.json.object_id as string;
+    const [bound] = await sql`SELECT owner_npub, pg_workspace_id FROM v4_storage_objects WHERE id = ${objectId}`;
+    expect(bound).toEqual({ owner_npub: alice.npub, pg_workspace_id: null });
+    const base = `/api/v4/workspaces/${alice.npub}/apps/${appA.npub}/storage/objects/${objectId}`;
+    expect((await api(base, 'PUT', appA, { base64_data: Buffer.from(std.bytes).toString('base64') })).status).toBe(200);
+    expect((await api(`${base}/complete`, 'POST', appA, { size_bytes: std.bytes.length, sha256_hex: sha256Hex(std.bytes) })).status).toBe(200);
+    expect((await api(`${base}/content`, 'GET', appA)).status).toBe(200);
+    expect((await api(`/api/v4/storage/${objectId}`, 'GET', bob)).status).toBe(404);
+    expect((await api(`/api/v4/storage/${objectId}/content`, 'GET', bob)).status).toBe(404);
+
+    // (b) Coexistence without v4: one standard PG workspace and one E1 workspace for the same
+    //     owner. The object binds to the standard workspace, never the E1 one.
+    const carol = makeUser();
+    const appC = makeUser();
+    const standard = await setupFlightDeckPgDevWorkspace({
+      towerServiceNpub: makeUser().npub, creatorNpub: carol.npub, workspaceOwnerNpub: carol.npub, workspaceName: 'Standard Coexist WS',
+    }, sql);
+    await createEncrypted(carol);
+    expect((await sql`SELECT count(*)::int AS n FROM v4_workspaces WHERE workspace_owner_npub = ${carol.npub}`)[0].n).toBe(0);
+    expect((await sql`SELECT count(*)::int AS n FROM flightdeck_pg_workspaces WHERE workspace_owner_npub = ${carol.npub}`)[0].n).toBe(2);
+    await register(carol, appC);
+    const coexist = await appPrepare(carol, appC, 'Standard coexist.txt');
+    expect(coexist.status).toBe(201);
+    expect((await sql`SELECT pg_workspace_id FROM v4_storage_objects WHERE id = ${coexist.json.object_id}`)[0].pg_workspace_id).toBe(standard.workspace_id);
+
+    // (c) E1-only owner: the only binding would be the E1 workspace, so it is refused.
+    const dave = makeUser();
+    const appD = makeUser();
+    await createEncrypted(dave);
+    await register(dave, appD);
+    const refused = await appPrepare(dave, appD, 'E1 alias.txt');
+    expect(refused.status).toBe(409);
+    expect(refused.text).toContain('unsupported_crypto_capability');
+
+    // (e) Explicit E1 service npub as the route owner: no registration exists (E1 cannot register
+    //     apps) -> 404; even a forced registration finds no workspace bound to that npub -> 404.
+    const e1Dave = (await sql`SELECT workspace_service_npub FROM flightdeck_pg_workspaces WHERE workspace_owner_npub = ${dave.npub}`)[0].workspace_service_npub as string;
+    const viaService = (appKey: TestUser) => api(`/api/v4/workspaces/${e1Dave}/apps/${appKey.npub}/storage/prepare`, 'POST', appKey, {
+      idempotency_key: randomUUID(), file_name: 'E1 service alias.txt', content_type: 'text/plain', size_bytes: 3, sha256_hex: sha256Hex('abc'),
+    });
+    const unregistered = await viaService(appD);
+    expect(unregistered.status).toBe(404);
+    expect(unregistered.text).toContain('app_not_found');
+    await sql`INSERT INTO workspace_apps (workspace_owner_npub, app_npub, app_name, created_by_npub) VALUES (${e1Dave}, ${appD.npub}, 'Forced', ${dave.npub})`;
+    const forced = await viaService(appD);
+    expect(forced.status).toBe(404);
+    expect(forced.text).toContain('workspace_not_found');
+
+    // (d) Pre-existing contract gap: two standard PG workspaces (plus E1) without v4 stay ambiguous.
+    await setupFlightDeckPgDevWorkspace({ towerServiceNpub: makeUser().npub, creatorNpub: carol.npub, workspaceOwnerNpub: carol.npub, workspaceName: 'Standard Coexist WS 2' }, sql);
+    const ambiguous = await appPrepare(carol, appC, 'Ambiguous.txt');
+    expect(ambiguous.status).toBe(409);
+    expect(ambiguous.text).toContain('workspace_binding_ambiguous');
+    expect((await sql`SELECT count(*)::int AS n FROM v4_storage_objects WHERE file_name IN ('E1 alias.txt', 'Ambiguous.txt', 'E1 service alias.txt')`)[0].n).toBe(0);
   });
 });

@@ -395,11 +395,37 @@ async function staleEpochExtra(workspaceId: string, sql: DbClient) {
   };
 }
 
+const NOSTR_EVENT_KEYS = ['content', 'created_at', 'id', 'kind', 'pubkey', 'sig', 'tags'] as const;
+
+/**
+ * Signed E1 event objects carry exactly the seven NIP-01 fields. Anything else would be stored
+ * verbatim next to the ciphertext (a plaintext side channel), so extra keys are refused and the
+ * returned object is rebuilt from the seven fields only.
+ */
 function asEvent(value: unknown, path: string): Event {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw new E1HttpError(422, E1_ERROR_CODES.INVALID_E1_ENVELOPE, `${path} must be a signed Nostr event object`);
   }
-  return value as Event;
+  const keys = Object.keys(value).sort();
+  if (keys.length !== NOSTR_EVENT_KEYS.length || keys.some((key, i) => key !== NOSTR_EVENT_KEYS[i])) {
+    throw new E1HttpError(422, E1_ERROR_CODES.INVALID_E1_ENVELOPE, `${path} must contain exactly the Nostr event fields ${NOSTR_EVENT_KEYS.join(', ')}`);
+  }
+  const e = value as Record<string, unknown>;
+  const hex64 = (v: unknown) => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
+  if (!hex64(e.id) || !hex64(e.pubkey) || typeof e.sig !== 'string' || !/^[0-9a-f]{128}$/.test(e.sig)
+    || !Number.isSafeInteger(e.created_at) || !Number.isSafeInteger(e.kind) || typeof e.content !== 'string'
+    || !Array.isArray(e.tags) || !e.tags.every((tag) => Array.isArray(tag) && tag.every((part) => typeof part === 'string'))) {
+    throw new E1HttpError(422, E1_ERROR_CODES.INVALID_E1_ENVELOPE, `${path} has malformed Nostr event fields`);
+  }
+  return {
+    id: e.id as string,
+    pubkey: e.pubkey as string,
+    created_at: e.created_at as number,
+    kind: e.kind as number,
+    tags: (e.tags as string[][]).map((tag) => [...tag]),
+    content: e.content as string,
+    sig: e.sig as string,
+  };
 }
 
 // ============================================================================
@@ -1038,6 +1064,13 @@ export async function storeWorkspaceE1RecipientProof(input: {
   }
 
   await lockWorkspaceE1(input.workspaceId, sql);
+  // Live membership under the fence, before replay: a removal serialised ahead wins.
+  const [member] = await sql<{ ok: number }[]>`
+    SELECT 1 AS ok FROM flightdeck_pg_workspace_memberships WHERE workspace_id = ${input.workspaceId} AND actor_id = ${input.actorId}
+  `;
+  if (!member) {
+    throw new E1HttpError(403, 'workspace_membership_required', 'Actor is not a member of this Flight Deck PG workspace');
+  }
   const state = await resolveWorkspaceE1State(input.workspaceId, sql);
   if (!state) {
     throw new E1HttpError(409, E1_ERROR_CODES.UNSUPPORTED_CRYPTO_CAPABILITY, 'workspace is not encrypted');

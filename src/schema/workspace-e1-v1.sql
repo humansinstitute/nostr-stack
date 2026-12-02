@@ -62,6 +62,21 @@ BEGIN
   RETURN NEW;
 END $$;
 
+-- Access revocations that do not change the member set (group membership, grants, group edges)
+-- still take the workspace's E1 fence, so an E1 write that rechecks authorisation under the
+-- fence observes a revocation serialised ahead of it. No revision bump.
+CREATE OR REPLACE FUNCTION flightdeck_pg_e1_fence_access_change() RETURNS TRIGGER
+LANGUAGE plpgsql AS $$
+DECLARE target_workspace_id UUID;
+BEGIN
+  target_workspace_id := COALESCE(OLD.workspace_id, NEW.workspace_id);
+  IF target_workspace_id IS NOT NULL
+     AND EXISTS (SELECT 1 FROM flightdeck_pg_e1_workspace_state WHERE workspace_id = target_workspace_id) THEN
+    PERFORM pg_advisory_xact_lock(hashtextextended(target_workspace_id::text || ':e1-policy', 0));
+  END IF;
+  RETURN COALESCE(NEW, OLD);
+END $$;
+
 -- Created only when missing, so a normal boot takes no table lock on memberships or actors.
 DO $$
 BEGIN
@@ -75,6 +90,24 @@ BEGIN
     CREATE TRIGGER fd_e1_membership_revision_bump_v2
       AFTER INSERT OR DELETE OR UPDATE OF workspace_id, actor_id ON flightdeck_pg_workspace_memberships
       FOR EACH ROW EXECUTE FUNCTION flightdeck_pg_e1_bump_membership_revision();
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'fd_e1_group_membership_fence' AND tgrelid = 'flightdeck_pg_group_memberships'::regclass) THEN
+    PERFORM set_config('lock_timeout', '10s', true);
+    CREATE TRIGGER fd_e1_group_membership_fence
+      AFTER UPDATE OR DELETE ON flightdeck_pg_group_memberships
+      FOR EACH ROW EXECUTE FUNCTION flightdeck_pg_e1_fence_access_change();
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'fd_e1_permission_grant_fence' AND tgrelid = 'flightdeck_pg_permission_grants'::regclass) THEN
+    PERFORM set_config('lock_timeout', '10s', true);
+    CREATE TRIGGER fd_e1_permission_grant_fence
+      AFTER UPDATE OR DELETE ON flightdeck_pg_permission_grants
+      FOR EACH ROW EXECUTE FUNCTION flightdeck_pg_e1_fence_access_change();
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'fd_e1_group_edge_fence' AND tgrelid = 'flightdeck_pg_group_edges'::regclass) THEN
+    PERFORM set_config('lock_timeout', '10s', true);
+    CREATE TRIGGER fd_e1_group_edge_fence
+      AFTER UPDATE OR DELETE ON flightdeck_pg_group_edges
+      FOR EACH ROW EXECUTE FUNCTION flightdeck_pg_e1_fence_access_change();
   END IF;
   IF NOT EXISTS (
     SELECT 1 FROM pg_trigger

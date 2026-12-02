@@ -35,12 +35,19 @@ async function authorized<T>(owner: string, app: string, signer: string, run: (t
     if (!registration) fail('app_not_found', 404);
     const [canonical] = await tx`SELECT id FROM v4_workspaces WHERE workspace_owner_npub=${owner} FOR SHARE`;
     const workspaces = await tx`SELECT id FROM flightdeck_pg_workspaces WHERE workspace_owner_npub=${owner} FOR SHARE`;
-    if (!canonical && !workspaces.length) fail('workspace_not_found', 404);
-    if (!canonical && workspaces.length !== 1) fail('workspace_binding_ambiguous', 409);
-    // A binding to an E1 encrypted workspace accepts no plaintext app storage (fail closed).
-    if (!canonical) {
-      if (await isE1EncryptedWorkspace(workspaces[0].id, tx as any)) fail('unsupported_crypto_capability', 409);
+    // Binding is owner-keyed (no workspace selector). A canonical v4 workspace takes it
+    // (pg_workspace_id NULL: readable only by the app and the canonical owner), so an E1
+    // workspace of the same owner is unaffected. Without one, the object binds to the single
+    // PG workspace. E1 workspaces are never candidates: they hold no plaintext app storage and
+    // cannot register apps. Several standard PG workspaces stay ambiguous (fail closed).
+    const candidates = [];
+    let sawEncrypted = false;
+    for (const workspace of workspaces) {
+      if (await isE1EncryptedWorkspace(workspace.id, tx as any)) sawEncrypted = true;
+      else candidates.push(workspace);
     }
+    if (!canonical && !candidates.length) fail(sawEncrypted ? 'unsupported_crypto_capability' : 'workspace_not_found', sawEncrypted ? 409 : 404);
+    if (!canonical && candidates.length !== 1) fail('workspace_binding_ambiguous', 409);
     if (write) {
       const block = await getInsufficientCreditsBlock(owner, tx);
       if (block) fail(block.code || 'insufficient_credits', 402);
@@ -49,7 +56,7 @@ async function authorized<T>(owner: string, app: string, signer: string, run: (t
         if (hosted) fail(hosted.code, 402);
       }
     }
-    return run(tx, canonical ? null : workspaces[0].id);
+    return run(tx, canonical ? null : candidates[0].id);
   }) as T;
 }
 async function bound(tx: Sql, owner: string, app: string, objectId: string) {

@@ -673,7 +673,6 @@ describe('ENC-03 isolated NStack API pilot (real HTTP + throwaway DB)', () => {
       npub: bot.npub,
       kind: 'agent',
       role: 'member',
-      display_name: 'Pilot Bot',
     });
     expect(addBot.status).toBe(201);
     expect((await apiReq(`/api/v4/flightdeck-pg/workspaces/${wsId}/groups/${created.json.groups.Agents}/members`, 'POST', alice.secret, {
@@ -684,7 +683,6 @@ describe('ENC-03 isolated NStack API pilot (real HTTP + throwaway DB)', () => {
       npub: bob.npub,
       kind: 'human',
       role: 'member',
-      display_name: 'Bob',
     });
     expect(addBob.status).toBe(201);
     expect((await apiReq(`/api/v4/flightdeck-pg/workspaces/${wsId}/groups/${created.json.groups.People}/members`, 'POST', alice.secret, {
@@ -818,14 +816,14 @@ describe('ENC-03 isolated NStack API pilot (real HTTP + throwaway DB)', () => {
 
     // Add Bob and Dave to People group (channel read/write, NO workspace.invite, NO workspace.manage)
     const addBob2 = await apiReq(`/api/v4/flightdeck-pg/workspaces/${wsId}/members`, 'POST', alice.secret, {
-      npub: bob.npub, kind: 'human', role: 'member', display_name: 'Bob',
+      npub: bob.npub, kind: 'human', role: 'member',
     });
     expect(addBob2.status).toBe(201);
     expect((await apiReq(`/api/v4/flightdeck-pg/workspaces/${wsId}/groups/${created.json.groups.People}/members`, 'POST', alice.secret, {
       actor_id: addBob2.json.actor.actor_id,
     })).status).toBe(201);
     const addDave2 = await apiReq(`/api/v4/flightdeck-pg/workspaces/${wsId}/members`, 'POST', alice.secret, {
-      npub: dave.npub, kind: 'human', role: 'member', display_name: 'Dave',
+      npub: dave.npub, kind: 'human', role: 'member',
     });
     expect(addDave2.status).toBe(201);
     expect((await apiReq(`/api/v4/flightdeck-pg/workspaces/${wsId}/groups/${created.json.groups.People}/members`, 'POST', alice.secret, {
@@ -1565,7 +1563,7 @@ describe('ENC-03 isolated NStack API pilot (real HTTP + throwaway DB)', () => {
 
     // Add bot to ws1 + Agents group
     const addBot5 = await apiReq(`/api/v4/flightdeck-pg/workspaces/${wsId}/members`, 'POST', alice.secret, {
-      npub: bot.npub, kind: 'agent', role: 'member', display_name: 'HelperBot',
+      npub: bot.npub, kind: 'agent', role: 'member',
     });
     expect(addBot5.status).toBe(201);
     expect((await apiReq(`/api/v4/flightdeck-pg/workspaces/${wsId}/groups/${created.json.groups.Agents}/members`, 'POST', alice.secret, {

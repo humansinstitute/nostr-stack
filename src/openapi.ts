@@ -5368,6 +5368,7 @@ export function buildOpenApiDocument(origin: string) {
           },
           responses: {
             '201': { description: 'Workspace member created', content: { 'application/json': { schema: { type: 'object' } } } },
+            '422': { description: 'plaintext_write_rejected: E1 encrypted workspaces refuse a caller-supplied display_name (the existing public identity is kept)' },
             '400': { description: 'Validation error', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
             '401': { description: 'Invalid NIP-98 auth', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
             '403': { description: 'Permission denied', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
@@ -7687,7 +7688,7 @@ export function buildOpenApiDocument(origin: string) {
           description: 'Documents require doc.write/channel.write. Supply document_edit_protocol and UUID editor_session_id together. Concurrent sessions echo document_concurrent_edit_v1, return the unchanged canonical doc/version, never revoke peers or advance the head on acquisition, and remain valid through peer saves. Active exclusive and concurrent modes cannot overlap: concurrent acquire against exclusive returns edit_lease_held; legacy acquire/takeover against concurrent returns document_edit_protocol_conflict. Concurrent takeover is unsupported. Exclusive v1 takeover retains expected_lease_id fencing and its version barrier. Tasks/scopes are unchanged.',
           parameters:[{name:'workspaceId',in:'path',required:true,schema:{type:'string',format:'uuid'}}],
           requestBody:{required:true,content:{'application/json':{schema:{type:'object',required:['entity_type','entity_id'],properties:{entity_type:{enum:['task','document','scope']},entity_id:{type:'string',format:'uuid'},ttl_seconds:{type:'integer',minimum:30,maximum:600,default:120},field_path:{type:['string','null']},document_edit_protocol:{enum:['document_edit_session_v1','document_concurrent_edit_v1']},editor_session_id:{type:'string',format:'uuid'},takeover:{type:'boolean'},expected_lease_id:{type:'string',format:'uuid'}}}}}},
-          responses:{'201':{description:'Lease with token, selected protocol echo and coherent document canonical version'},'400':{description:'Invalid negotiation or unsupported concurrent takeover'},'403':{description:'Write permission denied'},'404':{description:'Entity not found'},'409':{description:'Active lease conflict, mixed protocol conflict or superseded editor'}},
+          responses:{'201':{description:'Lease with token, selected protocol echo and coherent document canonical version'},'400':{description:'Invalid negotiation, unsupported concurrent takeover, or field_path on an E1 encrypted workspace (whole-entity leases only)'},'403':{description:'Write permission denied'},'404':{description:'Entity not found'},'409':{description:'Active lease conflict, mixed protocol conflict or superseded editor'}},
         },
       },
       '/api/v4/flightdeck-pg/workspaces/{workspaceId}/edit-leases/{leaseId}/renew': {

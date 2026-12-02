@@ -1,3 +1,4 @@
+import { isE1EncryptedWorkspace } from '../services/workspace-e1-presence';
 import { readWorkspaceStorage } from '../services/flightdeck-pg-workspace-storage';
 import { validateFlightDeckPgThreadUpdate } from '../services/flightdeck-pg-thread-update';
 import { readFlightDeckPgWorkspaceReport, parseWorkspaceReportQuery, WorkspaceReportError } from '../services/flightdeck-pg-workspace-report';
@@ -70,6 +71,7 @@ import {
   persistE1Write,
   rejectE1PlaintextFields,
   resolveE1DocRevisionStorageObject,
+  lockWorkspaceE1,
   resolveWorkspaceE1State,
   serializeWorkspaceE1Summary,
   validateE1NeutralChannelName,
@@ -4317,6 +4319,17 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/members', async (c) => {
     return jsonError(c,403,'workspace_owner_required','Only the canonical workspace owner may assign or change owner/admin roles',identity);
   }
   if (existingRole?.role === 'owner' && role !== 'owner') return jsonError(c,403,'cannot_demote_owner','Owner role changes require a separate ownership transfer flow',identity);
+  // E1: membership is structure, not content. A caller-chosen label would be stored in clear
+  // on the global actor row; encrypted workspaces keep the member's existing public identity.
+  const encryptedWorkspace = await isE1EncryptedWorkspace(context.workspace.id);
+  if (encryptedWorkspace && typeof body.display_name === 'string' && body.display_name.trim()) {
+    return c.json({
+      error: 'encrypted workspaces do not accept display_name on membership writes',
+      code: 'plaintext_write_rejected',
+      status: 422,
+      identity,
+    }, 422);
+  }
 
   let payload;
   try { payload = await getDb().begin(async (tx) => {
@@ -4325,7 +4338,7 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/members', async (c) => {
       workspaceId: context.workspace.id,
       actorNpub: memberNpub,
       kind,
-      displayName: typeof body.display_name === 'string' ? body.display_name : null,
+      displayName: !encryptedWorkspace && typeof body.display_name === 'string' ? body.display_name : null,
       role,
       createdByActorId: context.actor.id,
     }, sql);
@@ -6537,6 +6550,8 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/channels/:channelId/messages',
 
       const e1Payload = await getDb().begin(async (tx) => {
         const sql = asDbClient(tx);
+        // Fence first: authorisation below sees any removal serialised ahead of this write.
+        await lockWorkspaceE1(context.workspace.id, sql);
         const txDecision = await authorizeFlightDeckPgOperation({
           actorNpub: auth.userNpub,
           appNpub: context.workspace.app_npub,
@@ -7140,6 +7155,8 @@ flightDeckPgRouter.patch('/workspaces/:workspaceId/messages/:messageId', async (
 
       const e1Payload = await getDb().begin(async (tx) => {
         const sql = asDbClient(tx);
+        // Fence first: authorisation below sees any removal serialised ahead of this write.
+        await lockWorkspaceE1(context.workspace.id, sql);
         const txDecision = await authorizeFlightDeckPgOperation({
           actorNpub: auth.userNpub,
           appNpub: context.workspace.app_npub,
@@ -7701,6 +7718,8 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/channels/:channelId/docs', asy
 
       const e1Payload = await getDb().begin(async (tx) => {
         const sql = asDbClient(tx);
+        // Fence first: authorisation below sees any removal serialised ahead of this write.
+        await lockWorkspaceE1(context.workspace.id, sql);
         const txAccess = await authorizeFlightDeckPgStorageAttach({
           actorNpub: auth.userNpub,
           appNpub: context.workspace.app_npub,
@@ -7994,6 +8013,10 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/edit-leases/acquire', async (c
     if (body.takeover !== undefined && typeof body.takeover !== 'boolean') fields.push({path:'takeover',code:'invalid',message:'takeover must be boolean'});
     if (body.takeover === true && (!body.document_edit_protocol || !isUuid(String(body.expected_lease_id || '')))) fields.push({path:'expected_lease_id',code:'required',message:'Explicit takeover requires protocol and expected_lease_id UUID'});
     if (body.field_path != null) fields.push({path:'field_path',code:'unsupported',message:'Document edit authority covers the whole document'});
+  } else if (body.field_path != null && await isE1EncryptedWorkspace(context.workspace.id)) {
+    // E1 task content is one sealed container and scopes carry only neutral names: there is
+    // no field-level lease to name, and free text here would be stored in clear.
+    fields.push({path:'field_path',code:'unsupported',message:'Encrypted workspaces support whole-entity edit leases only'});
   }
   if (fields.length) return validationError(c, identity, fields);
 
@@ -8475,6 +8498,8 @@ flightDeckPgRouter.patch('/workspaces/:workspaceId/docs/:docId', async (c) => {
 
       const e1Payload = await getDb().begin(async (tx) => {
         const sql = asDbClient(tx);
+        // Fence first: authorisation below sees any removal serialised ahead of this write.
+        await lockWorkspaceE1(context.workspace.id, sql);
         if (!await lockDocumentEditAuthority(context.workspace.id, docId, sql)) {
           throw new E1HttpError(404, 'doc_not_found', 'Flight Deck PG doc not found');
         }
@@ -14366,6 +14391,8 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/channels/:channelId/tasks', as
 
       const e1Payload = await getDb().begin(async (tx) => {
         const sql = asDbClient(tx);
+        // Fence first: authorisation below sees any removal serialised ahead of this write.
+        await lockWorkspaceE1(context.workspace.id, sql);
         const txDecision = await authorizeFlightDeckPgOperation({
           actorNpub: auth.userNpub,
           appNpub: context.workspace.app_npub,
@@ -14757,6 +14784,8 @@ flightDeckPgRouter.patch('/workspaces/:workspaceId/tasks/:taskId', async (c) => 
 
       const e1Payload = await getDb().begin(async (tx) => {
         const sql = asDbClient(tx);
+        // Fence first: authorisation below sees any removal serialised ahead of this write.
+        await lockWorkspaceE1(context.workspace.id, sql);
         const txDecision = await authorizeFlightDeckPgOperation({
           actorNpub: auth.userNpub,
           appNpub: context.workspace.app_npub,

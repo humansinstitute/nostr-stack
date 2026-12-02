@@ -23,6 +23,7 @@ import {
   listWorkspaceE1Governance,
   listWorkspaceE1GrantsByIssuer,
   listWorkspaceE1GrantsForRecipient,
+  lockWorkspaceE1,
   listWorkspaceE1ProofsForInviter,
   lookupE1Receipts,
   npubToHex,
@@ -296,6 +297,8 @@ flightDeckPgE1Router.post('/workspaces/:workspaceId/encryption/policy', async (c
 
     const outcome = await getDb().begin(async (txRaw) => {
       const sql = asDbClient(txRaw);
+      // Fence first: authorisation below sees any removal serialised ahead of this admission.
+      await lockWorkspaceE1(context.workspace.id, sql);
       const decision = await authorizeFlightDeckPgOperation({
         actorNpub: auth.userNpub,
         appNpub: context.workspace.app_npub,
@@ -350,6 +353,8 @@ flightDeckPgE1Router.post('/workspaces/:workspaceId/encryption/invite-anchors', 
     const nowSeconds = Math.floor(Date.now() / 1000);
     const outcome = await getDb().begin(async (txRaw) => {
       const sql = asDbClient(txRaw);
+      // Fence first: authorisation below sees any removal serialised ahead of this admission.
+      await lockWorkspaceE1(context.workspace.id, sql);
       const decision = await authorizeFlightDeckPgOperation({
         actorNpub: auth.userNpub,
         appNpub: context.workspace.app_npub,
