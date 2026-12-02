@@ -300,6 +300,15 @@ describe('selector contract and step logic', () => {
     expect(() => onlyWriteContextOption(['', 'a', 'b'], 'writable channel')).toThrow('expected exactly one writable channel, found 2');
   });
 
+  test('access gate: new create needs the Connect/create escapes; restores need the exact gate row; markers are the supported test ids', () => {
+    for (const key of ['accessGateConnect', 'accessGateErrorConnect'] as const) expect(STEPS.find((s) => s.id === 'M1.1')!.needs).toContain(key);
+    expect(STEPS.find((s) => s.id === 'M1.1')!.needs).not.toContain('accessGateChoice');
+    for (const id of ['M1.9', 'F.6a']) expect(STEPS.find((s) => s.id === id)!.needs).toContain('accessGateChoice');
+    const html = '<div class="modal workspace-access-modal"><button data-testid="workspace-access-choice"></button><button data-testid="workspace-access-continue"></button><button data-testid="workspace-access-connect"></button><button data-testid="workspace-access-error-connect"></button></div>';
+    for (const key of ['accessGate', 'accessGateChoice', 'accessGateContinue', 'accessGateConnect', 'accessGateErrorConnect'] as const) expect(checkSelectors(html).present).toContain(key);
+    expect(checkSelectors('<div class="workspace-access-modal"></div>').missing).toEqual(expect.arrayContaining(['accessGateConnect', 'accessGateErrorConnect', 'accessGateChoice']));
+  });
+
   test('a step is blocked unless every prerequisite passed', () => {
     const m14 = STEPS.find((s) => s.id === 'M1.4')!;
     expect(prerequisiteBlock(m14, new Map([['M1.3', 'pass']]))).toBeNull();

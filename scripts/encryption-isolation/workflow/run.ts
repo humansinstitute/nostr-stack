@@ -186,7 +186,10 @@ async function milestone1(runId: string, flags: Map<string, string>) {
     const B = await open('B', 'webB', ids.userB);
 
     await session.step('M1.1', async () => {
-      workspaceId = await createEncryptedWorkspace(A, connectUrl ?? A.origin);
+      workspaceId = await createEncryptedWorkspace(A, connectUrl ?? A.origin).catch(async (error) => {
+        await shot(A, 'm1-1-failed').catch(() => {});
+        throw error;
+      });
       await shot(A, 'm1-1-created');
       return `workspace ${workspaceId}`;
     });
@@ -328,8 +331,7 @@ async function milestone1(runId: string, flags: Map<string, string>) {
       session.secretsInMemory.push(backup);
       const A2 = await open('A2', 'webA', ids.userA);
       await login(A2);
-      await connect(A2, connectUrl ?? A2.origin);
-      await selectWorkspaceRow(A2, workspaceId);
+      await openExactWorkspace(A2, connectUrl ?? A2.origin, workspaceId);
       await $(A2, 'backupPassphrase').fill(passphrase);
       await $(A2, 'restoreText').fill(backup);
       await $(A2, 'restoreBackup').click();
@@ -499,11 +501,21 @@ export function anyClaimProblem(claims: readonly { instruction_uuid: string; sta
   return claim ? `the refused instruction was claimed (state ${claim.state})` : null;
 }
 
-/** Opens exactly this run's workspace by its UUID row attribute (never the visual first row), passes the access gate, and checks the encryption card names the same UUID. */
-async function selectWorkspaceRow(profile: Profile, workspaceId: string) {
-  if (!/^[0-9a-f-]{36}$/i.test(workspaceId)) throw new Error('selectWorkspaceRow needs the workspace UUID');
-  await profile.page.locator(`${UI.workspaceRow.selector}[data-workspace-id="${workspaceId}"]`).click();
-  await passAccessGate(profile, 30_000);
+/**
+ * Fresh profile, existing workspace (restore): the access gate's exact row when the gate is shown, otherwise the Connect row
+ * with the same UUID; then the encryption card must name that UUID. Never the visual first row.
+ */
+async function openExactWorkspace(profile: Profile, connectUrl: string, workspaceId: string) {
+  if (!/^[0-9a-f-]{36}$/i.test(workspaceId)) throw new Error('openExactWorkspace needs the workspace UUID');
+  await profile.page.locator(`${UI.accessGate.selector}:visible`).or($(profile, 'connectUrl')).or($(profile, 'connectExisting')).or($(profile, 'connectByoSummary')).first()
+    .waitFor({ state: 'visible', timeout: 30_000 }).catch(() => {});
+  if (await profile.page.locator(`${UI.accessGate.selector}:visible`).count()) {
+    await passAccessGate(profile, 0, workspaceId);
+  } else {
+    await connect(profile, connectUrl);
+    await profile.page.locator(`${UI.workspaceRow.selector}[data-workspace-id="${workspaceId}"]`).click();
+    await passAccessGate(profile, 30_000, workspaceId);
+  }
   await openPanel(profile);
   const shown = await $(profile, 'accessCard').getAttribute('data-workspace-id');
   if (shown !== workspaceId) throw new Error(`encryption card shows workspace ${shown ?? 'none'}, expected ${workspaceId}`);
@@ -737,8 +749,7 @@ async function milestone2(runId: string, flags: Map<string, string>) {
       const A2 = await openProfile({ name: 'A2', origin: run.config.urls.webA, identity: ids.userA, profileDir: join(run.dir, 'browsers', `workflow2-A2-${stamp()}`), towerOrigin: run.config.urls.tower, headed: flags.has('headed') });
       profiles.push(A2);
       await login(A2);
-      await connect(A2, connectUrl ?? A2.origin);
-      await selectWorkspaceRow(A2, workspaceId);
+      await openExactWorkspace(A2, connectUrl ?? A2.origin, workspaceId);
       await $(A2, 'backupPassphrase').fill(passphrase);
       await $(A2, 'restoreText').fill(backup);
       await $(A2, 'restoreBackup').click();

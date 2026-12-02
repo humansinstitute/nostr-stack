@@ -84,22 +84,45 @@ export async function openManageWorkspace(profile: Profile) {
 }
 
 /** Settings > Encryption, reached through the normal Manage Workspace path. */
+/** Visible access-gate state only (hidden sections never count). */
+async function accessGateState(profile: Profile): Promise<{ step: 'none' | 'review' | 'loading' | 'error'; heading: string; detail: string; choices: number }> {
+  const gate = `${UI.accessGate.selector}:visible`;
+  if (!(await profile.page.locator(gate).count())) return { step: 'none', heading: '', detail: '', choices: 0 };
+  const text = async (selector: string) => ((await profile.page.locator(selector).first().innerText().catch(() => '')) ?? '').replace(/\s+/g, ' ').trim();
+  const choices = await profile.page.locator(`${gate} ${UI.accessGateChoice.selector}:visible`).count();
+  if (await profile.page.locator(`${gate} ${UI.accessGateErrorConnect.selector}:visible`).count()) {
+    return { step: 'error', heading: await text(`${gate} section:visible h2`), detail: await text(`${gate} section:visible .workspace-access-top p:not(.connect-modal-eyebrow)`), choices };
+  }
+  if (await profile.page.locator(`${gate} ${UI.accessGateContinue.selector}:visible`).count()) return { step: 'review', heading: await text(`${gate} section:visible h2`), detail: '', choices };
+  return { step: 'loading', heading: '', detail: '', choices };
+}
+
 /**
- * The normal post-create/join gate ("You've been added… Continue to load the workspace data"): click
- * Continue and wait until it closes. Its error step ("could not be loaded") fails clearly instead of retrying.
+ * The normal access gate. With `workspaceId` (restore) it chooses that exact row, then Continue. Without it, Continue
+ * only when the gate lists exactly one workspace; several -> fail (never picks one). A visible error step fails with its text.
  */
-export async function passAccessGate(profile: Profile, appearTimeout = 0) {
+export async function passAccessGate(profile: Profile, appearTimeout = 0, workspaceId?: string) {
   const gate = profile.page.locator(`${UI.accessGate.selector}:visible`);
   if (appearTimeout) await gate.first().waitFor({ state: 'visible', timeout: appearTimeout }).catch(() => {});
-  if (!(await gate.count())) return;
-  const error = profile.page.locator(`${UI.accessGate.selector} h2:visible`).filter({ hasText: 'could not be loaded' });
-  if (await error.count()) throw new Error('workspace access gate: workspace data could not be loaded');
-  const proceed = profile.page.locator(UI.accessGateContinue.selector).first();
-  if (await proceed.count()) await proceed.click();
-  await gate.first().waitFor({ state: 'hidden', timeout: 120_000 }).catch(async () => {
-    if (await error.count()) throw new Error('workspace access gate: workspace data could not be loaded');
-    throw new Error('workspace access gate did not close');
-  });
+  let state = await accessGateState(profile);
+  if (state.step === 'none') return;
+  if (state.step === 'review') {
+    if (workspaceId) {
+      const row = profile.page.locator(`${UI.accessGate.selector}:visible ${UI.accessGateChoice.selector}[data-workspace-id="${workspaceId}"]`);
+      if ((await row.count()) !== 1) throw new Error(`access gate: no single row for workspace ${workspaceId} (${state.choices} listed)`);
+      await row.click();
+    } else if (state.choices !== 1) {
+      throw new Error(`access gate lists ${state.choices} workspaces and no exact workspace was requested ("${state.heading}")`);
+    }
+    await profile.page.locator(`${UI.accessGate.selector}:visible ${UI.accessGateContinue.selector}`).click();
+  }
+  for (const deadline = Date.now() + 120_000; Date.now() < deadline;) {
+    state = await accessGateState(profile);
+    if (state.step === 'none') return;
+    if (state.step === 'error') throw new Error(`access gate error: ${state.heading}${state.detail ? ` — ${state.detail}` : ''}`);
+    await profile.page.waitForTimeout(500);
+  }
+  throw new Error(`access gate did not close (visible step ${state.step})`);
 }
 
 export async function openPanel(profile: Profile) {
@@ -292,11 +315,37 @@ export async function invite(owner: Profile, recipient: Profile, recipientNpub: 
 
 
 /** Fresh encrypted workspace through Connect > New workspace > Encrypted; returns its UUID from the access card. */
+/** A fresh device whose identity already has workspaces gets the access gate first: leave it through its normal Connect/create escape. */
+async function escapeAccessGateToConnect(profile: Profile) {
+  const gate = profile.page.locator(`${UI.accessGate.selector}:visible`).first();
+  await gate.or($(profile, 'connectUrl')).or($(profile, 'connectExisting')).or($(profile, 'connectByoSummary')).first()
+    .waitFor({ state: 'visible', timeout: 30_000 }).catch(() => {});
+  const state = await accessGateState(profile);
+  if (state.step === 'none') return;
+  if (state.step === 'loading') throw new Error('access gate is loading a workspace before Connect (no Continue was clicked by the driver)');
+  await profile.page.locator(`${UI.accessGate.selector}:visible ${state.step === 'error' ? UI.accessGateErrorConnect.selector : UI.accessGateConnect.selector}`).click();
+  await gate.waitFor({ state: 'hidden', timeout: 30_000 }).catch(() => { throw new Error('access gate stayed open after its Connect/create escape'); });
+}
+
+/** After Create: the Connect modal closes (or hands over to the access gate), or its visible error is reported verbatim. */
+async function awaitCreateOutcome(profile: Profile) {
+  const error = profile.page.locator('.connect-modal .auth-error:visible').first();
+  const gate = profile.page.locator(`${UI.accessGate.selector}:visible`).first();
+  for (const deadline = Date.now() + 60_000; Date.now() < deadline;) {
+    if (await error.count()) throw new Error(`Connect error after Create: ${((await error.textContent()) ?? '').trim()}`);
+    if (await gate.count() || !(await profile.page.locator('.connect-modal:visible').count())) return;
+    await profile.page.waitForTimeout(500);
+  }
+  throw new Error('Connect modal still open 60s after Create with no visible error');
+}
+
 export async function createEncryptedWorkspace(profile: Profile, connectUrl: string): Promise<string> {
   await login(profile);
+  await escapeAccessGateToConnect(profile);
   await connect(profile, connectUrl);
   await $(profile, 'createEncrypted').locator('input[type="checkbox"]').check();
   await $(profile, 'createSubmit').click();
+  await awaitCreateOutcome(profile);
   await passAccessGate(profile, 60_000);
   await openPanel(profile);
   await expectStatus(profile, STATUS_TEXT.unlocked);
