@@ -135,8 +135,9 @@ isolated standalone builder. The launcher uses the normal Docker build path;
 this release does not repair Docker or establish that another version is immune.
 If Docker itself stops, recover Docker before retrying the same installation name.
 
-Existing MinIO installations retain their provider and volume layout; this release
-does not migrate their data. Fresh SeaweedFS acceptance does not establish legacy
+**Historical rc.7 archive behavior:** existing MinIO installations retained their
+provider and volume layout; that archive did not migrate their data. Current Git
+source blocks legacy setup changes instead (see the recovery steps below). Fresh SeaweedFS acceptance does not establish legacy
 MinIO upgrade acceptance. Keep old archives and protected backups. Do not force a
 provider override or remove volumes to turn an old installation into a fresh one.
 
@@ -200,14 +201,19 @@ bun install --frozen-lockfile
 bun run nstack:setup my-nstack
 ```
 
-For an existing rc.5/rc.6 installation, replace `my-nstack` with its **exact existing
-project name**, use the same Docker context, and retain the old extracted folder
-until the clone setup has succeeded and you have checked the installation. Setup
-reuses that project's volumes, generated credentials, service identity, claimed
-administrator and data, and preserves its known local port. It rebuilds the local
-application and rebinds that project's OS helper to the clone's absolute Bun path
-and versioned script snapshot. It never resets the administrator or issues a new
-claim code after claiming. Keep host Bun and this clone at their selected paths.
+Current GitHub source uses **SeaweedFS for all bundled fresh installations**, with
+no flags and no MinIO build or fallback. The clone command and packaged launcher
+share `nstack-start`; existing SeaweedFS reruns preserve the exact project volumes,
+credentials, identity, claim, data and known local port. The helper is rebound to
+the clone’s absolute Bun path and versioned snapshot. Keep Bun and this clone in
+place. Explicit external-S3 deployments remain supported and are never converted
+implicitly.
+
+**Existing MinIO installations (including rc.5/rc.6): stop before setup.** The
+current command detects legacy state and refuses before builds or service changes.
+Keep the old folder, helper, recovery file and Docker context. Follow
+[the safe recovery and migration steps](nstack-setup.md#existing-minio-installations).
+Same project names across folders refer to one installation, not independent copies.
 
 To recover the URL/code from an already running installation before adopting it:
 
@@ -220,7 +226,7 @@ clone succeeds, the existing archive helper still references its old folder and
 bundled runtime: keep that folder. Recovery saves the same private setup text file
 in the clone; refresh after claiming to omit the old, now-invalid code.
 
-For each subsequent update, from that same clone:
+For each subsequent **SeaweedFS** update, from that same clone:
 
 ```sh
 git pull --ff-only

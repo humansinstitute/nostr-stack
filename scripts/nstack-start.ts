@@ -3,10 +3,12 @@ import {manageHostService} from './nstack-host-service';
 import {
   detectSetupProjectStorageProvider,
   parseSetupStorageProviderFile,
+  LEGACY_SETUP_BLOCK,
   SETUP_STORAGE_PROVIDER_FILE,
   type SetupStorageProviderRecord,
 } from '../src/installation/setup-storage-provider';
 import {resolve,join} from 'node:path';
+import {formatSetupFinish} from './nstack-setup-finish';
 import {installationSeaweedfsImage} from './nstack-seaweedfs-image';
 const root=resolve(import.meta.dir,'..');const project=process.argv[2]||'nstack';
 if(!/^[a-z0-9][a-z0-9_-]{0,62}$/.test(project))throw Error('Invalid installation name');
@@ -30,7 +32,8 @@ function extractTarFile(tar:Buffer,filename:string):string|null{
   const header=tar.subarray(offset,offset+512),size=parseInt(header.subarray(124,136).toString().replace(/\0.*$/s,'').trim(),8);
   if(!Number.isFinite(size)||size<0)break;
   const name=header.subarray(0,100).toString().replace(/\0.*$/s,'');
-  if(name.split('/').at(-1)===filename)return tar.subarray(offset+512,offset+512+size).toString('utf8');
+  const type=header[156];
+  if((type===0||type===48)&&name.split('/').at(-1)===filename)return tar.subarray(offset+512,offset+512+size).toString('utf8');
   offset+=512+Math.ceil(size/512)*512;
  }
  return null;
@@ -46,12 +49,25 @@ async function inspectProjectProvider(previous:any){
   if(insp.code!==0)throw Error('Cannot inspect existing installation volume metadata. Retry with the same installation name.');
   const list=JSON.parse(insp.out) as Array<{Name:string;Labels?:Record<string,string>}>;
   for(const v of list){
+   if(v.Labels?.['com.docker.compose.project']!==project)throw Error('Installation volume ownership changed; refusing setup.');
    const key=v.Labels?.['com.docker.compose.volume'];
-   if(key==='bootstrap'){hasBootstrapVolume=true;bootstrapVolumeName=v.Name;}
+   if(key==='bootstrap'){if(hasBootstrapVolume)throw Error('Multiple bootstrap volumes match the project; refusing to guess installation identity.');hasBootstrapVolume=true;bootstrapVolumeName=v.Name;}
    if(key==='storage')hasMinioStorageVolume=true;
    if(key==='storage-seaweedfs')hasSeaweedfsStorageVolume=true;
   }
  }
+ if(previous?.Id){
+  const configFiles=previous.Config?.Labels?.['com.docker.compose.project.config_files']||'';
+  const mount=previous.Mounts?.find((m:any)=>m.Destination==='/run/nstack');
+  if(!configFiles.split(',').every((p:string)=>p.endsWith('/docker-compose.setup.yml'))||!mount||mount.Type!=='volume'||mount.Name!==bootstrapVolumeName){
+   throw Error('Project name matches an incompatible deployment or bootstrap volume. Refusing setup; inspect the Docker context, Compose labels and mounts. No state changed.');
+  }
+  // Legacy containers may predate the durable provider marker. Never trust the name alone.
+  const values=previous.Config?.Env||[];
+  if(values.includes('STORAGE_PROVIDER=minio')||values.some((v:string)=>/^STORAGE_S3_ENDPOINT=http:\/\/(minio|wingman-tower-minio)(:|\/|$)/.test(v)))throw Error(LEGACY_SETUP_BLOCK);
+ }
+ if(names.length&&!hasBootstrapVolume)throw Error('Ambiguous installation state: project volumes exist without a matching bootstrap volume. Refusing to regenerate identity or credentials.');
+ if(hasMinioStorageVolume&&!hasSeaweedfsStorageVolume)throw Error(LEGACY_SETUP_BLOCK);
  let providerFile:SetupStorageProviderRecord|null=null;
  if(previous?.Id){
   const cp=Bun.spawn(['docker','cp',`${previous.Id}:/run/nstack/${SETUP_STORAGE_PROVIDER_FILE}`,'-'],{stdout:'pipe',stderr:'pipe'});
@@ -100,11 +116,10 @@ if(await stamp.exists()){
 }else{
  const commit=Bun.spawn(['git','rev-parse','HEAD'],{cwd:root,stdout:'pipe',stderr:'ignore'});sha=(await new Response(commit.stdout).text()).trim();if(await commit.exited!==0||!/^[a-f0-9]{40}$/.test(sha))throw Error('Source commit unavailable');
 }
-const composeProfiles=storageProvider==='external-s3'?'':storageProvider;
 const compose=['docker','compose','-p',project,'-f',join(root,'docker-compose.setup.yml')];
 const env={
  ...process.env,
- COMPOSE_PROFILES:composeProfiles,
+ COMPOSE_PROFILES:storageProvider==='seaweedfs'?'seaweedfs':'',
  NSTACK_SETUP_STORAGE_PROVIDER:storageProvider,
  NSTACK_BUN_IMAGE:baseName.trim(),
  NSTACK_BUILD_COMMIT:sha,
@@ -115,18 +130,10 @@ async function step(args:string[],failure:string){
  if(await child.exited!==0)throw Error(failure+' Retry with the same installation name; existing volumes, credentials and identity are preserved.');
 }
 // Fetch only external runtime images. Build every local image before any service
-// can use it (controller and storage-init/seaweedfs-init share the built image).
-if(storageProvider==='seaweedfs'){
- await step(['pull','postgres'],'Postgres download failed. Check network/registry availability.');
- await step(['build','bootstrap'],'Local image build failed. Check the build output for the exact unavailable dependency.');
- (env as Record<string,string>).SEAWEEDFS_IMAGE=await installationSeaweedfsImage(join(process.env.NSTACK_INSTALLATIONS_DIR||join(root,'.runtime/installations'),project));
-}else if(storageProvider==='minio'){
- await step(['pull','postgres'],'Postgres download failed. Check network/registry availability.');
- await step(['build','bootstrap','minio'],'Local image build failed. Check the build output for the exact unavailable dependency.');
-}else{
- await step(['pull','postgres'],'Postgres download failed. Check network/registry availability.');
- await step(['build','bootstrap'],'Local image build failed. Check the build output for the exact unavailable dependency.');
-}
+// can use it (controller and seaweedfs-init share the built image).
+if((await dockerOut(['image','inspect','postgres:16-alpine'])).code!==0)await step(['pull','postgres'],'Postgres download failed. Check network/registry availability.');
+await step(['build','bootstrap'],'Local image build failed. Check the build output for the exact unavailable dependency.');
+if(storageProvider==='seaweedfs')(env as Record<string,string>).SEAWEEDFS_IMAGE=await installationSeaweedfsImage(join(process.env.NSTACK_INSTALLATIONS_DIR||join(root,'.runtime/installations'),project));
 // Save while Compose waits, as soon as the durable state is readable. The
 // final refresh happens before helper registration or success output.
 const starting=Bun.spawn([...compose,'up','-d','--no-build','--pull','never','--wait','--wait-timeout','240'],{cwd:root,stdout:'inherit',stderr:'inherit',env});
@@ -138,9 +145,11 @@ while(!finished){
 }
 const startCode=await completion;
 if(startCode!==0){
- try{await recoverInstallation(root,project);}catch{console.error('Recovery not yet available. Startup was interrupted or did not become ready.');}
+ try{const recovery=await recoverInstallation(root,project,true);console.error(`Setup incomplete. Private recovery file: ${recovery.path}\nSetup URL: ${recovery.url}`);}catch{console.error('Recovery not yet available. Startup was interrupted or did not become ready.');}
  throw Error('Installation did not become ready. Rerun setup or recovery with the same installation name; existing volumes, credentials and identity are preserved.');
 }
-await recoverInstallation(root,project);
-console.log(JSON.stringify(await manageHostService('install',project)));
-console.log('The per-installation host helper is managed by the OS user service and stays running after this terminal closes.');
+const recovery=await recoverInstallation(root,project,true);
+if(!recovery.ready||recovery.storageProvider!==storageProvider)throw Error('Installation readiness or actual storage backend could not be verified. Setup is incomplete; retry the same name.');
+const helper=await manageHostService('install',project);
+if(helper.state!=='registered')throw Error('Host helper registration incomplete; retry the same installation name.');
+console.log(formatSetupFinish({project,...recovery,helperRegistered:true,packaged:await stamp.exists()},!!process.stdout.isTTY&&!('NO_COLOR' in process.env)&&process.env.TERM!=='dumb'));

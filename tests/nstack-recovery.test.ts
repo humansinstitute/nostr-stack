@@ -59,15 +59,18 @@ test('setup saves before readiness completes and preserves existing port',()=>fi
  const build=await Bun.build({entrypoints:[join(import.meta.dir,'../scripts/nstack-start.ts')],target:'bun',outdir:join(dir,'scripts'),naming:'nstack-start.js'});expect(build.success).toBe(true);
  await writeFile(join(dir,'source.json'),JSON.stringify({source_commit:'a'.repeat(40)}));
  await writeFile(join(dir,'docker/ensure-bun-base.sh'),'echo fixture-base');
- const container={Id:'fixture',Config:{Labels:{'com.docker.compose.project':'one','com.docker.compose.service':'tower'}},State:{Running:true,Health:{Status:'starting'}},Mounts:[{Destination:'/run/nstack',Type:'volume',Name:'one_bootstrap'}],NetworkSettings:{Ports:{'3100/tcp':[{HostIp:'127.0.0.1',HostPort:'3199'}]}}};
+ const container={Id:'fixture',Config:{Labels:{'com.docker.compose.project':'one','com.docker.compose.service':'tower','com.docker.compose.project.config_files':'/fixture/docker-compose.setup.yml'}},State:{Running:true,Health:{Status:'starting'}},Mounts:[{Destination:'/run/nstack',Type:'volume',Name:'one_bootstrap'}],NetworkSettings:{Ports:{'3100/tcp':[{HostIp:'127.0.0.1',HostPort:'3199'}]}}};
  await writeFile(join(dir,'container.json'),JSON.stringify([container]));await writeFile(join(dir,'state.json'),JSON.stringify({service_npub:'npub1fixture',claimed:false,code}));
+ await writeFile(join(dir,'storage-provider.json'),JSON.stringify({version:1,provider:'external-s3'}));
+ const tar=Bun.spawn(['tar','-cf',join(dir,'provider.tar'),'-C',dir,'storage-provider.json']);expect(await tar.exited).toBe(0);
  const mock=join(dir,'bin/docker');await writeFile(mock,`#!/bin/sh
 case "$1" in
  ps) echo fixture;;
  inspect) cat "$FIXTURE_CONTAINER";;
  exec) cat "$FIXTURE_STATE";;
+ cp) cat "$FIXTURE_ROOT/provider.tar";;
  info) echo daemon;;
- volume) echo '[{"Name":"one_bootstrap","CreatedAt":"2026-11-18T00:00:00Z","Labels":{"com.docker.compose.project":"one","com.docker.compose.volume":"bootstrap"}}]';;
+ volume) if [ "$2" = ls ]; then echo one_bootstrap; exit 0; fi; echo '[{"Name":"one_bootstrap","CreatedAt":"2026-11-18T00:00:00Z","Labels":{"com.docker.compose.project":"one","com.docker.compose.volume":"bootstrap"}}]';;
  compose)
   case "$*" in
    *'up -d'*)
@@ -79,10 +82,10 @@ case "$1" in
   esac;;
 esac
 `);await chmod(mock,0o755);
- const child=Bun.spawn([process.execPath,join(dir,'scripts/nstack-start.js'),'one'],{env:{...process.env,NSTACK_LOCAL_PORT:'',PATH:join(dir,'bin')+':/usr/bin:/bin',FIXTURE_CONTAINER:join(dir,'container.json'),FIXTURE_STATE:join(dir,'state.json'),FIXTURE_ROOT:dir},stdout:'pipe',stderr:'pipe'});
+ const child=Bun.spawn([process.execPath,join(dir,'scripts/nstack-start.js'),'one'],{env:{...process.env,NSTACK_LOCAL_PORT:'',NSTACK_SETUP_STORAGE_PROVIDER:'external-s3',PATH:join(dir,'bin')+':/usr/bin:/bin',FIXTURE_CONTAINER:join(dir,'container.json'),FIXTURE_STATE:join(dir,'state.json'),FIXTURE_ROOT:dir},stdout:'pipe',stderr:'pipe'});
  const [exit,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
- expect(exit).not.toBe(0);expect(await readFile(join(dir,'early'),'utf8')).toContain('saved');expect(await readFile(join(dir,'port'),'utf8')).toContain('3199');
- expect(out).toContain('not ready');expect(out).not.toContain(code);expect(err).toContain('Installation did not become ready');
+ expect(err).toContain('Installation did not become ready');expect(exit).not.toBe(0);expect(await readFile(join(dir,'early'),'utf8')).toContain('saved');expect(await readFile(join(dir,'port'),'utf8')).toContain('3199');
+ expect(err).toContain('Setup incomplete');expect(out).not.toContain('Installation ready');expect(out).not.toContain('SUCCESS');expect(out).not.toContain(code);expect(err).toContain('Installation did not become ready');
  expect(await readFile(join(dir,'nstack-one-setup.txt'),'utf8')).toContain(code);
 }));
 

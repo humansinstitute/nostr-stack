@@ -3,7 +3,7 @@ import {lstat,open,rename,unlink,realpath,link} from 'node:fs/promises';
 import {resolve,join} from 'node:path';
 import {randomBytes} from 'node:crypto';
 
-export const recoveryReadScript=`const s=await Bun.file('/run/nstack/bootstrap.json').json();const environment=await Bun.file('/proc/1/environ').text();const managed=environment.split(String.fromCharCode(0)).some(v=>v.startsWith('ADMIN_NPUB=')&&v.length>'ADMIN_NPUB='.length);const claimed=managed||await Bun.file('/run/nstack/claim.json').exists();console.log(JSON.stringify({service_npub:s.service_npub,claimed,code:claimed?undefined:s.claim_code}));`;
+export const recoveryReadScript=`const s=await Bun.file('/run/nstack/bootstrap.json').json();const environment=await Bun.file('/proc/1/environ').text();const managed=environment.split(String.fromCharCode(0)).some(v=>v.startsWith('ADMIN_NPUB=')&&v.length>'ADMIN_NPUB='.length);const claimed=managed||await Bun.file('/run/nstack/claim.json').exists();const storageProvider=environment.split(String.fromCharCode(0)).find(v=>v.startsWith('STORAGE_PROVIDER='))?.slice('STORAGE_PROVIDER='.length);console.log(JSON.stringify({service_npub:s.service_npub,claimed,storageProvider,code:claimed?undefined:s.claim_code}));`;
 
 export function validateProject(project:string){
  if(!/^[a-z0-9][a-z0-9_-]{0,62}$/.test(project))throw Error('Invalid installation name');
@@ -80,6 +80,6 @@ export async function recoverInstallation(root:string,project:string,quiet=false
  if(!daemon||volume?.Name!==mount.Name||volume.Labels?.['com.docker.compose.project']!==project||volume.Labels?.['com.docker.compose.volume']!=='bootstrap'||typeof volume.CreatedAt!=='string')throw Error('Cannot bind recovery to durable installation volume.');
  const path=await saveRecovery(root,project,identity,url,state.claimed,state.code,ready,{daemon,volume:mount.Name,created:volume.CreatedAt});
  if(!quiet){console.log(`Recovery file: ${path}\nSetup URL: ${url}\n${ready?'Installation ready.':'Installation not ready yet; rerun recovery after startup or setup with the same name.'}\n${state.claimed?'Administrator already claimed or managed; use the existing administrator identity.':'The unused one-time administrator claim code is in the private recovery file.'}`);}
- return {path,url,ready,claimed:state.claimed};
+ return {path,url,ready,claimed:state.claimed,storageProvider:state.storageProvider};
 }
 if(import.meta.main)await recoverInstallation(resolve(import.meta.dir,'..'),process.argv[2]||'nstack');

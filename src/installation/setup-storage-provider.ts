@@ -3,8 +3,6 @@ import type { StorageProvider } from '../services/storage-provider';
 export const SETUP_STORAGE_PROVIDER_FILE = 'storage-provider.json';
 // SeaweedFS runs only the NStack build of 4.55 (deploy/seaweedfs), never the stock upstream image.
 export const SEAWEEDFS_IMAGE_TAG = 'nstack-seaweedfs:4.55-nstack.1';
-export const MINIO_CACHED_PINNED_IMAGE =
-  'minio/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e';
 
 export interface SetupStorageProviderRecord {
   version: 1;
@@ -33,46 +31,30 @@ export function parseSetupStorageProviderFile(raw: string): SetupStorageProvider
   return { version: 1, provider };
 }
 
-export function normalizeRequestedSetupProvider(value: string | null | undefined): StorageProvider | null {
+export const LEGACY_SETUP_BLOCK = 'Existing MinIO installation detected. SeaweedFS-only setup cannot migrate its data automatically. No services, volumes, credentials, identity or claims were changed. Keep the existing installation and private recovery file. Run recovery with the exact same project and Docker context (bun run nstack:recovery <project>), then follow docs/nstack-setup.md#existing-minio-installations for a reviewed migration. Do not delete volumes, change the provider marker, or use another name to adopt this data.';
+
+export function normalizeRequestedSetupProvider(value: string | null | undefined): 'seaweedfs' | 'external-s3' | null {
   const trimmed = String(value || '').trim().toLowerCase();
   if (!trimmed) return null;
-  if (!VALID_PROVIDERS.has(trimmed as StorageProvider)) {
-    throw new Error(
-      `Unsupported NSTACK_SETUP_STORAGE_PROVIDER "${trimmed}". Expected seaweedfs, minio, or external-s3.`,
-    );
+  if (trimmed !== 'seaweedfs' && trimmed !== 'external-s3') {
+    throw new Error('Storage provider conflict: bundled setup supports SeaweedFS exclusively (explicit external-s3 remains supported). Remove NSTACK_SETUP_STORAGE_PROVIDER overrides; existing providers require reviewed migration, not a setup flag.');
   }
-  return trimmed as StorageProvider;
+  return trimmed;
 }
 
-/**
- * Resolve durable storage provider inside setup bootstrap.
- * Never silently switches an existing installation or regenerates identity/claim secrets on conflict.
- */
+/** Only setup changes here: provider-neutral S3 and legacy production configuration remain supported. */
 export function resolveBootstrapStorageProvider(options: {
   bootstrapExisted: boolean;
   existingProviderDoc: SetupStorageProviderRecord | null;
   requestedProvider?: string | null;
-}): StorageProvider {
-  const requested = normalizeRequestedSetupProvider(options.requestedProvider);
-
-  if (options.existingProviderDoc) {
-    if (requested && requested !== options.existingProviderDoc.provider) {
-      throw new Error(
-        `Storage provider conflict: installation is pinned to "${options.existingProviderDoc.provider}" in ${SETUP_STORAGE_PROVIDER_FILE}, but "${requested}" was requested. Use explicit migration (nstack:migrate-storage) to change providers; installation identity and credentials were left unchanged.`,
-      );
-    }
-    return options.existingProviderDoc.provider;
+}): 'seaweedfs' | 'external-s3' {
+  if (options.existingProviderDoc?.provider === 'minio' || (options.bootstrapExisted && !options.existingProviderDoc)) {
+    throw new Error(LEGACY_SETUP_BLOCK);
   }
-
-  if (options.bootstrapExisted) {
-    if (requested && requested !== 'minio') {
-      throw new Error(
-        `Storage provider conflict: existing bootstrap.json without ${SETUP_STORAGE_PROVIDER_FILE} belongs to a MinIO installation, but "${requested}" was requested. Keep minio on update or run explicit migration; bootstrap state was left unchanged.`,
-      );
-    }
-    return 'minio';
-  }
-
+  const requested=normalizeRequestedSetupProvider(options.requestedProvider);
+  const existing=options.existingProviderDoc?.provider;
+  if(existing && requested && existing!==requested)throw new Error('Storage provider conflict: existing installation is pinned to '+existing+'; arrange reviewed migration.');
+  if (existing === 'seaweedfs' || existing === 'external-s3') return existing;
   return requested ?? 'seaweedfs';
 }
 
@@ -84,57 +66,23 @@ export interface SetupProjectVolumeState {
   requestedProvider?: string | null;
 }
 
-/**
- * Host-side detection for `scripts/nstack-start.ts` before pulling/building/starting Compose services.
- * Fails closed on ambiguous volume layouts without modifying volumes or regenerating identity.
- */
-export function detectSetupProjectStorageProvider(state: SetupProjectVolumeState): StorageProvider {
-  const requested = normalizeRequestedSetupProvider(state.requestedProvider);
-
-  if (state.providerFile) {
-    if (requested && requested !== state.providerFile.provider) {
-      throw new Error(
-        `Storage provider conflict: project ${SETUP_STORAGE_PROVIDER_FILE} declares "${state.providerFile.provider}", but "${requested}" was requested. Refusing to start or alter installation state.`,
-      );
-    }
-    return state.providerFile.provider;
+/** Read-only host preflight, before pulling, building or starting any service. */
+export function detectSetupProjectStorageProvider(state: SetupProjectVolumeState): 'seaweedfs' | 'external-s3' {
+  if (!state.hasBootstrapVolume && (state.hasMinioStorageVolume || state.hasSeaweedfsStorageVolume || state.providerFile)) {
+    throw new Error('Ambiguous installation state: storage exists without a matching bootstrap volume. Refusing to regenerate identity/claim secrets; inspect project volumes explicitly.');
   }
-
-  if (!state.hasBootstrapVolume && !state.hasMinioStorageVolume && !state.hasSeaweedfsStorageVolume) {
-    return requested ?? 'seaweedfs';
+  if (state.hasMinioStorageVolume && state.hasSeaweedfsStorageVolume && !state.providerFile) {
+    throw new Error('Ambiguous installation state: both legacy storage and storage-seaweedfs volumes exist without storage-provider.json. Existing data and identity are preserved; arrange reviewed migration.');
   }
-
-  if (!state.hasBootstrapVolume && (state.hasMinioStorageVolume || state.hasSeaweedfsStorageVolume)) {
-    throw new Error(
-      'Ambiguous installation state: storage volume exists without a matching bootstrap volume. Refusing to start or regenerate identity/claim secrets; inspect project volumes explicitly.',
-    );
+  if (state.providerFile?.provider === 'minio' || (state.hasMinioStorageVolume && !state.providerFile)) {
+    throw new Error(LEGACY_SETUP_BLOCK);
   }
-
-  if (state.hasMinioStorageVolume && state.hasSeaweedfsStorageVolume) {
-    throw new Error(
-      `Ambiguous installation state: both legacy "storage" (MinIO) and "storage-seaweedfs" volumes exist without ${SETUP_STORAGE_PROVIDER_FILE}. Refusing to start without explicit migration state; existing volumes and identity are preserved.`,
-    );
+  const requested=normalizeRequestedSetupProvider(state.requestedProvider);
+  if(state.providerFile && requested && state.providerFile.provider!==requested)throw new Error('Storage provider conflict: project marker and requested provider disagree; no state changed.');
+  // A durable SeaweedFS marker may precede creation of its storage volume after interrupted startup.
+  if (state.hasBootstrapVolume && !state.providerFile) {
+    throw new Error('Ambiguous installation state: bootstrap volume exists without storage-provider.json. Refusing to guess provider; existing data and identity are preserved.');
   }
-
-  if (state.hasMinioStorageVolume) {
-    if (requested && requested !== 'minio') {
-      throw new Error(
-        `Storage provider conflict: existing MinIO "storage" volume detected without ${SETUP_STORAGE_PROVIDER_FILE}, but "${requested}" was requested. Refusing to switch providers automatically.`,
-      );
-    }
-    return 'minio';
-  }
-
-  if (state.hasSeaweedfsStorageVolume) {
-    if (requested && requested !== 'seaweedfs') {
-      throw new Error(
-        `Storage provider conflict: existing "storage-seaweedfs" volume detected, but "${requested}" was requested. Refusing to switch providers automatically.`,
-      );
-    }
-    return 'seaweedfs';
-  }
-
-  throw new Error(
-    `Ambiguous installation state: bootstrap volume exists without ${SETUP_STORAGE_PROVIDER_FILE} or a storage volume. Refusing to guess provider; inspect the installation before retrying.`,
-  );
+  if (state.providerFile?.provider === 'seaweedfs' || state.providerFile?.provider === 'external-s3') return state.providerFile.provider;
+  return requested ?? 'seaweedfs';
 }

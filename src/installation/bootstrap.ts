@@ -248,8 +248,6 @@ export async function initializeInstallation(
     );
     activeAccessKey = sfsApp.access_key;
     activeSecretKey = sfsApp.secret_key;
-  } else if (provider === 'minio') {
-    s3Endpoint = 'http://minio:9000';
   } else if (provider === 'external-s3') {
     s3Endpoint = validatedExternalEndpoint!;
   }
@@ -319,7 +317,7 @@ if (import.meta.main) {
       .map(([k, v]) => `${k}=${v}`).join('\n') + '\n',
   );
 
-  // Storage volume is mounted ONLY by bootstrap, seaweedfs/minio, and storage-init (never Tower).
+  // Storage volume is mounted ONLY by bootstrap, seaweedfs, and seaweedfs-init (never Tower).
   // Non-root seaweedfs (uid 1000) reads runtime.env and render-seaweedfs-config.sh from this exclusive volume.
   await mkdir(storageCredentialsDir, { recursive: true, mode: 0o755 });
   await chmod(storageCredentialsDir, 0o755);

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 // Exercise the real launcher orchestration without starting shared services.
 async function launch(
   fail: string,
-  opts: { extraEnv?: Record<string, string>; volumes?: string[]; providerFileContent?: string | null } = {},
+  opts: { extraEnv?: Record<string, string>; volumes?: string[]; providerFileContent?: string | null; previous?: unknown } = {},
 ) {
   const dir = await mkdtemp(join(tmpdir(), 'nstack-start-'));
   try {
@@ -33,6 +33,8 @@ echo "$*" >> "$CALLS"
 case "$*" in
  'info') [ "$FAIL" != daemon ];;
  'compose version') [ "$FAIL" != compose ];;
+ 'ps -a '*) [ -z "$PREVIOUS" ] || echo fixture;;
+ 'inspect fixture') printf '%s' "$PREVIOUS";;
  'volume ls '*)
    printf '%s\n' ${volumeNames.map((v) => `'retry-fixture_${v}'`).join(' ') || "''"}
    exit 0
@@ -54,6 +56,7 @@ case "$*" in
  'image save --output '*) : > "$4";;
  'image inspect nstack-seaweedfs'*) [ "$FAIL" != image ];;
  'build -t nstack-seaweedfs'*) exit 1;;
+ 'image inspect postgres:16-alpine') [ "$FAIL" != build ] || [ -n "$VOLUME_NAMES" ];;
  'image inspect '*) exit 0;;
  'run --rm --entrypoint bun '*) echo 1.4.4;;
  'pull '*) exit 1;;
@@ -73,6 +76,8 @@ esac
         NSTACK_INSTALLATIONS_DIR: join(dir, 'installations'),
         FAIL: fail,
         PROVIDER_REPLY: providerReply,
+        VOLUME_NAMES: volumeNames.join(','),
+        PREVIOUS: opts.previous ? JSON.stringify([opts.previous]) : '',
         ...(opts.extraEnv || {}),
       },
       stdout: 'pipe',
@@ -122,12 +127,15 @@ test('fresh SeaweedFS install builds the NStack SeaweedFS image and fails closed
   expect(r.text).toContain('SeaweedFS image build failed');
 });
 
-test('existing MinIO setup project preserves minio build path without switching to SeaweedFS', async () => {
+test('existing MinIO setup project blocks before downloads, builds or mutations', async () => {
   const r = await launch('build', { volumes: ['bootstrap', 'storage'] });
   expect(r.code).not.toBe(0);
-  expect(r.calls).toContain('pull postgres');
-  expect(r.calls).not.toContain('pull postgres seaweedfs');
-  expect(r.calls).toContain('build bootstrap minio');
+  expect(r.text).toContain('Existing MinIO installation detected');
+  expect(r.text).toContain('nstack:recovery');
+  expect(r.calls).not.toContain('pull ');
+  expect(r.calls).not.toContain('build ');
+  expect(r.calls).not.toContain(' up ');
+  expect(r.calls).not.toMatch(/volume (rm|create)|compose .* (down|stop|rm)/);
 });
 
 test('ambiguous legacy+seaweedfs volumes without storage-provider.json fail closed before build/up', async () => {
@@ -159,4 +167,27 @@ test('readiness failure exits without printing claim or registering helper', asy
   expect(r.text).not.toContain('Open http://');
   expect(r.text).not.toContain('state":"registered');
   expect(r.text).toContain('Installation did not become ready');
+});
+
+test('legacy marker blocks even with SeaweedFS override and never starts an empty backend', async () => {
+ const r=await launch('none',{volumes:['bootstrap','storage'],providerFileContent:JSON.stringify({version:1,provider:'minio'}),extraEnv:{NSTACK_SETUP_STORAGE_PROVIDER:'seaweedfs'}});
+ expect(r.code).not.toBe(0);expect(r.text).toContain('Existing MinIO installation detected');
+ expect(r.calls).not.toMatch(/pull |build | up |volume rm/);
+});
+test('durable SeaweedFS rerun uses only SeaweedFS and preserves volumes', async () => {
+ const r=await launch('build',{volumes:['bootstrap','storage-seaweedfs'],providerFileContent:JSON.stringify({version:1,provider:'seaweedfs'})});
+ expect(r.calls).toContain('build bootstrap');expect(r.calls).not.toContain('minio');
+ expect(r.calls).not.toMatch(/volume (rm|create)| down /);
+});
+test('provider flags cannot revive removed MinIO setup paths', async () => {
+ for(const provider of ['minio']){
+  const r=await launch('none',{extraEnv:{NSTACK_SETUP_STORAGE_PROVIDER:provider}});
+  expect(r.code).not.toBe(0);expect(r.text).toContain('SeaweedFS exclusively');expect(r.calls).not.toMatch(/pull |build | up /);
+ }
+});
+
+test('matching project name cannot adopt an incompatible deployment or volume', async () => {
+ const r=await launch('none',{volumes:['bootstrap'],previous:{Id:'fixture',Config:{Labels:{'com.docker.compose.project':'retry-fixture','com.docker.compose.service':'tower','com.docker.compose.project.config_files':'/repo/docker-compose.prod.yml'}},Mounts:[{Destination:'/run/nstack',Type:'volume',Name:'unrelated_bootstrap'}]}});
+ expect(r.code).not.toBe(0);expect(r.text).toContain('incompatible deployment or bootstrap volume');
+ expect(r.calls).not.toMatch(/pull |build | up |volume rm/);
 });

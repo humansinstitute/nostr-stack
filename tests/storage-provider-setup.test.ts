@@ -76,33 +76,47 @@ describe('E2 setup bootstrap and storage-provider.json persistence', () => {
     }
   });
 
-  test('existing MinIO bootstrap without storage-provider.json upgrades cleanly to minio and refuses silent switch', async () => {
+  test('legacy bootstrap fails closed and preserves every file, including credentials and claim', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'nstack-bootstrap-legacy-'));
     try {
-      // Seed an existing pre-SeaweedFS install (explicit minio, then delete storage-provider.json to mimic legacy).
-      const legacy = await initializeInstallation(dir, { requestedProvider: 'minio' });
-      const bootstrapBefore = readFileSync(join(dir, 'bootstrap.json'), 'utf8');
+      await initializeInstallation(dir);
       rmSync(join(dir, SETUP_STORAGE_PROVIDER_FILE));
+      writeFileSync(join(dir, 'claim.json'), JSON.stringify({ administrator: 'retained-fixture' }));
+      const { readdirSync } = await import('node:fs');
+      const before = Object.fromEntries(readdirSync(dir).map(name => [name, readFileSync(join(dir, name), 'utf8')]));
+      for (const requestedProvider of [undefined, 'seaweedfs', 'minio']) {
+        await expect(initializeInstallation(dir, { requestedProvider })).rejects.toThrow(/Existing MinIO installation detected/);
+        expect(Object.fromEntries(readdirSync(dir).map(name => [name, readFileSync(join(dir, name), 'utf8')]))).toEqual(before);
+      }
+      writeFileSync(join(dir, SETUP_STORAGE_PROVIDER_FILE), JSON.stringify({version:1,provider:'minio'}));
+      await expect(initializeInstallation(dir)).rejects.toThrow(/Existing MinIO installation detected/);
+      expect(readFileSync(join(dir, 'bootstrap.json'), 'utf8')).toBe(before['bootstrap.json']);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
 
-      // Refuses silent switch to seaweedfs without altering bootstrap.json.
-      await expect(
-        initializeInstallation(dir, { requestedProvider: 'seaweedfs' }),
-      ).rejects.toThrow(/Storage provider conflict/);
-      expect(readFileSync(join(dir, 'bootstrap.json'), 'utf8')).toBe(bootstrapBefore);
-
-      // Unset request resolves legacy install to minio and persists storage-provider.json.
-      const upgraded = await initializeInstallation(dir);
-      expect(upgraded.service_npub).toBe(legacy.service_npub);
-      expect(upgraded.storage_provider).toBe('minio');
-      expect(
-        parseSetupStorageProviderFile(readFileSync(join(dir, SETUP_STORAGE_PROVIDER_FILE), 'utf8')),
-      ).toEqual({ version: 1, provider: 'minio' });
-      const runtimeEnv = readFileSync(join(dir, 'runtime.env'), 'utf8');
-      expect(runtimeEnv).toContain('STORAGE_PROVIDER=minio');
-      expect(runtimeEnv).toContain('STORAGE_S3_ENDPOINT=http://minio:9000');
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
+  test('fresh setup rejects legacy provider flags before creating installation files', async () => {
+    for (const requestedProvider of ['minio']) {
+      const dir = mkdtempSync(join(tmpdir(), 'nstack-bootstrap-override-'));
+      try {
+        await expect(initializeInstallation(dir, {requestedProvider})).rejects.toThrow(/SeaweedFS exclusively/);
+        expect(() => readFileSync(join(dir, 'bootstrap.json'))).toThrow();
+        expect(() => readFileSync(join(dir, SETUP_STORAGE_PROVIDER_FILE))).toThrow();
+      } finally { rmSync(dir, { recursive: true, force: true }); }
     }
+  });
+
+  test('explicit external-S3 setup and rerun preserve the provider, endpoint and identity', async () => {
+    const dir=mkdtempSync(join(tmpdir(),'nstack-external-persist-'));
+    try {
+      const first=await initializeInstallation(dir,{requestedProvider:'external-s3',externalS3Endpoint:'https://objects.example.com'});
+      const before=readFileSync(join(dir,'bootstrap.json'),'utf8');
+      const second=await initializeInstallation(dir,{externalS3Endpoint:'https://objects.example.com'});
+      expect(second.storage_provider).toBe('external-s3');expect(second.service_npub).toBe(first.service_npub);
+      expect(readFileSync(join(dir,'bootstrap.json'),'utf8')).toBe(before);
+      expect(readFileSync(join(dir,'runtime.env'),'utf8')).toContain('STORAGE_S3_ENDPOINT=https://objects.example.com');
+      await expect(initializeInstallation(dir,{requestedProvider:'seaweedfs'})).rejects.toThrow(/Storage provider conflict/);
+      expect(readFileSync(join(dir,'bootstrap.json'),'utf8')).toBe(before);
+    } finally {rmSync(dir,{recursive:true,force:true});}
   });
 
   test('external-s3 rejects unsafe/shell-injectable endpoints BEFORE creating bootstrap.json or storage-provider.json', async () => {
@@ -141,7 +155,8 @@ describe('E2 setup bootstrap and storage-provider.json persistence', () => {
     const dir = mkdtempSync(join(tmpdir(), 'nstack-bootstrap-migrotate-'));
     const storageCredsDir = mkdtempSync(join(tmpdir(), 'nstack-storage-creds-mig-'));
     try {
-      const legacy = await initializeInstallation(dir, { requestedProvider: 'minio' });
+      const legacy = await initializeInstallation(dir);
+      rmSync(join(dir, 'storage-seaweedfs-app.json'));
       const legacyKey = legacy.storage_access_key;
       // Explicit migration switches provider marker to seaweedfs without pre-seeding storage-seaweedfs-app.json.
       writeFileSync(
@@ -171,14 +186,9 @@ describe('E2 setup bootstrap and storage-provider.json persistence', () => {
       }),
     ).toBe('seaweedfs');
 
-    expect(
-      detectSetupProjectStorageProvider({
-        hasBootstrapVolume: true,
-        hasMinioStorageVolume: true,
-        hasSeaweedfsStorageVolume: false,
-        providerFile: null,
-      }),
-    ).toBe('minio');
+    expect(() => detectSetupProjectStorageProvider({
+      hasBootstrapVolume: true, hasMinioStorageVolume: true, hasSeaweedfsStorageVolume: false, providerFile: null,
+    })).toThrow(/Existing MinIO installation detected/);
 
     // Migrated install has both volumes (cold retained MinIO + active SeaweedFS) AND durable storage-provider.json.
     expect(

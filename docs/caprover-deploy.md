@@ -1,3 +1,8 @@
+> Legacy deployment and migration reference. New CapRover installations use
+> [the SeaweedFS fresh-install guide](caprover-fresh-install.md); ordinary Git clones
+> use [NStack setup](nstack-setup.md). Do not use the historical MinIO steps below
+> to create a new installation or silently change an existing provider.
+
 # CapRover NStack and GRasp deployment
 
 NStack remains the authority API. Postgres, graph Postgres and MinIO keep their

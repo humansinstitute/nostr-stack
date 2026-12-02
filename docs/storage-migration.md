@@ -6,12 +6,12 @@ NStack defaults new installations to **SeaweedFS 4.55**, built from pinned upstr
 
 ### Fresh setup installations (`docker-compose.setup.yml`, `bun run nstack:setup`)
 
-- Fresh installations default to `seaweedfs` without building MinIO from source (`Dockerfile.setup-storage` is only invoked for existing legacy MinIO installations).
+- Fresh bundled installations use `seaweedfs` exclusively; the MinIO setup recipe and service have been removed. Explicit external-S3 setup remains supported.
 - Durable provider selection is written once to `storage-provider.json` (`{"version":1,"provider":"seaweedfs"|"minio"|"external-s3"}`) in the `bootstrap` volume alongside `bootstrap.json`.
 - Separate least-privilege credentials are generated:
   - Tower app RW+List credentials (bucket-scoped) live in `storage-seaweedfs-app.json` inside `bootstrap` so rotated post-migration credentials persist across future setup updates without modifying `bootstrap.json`.
   - Init/admin credentials live **exclusively** in the `storage-credentials` volume (`storage-admin.json`), which is mounted only by `bootstrap`, `seaweedfs`, and `seaweedfs-init` — never by the API container.
-- Existing MinIO setup installations (which have `bootstrap.json` and the legacy `storage` volume without `storage-provider.json`) resolve cleanly to `minio` on update. Ambiguous volume layouts or conflicting overrides fail closed without regenerating `bootstrap.json`, service identity, or claim codes.
+- Existing MinIO setup installations block before builds or service changes. See [safe recovery and migration planning](nstack-setup.md#existing-minio-installations). The env-based production orchestrator below is not a verified generated-setup migration. Ambiguous layouts and conflicting overrides fail closed without regenerating identity or claim codes.
 
 ### Production installations (`docker-compose.prod.yml`, `./rebuild_deploy_docker.sh`)
 

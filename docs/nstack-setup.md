@@ -1,8 +1,23 @@
 # Start a fresh NStack
 
-Use the [rc.7 SeaweedFS experimental preview](https://github.com/humansinstitute/nostr-stack/releases/tag/nstack-setup-v0.1.0-rc.7).
-Read its validation limits and follow the
-[checksum and extraction instructions](nstack-launcher.md), then run:
+For the ordinary Git-clone workflow, install Git, host Bun 1.4.4 and Docker with
+Compose, then run from a permanent folder:
+
+```sh
+git clone https://github.com/humansinstitute/nostr-stack.git
+cd nostr-stack
+bun install --frozen-lockfile
+bun run nstack:setup my-nstack
+```
+
+No storage flag or authored env file is needed. Fresh bundled storage is
+**SeaweedFS exclusively**. Existing MinIO data is detected and blocked safely;
+see [existing MinIO installations](#existing-minio-installations) before rerunning
+an older installation. Explicit external-S3 configuration remains supported.
+
+The [rc.7 experimental archive](https://github.com/humansinstitute/nostr-stack/releases/tag/nstack-setup-v0.1.0-rc.7)
+is a historical alternative with its own validation limits; it is unchanged by
+current source updates. Follow the [checksum/extraction instructions](nstack-launcher.md), then:
 
 ```sh
 ./nstack verify
@@ -12,7 +27,7 @@ Read its validation limits and follow the
 
 Docker Desktop on macOS Apple Silicon, or Docker Engine with a recent Compose v2
 plugin on Linux arm64 (glibc), must already be running. The packaged runtime needs
-no host Bun, Node or Git. A Nostr signer is needed to claim administration.
+no host Bun, Node or Git; Git-clone setup requires host Bun and Git. A Nostr signer is needed to claim administration.
 Allow several minutes for the first build, working network access and substantial
 Docker disk space. SeaweedFS has a 2 GiB memory limit and a two-CPU limit; the Go
 source build needs additional memory and disk. A small Docker allocation may fail
@@ -31,7 +46,8 @@ Open the local URL printed by setup (normally <http://127.0.0.1:3101/ui>).
 Recovery reports the actual URL and private `nstack-my-installation-setup.txt` file,
 which contains the unused one-time code. Keep the extracted folder in place.
 
-The launcher selects the SeaweedFS Compose profile, builds the pinned patched
+The clone command (`bun run nstack:setup <project>`) and launcher use the same
+SeaweedFS-only bundled setup path. Both select the SeaweedFS Compose profile and build the pinned patched
 storage image and records its immutable image ID. **Do not use a bare Compose
 `up --build` command**: it does not select or build the storage profile. The
 launcher is the supported beginner path.
@@ -88,8 +104,8 @@ Source developers can still use `bun run nstack:setup` (or run
 `bun scripts/nstack-host.ts supervise <project>` alongside an already-started
 bundle). The launcher installs a per-project launchd user agent (macOS) or systemd user service (Linux) using a hash-named source snapshot, so closing the terminal does not stop FIPS routes. User services restart on login; Linux operation before login requires the operator’s explicit linger policy. The source launcher requires host Bun and Docker; the packaged launcher uses
 its included runtime. Archives are unsigned candidates pending release review;
-upstream runtime signing does not sign the launcher. It prints the local
-claim code only when unclaimed. It does not read or replace existing host keys.
+upstream runtime signing does not sign the launcher. It points to the private local recovery file for an unused claim code; secrets
+are never printed to the terminal. It does not read or replace existing host keys.
 
 A healthy existing persistent daemon is reused. A missing runtime can be installed
 from checksum-verified Linux/macOS packages after an administrator's explicit UI
@@ -130,12 +146,55 @@ data, credentials, identity and matching private recovery files. No default name
 is accepted. The same name across archives and clones is **one installation**,
 not separate versions. See [removal details and examples](nstack-launcher.md#remove-an-old-test-installation).
 
-## Existing installations
+## Existing SeaweedFS installations
 
-This preview is qualified for fresh SeaweedFS installations. It is not an
-automatic MinIO-to-SeaweedFS upgrade. The launcher detects existing durable
-provider state and keeps legacy MinIO projects on MinIO; it refuses conflicting
-provider overrides. Never attach fresh volumes to an existing production project,
-rename a project to adopt data, or delete volumes to force a provider change.
-Keep the old archive and protected backups for recovery. A storage migration needs
-its separately reviewed migration procedure and validation.
+Rerun setup with the exact same project and Docker context after pulling source
+and installing the locked dependencies. It preserves identity, credentials,
+administrator, workspaces and stored bytes. The final **SUCCESS**, **NEXT STEPS**
+and **PERSISTENCE** blocks appear only after health, actual provider, private
+recovery save and helper registration succeed. Non-TTY and `NO_COLOR` output keep
+the same headings and full URLs without terminal escapes. Already claimed
+installations direct you to the existing administrator signer.
+
+## Existing MinIO installations
+
+Current setup **does not install, build, restart or silently migrate MinIO**.
+It blocks legacy markers/volumes before changing services. It never treats a
+new installation name as a migration. Historical rc.7 still retained a legacy
+MinIO branch; this source change does not replace that archive.
+
+For an existing MinIO `my-nstack` installation, leave its running containers,
+volumes, old source folder, helper and `nstack-my-nstack-setup.txt` in place.
+In that folder and the **same Docker context**, the safe next command is:
+
+```sh
+bun run nstack:recovery my-nstack
+```
+
+Open the URL recovery prints (normally <http://127.0.0.1:3101/ui>).
+If unclaimed, read the code **locally from the private recovery file**, connect
+your Nostr signer and claim administration. If already claimed, use that existing
+signer. Recovery only reads the running installation and refreshes its private
+file; it does not migrate or restart it. If stopped, retain the old version and
+have the operator inspect the exact Docker context, labels and mounts before
+restarting from its original configuration.
+
+Then:
+
+1. Arrange a reviewed migration with protected backups of database, object bytes,
+   bootstrap identity, credentials and claims, bound to the exact Docker daemon,
+   volumes and project. Do not post credentials or recovery contents.
+2. See [storage migration](storage-migration.md). Its production env orchestrator
+   is **not a verified one-command migration for generated setup installations**.
+   Do not run its cutover against `my-nstack` by guessing an env file or marker.
+   Setup installations need separately validated backup/copy/compare/cutover steps,
+   including owner access and every stored object, before the provider changes.
+3. Keep the old volumes and protected backup until verification and retention
+   review complete. Do not run `down -v`, `--purge`, change `storage-provider.json`,
+   or point SeaweedFS at the MinIO volume. A new name starts a separate empty
+   installation and does not carry over ownership or data.
+
+Pulling current source does not alter a running installation. Its setup rerun will
+block legacy state safely. Production provider inference, S3 APIs, and the
+explicit migration/rollback tools retain legacy compatibility; removing those is
+a separate migration decision, not part of ordinary clone setup.

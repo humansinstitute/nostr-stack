@@ -60,6 +60,10 @@ MinIO and does not include these SeaweedFS changes.
 The additive [NStack setup bundle](docs/nstack-setup.md) starts local administration
 without an authored env file, generates durable credentials/identity and safely
 claims the instance with Nostr. It preserves existing production deployments.
+Fresh clone setup uses bundled **SeaweedFS only**, without storage flags or a
+MinIO fallback. Completion prints distinct next steps, the actual URL and a private
+recovery-file reference. Existing MinIO installs are preserved and blocked from
+setup changes; follow [safe recovery and migration planning](docs/nstack-setup.md#existing-minio-installations).
 For repeated source testing, use the [clone/pull workflow](docs/nstack-launcher.md#test-from-one-git-clone) with host Bun and the same installation name.
 Remove disposable installations with `bun run nstack:rm <project> --dry-run`
 then `bun run nstack:rm <project>` (data retained); explicit `--purge` permanently
