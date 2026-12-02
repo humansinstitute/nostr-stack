@@ -176,6 +176,13 @@ async function closeOpenThread(profile: Profile) {
 export async function goTasks(profile: Profile) {
   await passAccessGate(profile);
   await closeOpenThread(profile);
+  // An open task detail hides the board and its create bar: leave it through the detail's own Back button
+  // (returnFromTaskDetail: history-back to its origin route, else Tasks), then continue with the normal Tasks nav.
+  const back = profile.page.locator(`${UI.taskBack.selector}:visible`).first();
+  if (await back.count()) {
+    await back.click();
+    await profile.page.locator('.task-detail-panel:visible').first().waitFor({ state: 'hidden', timeout: 30_000 });
+  }
   if (await $(profile, 'newTask').first().isVisible()) return expandCollapsedTaskLanes(profile);
   await $(profile, 'navTasks').first().click();
   await $(profile, 'newTask').first().waitFor({ state: 'visible', timeout: 30_000 });

@@ -335,6 +335,12 @@ describe('selector contract and step logic', () => {
     expect(checkSelectors('<div class="kanban-column" :class="{ \'kanban-column-collapsed\': x }"></div>').present).toContain('taskLaneCollapsedTitle');
   });
 
+  test('task detail Back is a unique contract key M1.2 needs', () => {
+    expect(STEPS.find((s) => s.id === 'M1.2')!.needs).toContain('taskBack');
+    expect(checkSelectors('<button type="button" class="task-back-btn" aria-label="Back"></button>').present).toContain('taskBack');
+    expect(checkSelectors('<button class="task-back-btn"></button><button class="task-back-btn"></button>').missing).toContain('taskBack');
+  });
+
   test('thread view close: M1.2 needs it and its marker is the thread close button class', () => {
     expect(STEPS.find((s) => s.id === 'M1.2')!.needs).toContain('threadClose');
     expect(checkSelectors('<button class="thread-close-btn"></button>').present).toContain('threadClose');
