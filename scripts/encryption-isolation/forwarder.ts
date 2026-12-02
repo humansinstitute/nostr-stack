@@ -1,12 +1,17 @@
-// Minimal TCP forwarder for the run-owned sidecar that shares the isolated Autopilot container's
-// network namespace. It makes the run's canonical http://127.0.0.1:<port> URLs reachable from
-// inside that container. Usage: bun forwarder.ts <listenPort>=<host>:<port> [...]
-type Pair = { listen: number; host: string; port: number };
+// Minimal fixed-target TCP forwarder, used twice per run:
+// - the egress broker (own network namespace, on the run's --internal and egress networks), which is
+//   the Autopilot's only path out and forwards only the run's own Tower/S3/relay ports;
+// - the loopback sidecar sharing the Autopilot namespace, which keeps the canonical
+//   http://127.0.0.1:<port> URLs working by relaying them to the broker.
+// Targets come only from argv (trusted harness configuration). There is no CONNECT, no protocol
+// parsing and no caller-chosen destination. Usage: bun forwarder.ts [bind:]listen=host:port [...]
+// The rule grammar mirrors parseForwardRule in lib.ts (this file runs alone inside a bare Bun image).
+type Pair = { bind: string; listen: number; host: string; port: number };
 
 const pairs: Pair[] = Bun.argv.slice(2).map((arg) => {
-  const match = /^(\d+)=([a-z0-9.-]+):(\d+)$/i.exec(arg);
+  const match = /^(?:((?:\d{1,3}\.){3}\d{1,3}):)?(\d{1,5})=([a-z0-9][a-z0-9.-]*):(\d{1,5})$/i.exec(arg);
   if (!match) throw new Error(`invalid mapping ${arg}`);
-  return { listen: Number(match[1]), host: match[2]!, port: Number(match[3]) };
+  return { bind: match[1] ?? '127.0.0.1', listen: Number(match[2]), host: match[3]!, port: Number(match[4]) };
 });
 if (!pairs.length) throw new Error('no mappings');
 
@@ -38,7 +43,7 @@ function closePeer(side: Side) {
 
 for (const pair of pairs) {
   Bun.listen<Side>({
-    hostname: '127.0.0.1',
+    hostname: pair.bind,
     port: pair.listen,
     socket: {
       open(client) {
@@ -65,5 +70,5 @@ for (const pair of pairs) {
       error(client) { closePeer(client.data); },
     },
   });
-  console.log(`[enc-iso-fwd] 127.0.0.1:${pair.listen} -> ${pair.host}:${pair.port}`);
+  console.log(`[enc-iso-fwd] ${pair.bind}:${pair.listen} -> ${pair.host}:${pair.port}`);
 }

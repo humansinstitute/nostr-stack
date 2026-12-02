@@ -37,11 +37,19 @@ export function runNames(runId: string) {
     postgres: `${base}-pg`,
     s3: `${base}-s3`,
     relay: `${base}-relay`,
-    autopilotProject: `${base}-ap`,
     autopilotImage: `autopilot-two-user-runtime:${base}`,
+    // egress-v1 topology: Autopilot on an --internal network, reachable only through the broker.
+    internalNetwork: `${base}-int`,
+    egressNetwork: `${base}-egress`,
+    broker: `${base}-egress-broker`,
+    autopilot: `${base}-ap`,
+    autopilotData: `${base}-ap-data`,
+    forwarder: `${base}-ap-fwd`,
+    netAdminProbe: `${base}-netadmin-probe`,
+    // compose-v0 topology (runs created before egress-v1); kept so their teardown stays exact.
+    autopilotProject: `${base}-ap`,
     autopilotContainer: `${base}-ap-autopilot-1`,
     autopilotVolume: `${base}-ap_runtime-data`,
-    forwarder: `${base}-ap-fwd`,
     bucket: `${base}-bucket`,
     database: 'enc_iso',
   };
@@ -51,7 +59,11 @@ export function runNames(runId: string) {
 // claim "enc-iso-abc-def-*".
 export function ownedDockerNames(runId: string): string[] {
   const n = runNames(runId);
-  return [n.network, n.postgres, n.s3, n.relay, n.forwarder, n.autopilotContainer, n.autopilotVolume];
+  return [
+    n.network, n.internalNetwork, n.egressNetwork,
+    n.postgres, n.s3, n.relay, n.broker, n.autopilot, n.forwarder, n.netAdminProbe, n.autopilotData,
+    n.autopilotContainer, n.autopilotVolume,
+  ];
 }
 
 export function isOwnedName(runId: string, name: string): boolean {
@@ -71,12 +83,16 @@ export function parseLabels(text: string): Record<string, string> {
 // name, id and ownership label still match exactly.
 export type RunResources = {
   containers: Record<string, string>;
+  /** compose-v0 single run network. */
   network: { name: string; id: string } | null;
+  /** egress-v1 networks by name. */
+  networks: Record<string, string>;
+  volumes: Record<string, string>;
   image: { tag: string; id: string } | null;
   processes: Record<string, ProcessRecord[]>;
 };
 export type ProcessRecord = { pid: number; startedAt: string; marker: string };
-export const emptyResources = (): RunResources => ({ containers: {}, network: null, image: null, processes: {} });
+export const emptyResources = (): RunResources => ({ containers: {}, network: null, networks: {}, volumes: {}, image: null, processes: {} });
 
 export function ownerMarker(runDir: string): string {
   if (!runDir.startsWith('/') || /\s/.test(runDir)) throw new Error('run dir must be an absolute path without whitespace');
@@ -90,6 +106,59 @@ export function isOwnedContainer(runId: string, resources: RunResources, row: { 
   const labels = parseLabels(row.labels);
   if (row.name === runNames(runId).autopilotContainer) return labels['com.docker.compose.project'] === runNames(runId).autopilotProject;
   return labels[RUN_LABEL] === runId;
+}
+
+// ---------- egress-v1 boundary ----------
+
+/** One fixed TCP forward. `bind` is the listen address inside the forwarding container. */
+export type ForwardRule = { bind: string; listen: number; host: string; port: number };
+
+export function formatForwardRule(rule: ForwardRule): string {
+  return `${rule.bind}:${rule.listen}=${rule.host}:${rule.port}`;
+}
+
+/** Parses `[bind:]listen=host:port`; bind defaults to 127.0.0.1. Hosts are names or IPv4 literals only. */
+export function parseForwardRule(arg: string): ForwardRule {
+  const match = /^(?:((?:\d{1,3}\.){3}\d{1,3}):)?(\d{1,5})=([a-z0-9][a-z0-9.-]*):(\d{1,5})$/i.exec(arg);
+  if (!match) throw new Error(`invalid forward rule ${arg}`);
+  const rule = { bind: match[1] ?? '127.0.0.1', listen: Number(match[2]), host: match[3]!, port: Number(match[4]) };
+  for (const port of [rule.listen, rule.port]) if (port < 1 || port > 65535) throw new Error(`invalid port in ${arg}`);
+  return rule;
+}
+
+/**
+ * The broker's complete forward set, derived only from trusted run configuration. Outbound targets are
+ * the run's own Tower, S3 and relay ports on the Docker host gateway; inbound exposes only the Autopilot
+ * API. There is deliberately no provider rule: the inference path stays disabled until a dedicated key
+ * and exact upstream are configured and qualified (see docs/encryption-isolation.md).
+ */
+export function egressPlan(config: Pick<RunConfig, 'ports'>, autopilotIp: string): { broker: ForwardRule[]; sidecar: (brokerIp: string) => ForwardRule[] } {
+  if (!/^(?:\d{1,3}\.){3}\d{1,3}$/.test(autopilotIp)) throw new Error('autopilot IP must be an IPv4 literal');
+  const outbound = [config.ports.tower, config.ports.s3, config.ports.relay];
+  const all = [...outbound, config.ports.autopilot];
+  if (new Set(all).size !== all.length) throw new Error('egress ports must be distinct');
+  for (const port of all) {
+    if (LIVE_PORTS.includes(port) || port < PORT_RANGE.min || port > PORT_RANGE.max) throw new Error(`egress port ${port} is not a run-owned port`);
+  }
+  const broker: ForwardRule[] = [
+    ...outbound.map((port) => ({ bind: '0.0.0.0', listen: port, host: 'host.docker.internal', port })),
+    { bind: '0.0.0.0', listen: config.ports.autopilot, host: autopilotIp, port: 3600 },
+  ];
+  const sidecar = (brokerIp: string) => {
+    if (!/^(?:\d{1,3}\.){3}\d{1,3}$/.test(brokerIp)) throw new Error('broker IP must be an IPv4 literal');
+    return [
+      ...outbound.map((port) => ({ bind: '127.0.0.1', listen: port, host: brokerIp, port })),
+      // The Autopilot's own canonical base URL resolves back to its local listener.
+      { bind: '127.0.0.1', listen: config.ports.autopilot, host: '127.0.0.1', port: 3600 },
+    ];
+  };
+  return { broker, sidecar };
+}
+
+/** Provider egress is not available in this harness revision; any configuration attempt fails closed. */
+export function providerEgressRule(provider: unknown): never | null {
+  if (provider === undefined || provider === null) return null;
+  throw new Error('provider egress is disabled pending a dedicated test key and a qualified fixed upstream');
 }
 
 // A recorded process is ours only if the same PID still has the same start time and its argv
@@ -156,6 +225,8 @@ export function generateSecrets(): RunSecrets {
 
 export type RunConfig = {
   runId: string;
+  /** Absent on runs created before the enforced egress boundary (compose-v0). */
+  topology?: 'egress-v1';
   createdAt: string;
   names: ReturnType<typeof runNames>;
   ports: Record<PortRole, number>;
@@ -172,6 +243,7 @@ export function buildRunConfig(input: {
   const id = secrets.identities;
   return {
     runId: input.runId,
+    topology: 'egress-v1',
     createdAt: input.createdAt,
     names: runNames(input.runId),
     ports,

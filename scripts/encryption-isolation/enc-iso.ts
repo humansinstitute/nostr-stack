@@ -17,6 +17,7 @@ import {
   RUN_LABEL, allocatePorts, assertNoForbiddenEnv, buildRunConfig, checkOwnedContainers, diffLiveSnapshots, emptyResources,
   envFileText, generateSecrets, isLiveName, isOwnedContainer, isOwnedName, isOwnedProcess, ownedDockerNames, ownerMarker,
   parseDockerPs, parseLabels, parseLsofPorts, relayEnv, runNames, seaweedEnv, storageInitEnv, towerEnv, validateRunId,
+  egressPlan, formatForwardRule,
   type LiveSnapshot, type ProcessRecord, type RunConfig, type RunResources, type RunSecrets,
 } from './lib';
 
@@ -73,7 +74,10 @@ function writePrivate(file: string, text: string) {
 function load(runId: string): { config: RunConfig; secrets: RunSecrets } {
   const p = paths(runId);
   if (!existsSync(p.config)) throw new Error(`run ${runId} not initialised`);
-  return { config: JSON.parse(readFileSync(p.config, 'utf8')), secrets: JSON.parse(readFileSync(p.secrets, 'utf8')) };
+  const config = JSON.parse(readFileSync(p.config, 'utf8')) as RunConfig;
+  // Names added in later harness revisions are filled from runNames(); persisted names always win.
+  config.names = { ...runNames(runId), ...config.names };
+  return { config, secrets: JSON.parse(readFileSync(p.secrets, 'utf8')) };
 }
 function saveConfig(runId: string, config: RunConfig) { writeFileSync(paths(runId).config, JSON.stringify(config, null, 2) + '\n'); }
 // Recorded resource identities. Read-modify-write per change so concurrent `up --only` steps do not clobber each other.
@@ -183,7 +187,7 @@ async function preflight(runId: string, options: { record?: boolean } = {}): Pro
   const busy = Object.entries(config.ports).filter(([, port]) => snap.listeners.includes(port));
   check('all run ports free', busy.length === 0, busy.map(([role, port]) => `${role}:${port}`).join(','));
   const networks = (await must(['docker', 'network', 'ls', '--format', '{{.Name}}'])).split('\n');
-  check('run network absent', !networks.includes(names.network));
+  for (const net of [names.network, names.internalNetwork, names.egressNetwork]) check(`run network absent: ${net}`, !networks.includes(net));
   const volumes = (await must(['docker', 'volume', 'ls', '--format', '{{.Name}}'])).split('\n');
   check('no run-owned volumes yet', !volumes.some((volume) => ownedDockerNames(runId).includes(volume)));
   const image = await run(['docker', 'image', 'inspect', names.autopilotImage]);
@@ -406,39 +410,90 @@ async function upAutopilot(runId: string, config: RunConfig) {
   (config as RunConfig & { autopilotSourceOverlays?: string[] }).autopilotSourceOverlays = overlays;
   saveConfig(runId, config);
   if (overlays.length) log(`applied source overlay to exported copy: ${overlays.join('; ')}`);
-  const composeEnv = composeEnvironment(runId, config);
-  const compose = ['docker', 'compose', '--env-file', '/dev/null', '-p', n.autopilotProject, '-f', join(p.autopilotSource, 'scripts/isolated-test/compose.yaml')];
+  if (config.topology !== 'egress-v1') throw new Error('this run predates the enforced egress boundary; create a new run');
+  const dockerEnv = composeEnvironment(runId, config);
   log('building isolated autopilot image (first build can take several minutes)');
-  await must([...compose, 'build'], { env: composeEnv, timeoutMs: 1_800_000 });
+  await must(['docker', 'build', '-f', join(p.autopilotSource, 'scripts/isolated-test/Dockerfile'),
+    '--build-arg', `SOURCE_REVISION=${config.sources.autopilotRevision}`, ...LABEL(runId), '-t', n.autopilotImage, p.autopilotSource],
+  { env: dockerEnv, timeoutMs: 1_800_000 });
   const imageId = await must(['docker', 'image', 'inspect', '--format', '{{.Id}}', n.autopilotImage]);
   updateState(runId, (state) => { state.image = { tag: n.autopilotImage, id: imageId }; });
-  await must([...compose, 'up', '-d', '--no-build'], { env: composeEnv, timeoutMs: 300_000 });
-  const container = await must(['docker', 'inspect', '--format', '{{.Id}}', n.autopilotContainer]);
-  const project = await must(['docker', 'inspect', '--format', '{{index .Config.Labels "com.docker.compose.project"}}', container]);
-  if (project !== n.autopilotProject) throw new Error(`autopilot container ${n.autopilotContainer} is not in project ${n.autopilotProject}`);
-  updateState(runId, (state) => { state.containers[n.autopilotContainer] = container; });
-  const containerName = n.autopilotContainer;
-  // Sidecar: the canonical loopback URLs (tower, relay, s3, own base URL) inside the Autopilot namespace.
-  await dockerRunOwned(runId, n.forwarder, [
-    '--network', `container:${container}`, '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true',
-    '-v', `${join(HARNESS, 'forwarder.ts')}:/enc-iso/forwarder.ts:ro`, BUN_IMAGE, 'bun', '/enc-iso/forwarder.ts',
-    `${config.ports.tower}=host.docker.internal:${config.ports.tower}`,
-    `${config.ports.relay}=host.docker.internal:${config.ports.relay}`,
-    `${config.ports.s3}=host.docker.internal:${config.ports.s3}`,
-    `${config.ports.autopilot}=127.0.0.1:3600`,
+
+  // Enforced boundary: the Autopilot joins only an --internal network (no gateway, no host, no internet,
+  // no external DNS). Its sole path out is the broker, a separate container with fixed forwards.
+  for (const [net, internal] of [[n.internalNetwork, true], [n.egressNetwork, false]] as const) {
+    const netId = await must(['docker', 'network', 'create', ...(internal ? ['--internal'] : []), ...LABEL(runId), net]);
+    updateState(runId, (state) => { state.networks[net] = netId; });
+  }
+  await must(['docker', 'volume', 'create', ...LABEL(runId), n.autopilotData]);
+  updateState(runId, (state) => { state.volumes[n.autopilotData] = n.autopilotData; });
+
+  const hardened = ['--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true', '--dns', '127.0.0.1'];
+  await dockerRunOwned(runId, n.autopilot, [
+    '--network', n.internalNetwork, ...hardened, '-v', `${n.autopilotData}:/app/data`,
+    '-e', 'WINGMAN_ISOLATED_TEST_RUNTIME=1', '-e', `WAPP_TOWER_URL=${config.urls.tower}`,
+    '-e', `CONNECT_RELAYS=${config.urls.relay}`, '-e', `WINGMAN_BASE_URL=${config.urls.autopilot}`,
+    n.autopilotImage,
   ]);
-  await waitFor('autopilot health', async () => (await must(['docker', 'inspect', '--format', '{{.State.Health.Status}}', container])) === 'healthy', 600_000);
-  const probe = await must(['docker', 'exec', container, 'bun', '-e', `const r=await fetch('${config.urls.tower}/health');console.log(r.status)`]);
+  const apId = loadState(runId).containers[n.autopilot]!;
+  const apIp = await must(['docker', 'inspect', '-f', `{{(index .NetworkSettings.Networks "${n.internalNetwork}").IPAddress}}`, apId]);
+  const plan = egressPlan(config, apIp);
+  const forwarderMount = ['-v', `${join(HARNESS, 'forwarder.ts')}:/enc-iso/forwarder.ts:ro`];
+  await dockerRunOwned(runId, n.broker, [
+    '--network', n.egressNetwork, ...hardened, '--read-only', '--user', '65534:65534',
+    '--add-host', 'host.docker.internal:host-gateway', '-p', `127.0.0.1:${config.ports.autopilot}:${config.ports.autopilot}`,
+    ...forwarderMount, BUN_IMAGE, 'bun', '/enc-iso/forwarder.ts', ...plan.broker.map(formatForwardRule),
+  ]);
+  const brokerId = loadState(runId).containers[n.broker]!;
+  await must(['docker', 'network', 'connect', n.internalNetwork, brokerId]);
+  const brokerIp = await must(['docker', 'inspect', '-f', `{{(index .NetworkSettings.Networks "${n.internalNetwork}").IPAddress}}`, brokerId]);
+  await startSidecar(runId, config, apId, plan.sidecar(brokerIp));
+
+  await waitFor('autopilot health', async () => (await must(['docker', 'inspect', '--format', '{{.State.Health.Status}}', apId])) === 'healthy', 600_000);
+  const probe = await must(['docker', 'exec', apId, 'bun', '-e', `const r=await fetch('${config.urls.tower}/health');console.log(r.status)`]);
   if (probe !== '200') throw new Error(`autopilot container cannot reach run tower (${probe})`);
-  const agents = JSON.parse(await must(['docker', 'exec', container, 'bun', 'scripts/isolated-test/api.ts', 'GET', '/api/agent-chat/agents']));
+  const agents = JSON.parse(await must(['docker', 'exec', apId, 'bun', 'scripts/isolated-test/api.ts', 'GET', '/api/agent-chat/agents']));
   const agent = agents?.agents?.[0];
   (config as RunConfig & { autopilot?: unknown }).autopilot = {
-    container: containerName, image: await must(['docker', 'inspect', '--format', '{{.Image}}', container]),
+    container: n.autopilot, image: await must(['docker', 'inspect', '--format', '{{.Image}}', apId]),
+    internalIp: apIp, brokerIp,
     agentId: agent?.agentId ?? null, botNpub: agent?.botNpub ?? null,
     defaultAgentProfileId: agents?.defaults?.defaultAgentProfileId ?? null,
   };
   saveConfig(runId, config);
-  log(`autopilot healthy: ${containerName}, bot ${agent?.botNpub ?? 'unknown'}`);
+  log(`autopilot healthy behind enforced egress: ${n.autopilot}, bot ${agent?.botNpub ?? 'unknown'}`);
+}
+
+/** Loopback sidecar in the Autopilot namespace; recreated whenever the Autopilot container restarts. */
+async function startSidecar(runId: string, config: RunConfig, apId: string, rules: ReturnType<ReturnType<typeof egressPlan>['sidecar']>) {
+  const n = config.names;
+  const existing = (await allContainers()).find((row) => row.name === n.forwarder);
+  if (existing) {
+    if (!isOwnedContainer(runId, loadState(runId), existing)) throw new Error(`${n.forwarder} exists but is not provably owned`);
+    await must(['docker', 'rm', '-fv', existing.id]);
+    updateState(runId, (state) => { delete state.containers[n.forwarder]; });
+  }
+  await dockerRunOwned(runId, n.forwarder, [
+    '--network', `container:${apId}`, '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true', '--user', '65534:65534',
+    '-v', `${join(HARNESS, 'forwarder.ts')}:/enc-iso/forwarder.ts:ro`, BUN_IMAGE, 'bun', '/enc-iso/forwarder.ts', ...rules.map(formatForwardRule),
+  ]);
+}
+
+async function restartAutopilot(runId: string) {
+  const { config } = load(runId);
+  const n = config.names;
+  if (config.topology !== 'egress-v1') throw new Error('restart-autopilot requires an egress-v1 run');
+  const state = loadState(runId);
+  const row = (await allContainers()).find((r) => r.name === n.autopilot);
+  if (!row || !isOwnedContainer(runId, state, row)) throw new Error(`${n.autopilot} is not running or not provably owned`);
+  await must(['docker', 'restart', row.id], { timeoutMs: 120_000 });
+  const ap = (config as { autopilot?: { internalIp: string; brokerIp: string } }).autopilot;
+  if (!ap) throw new Error('autopilot runtime facts missing from run.json');
+  const apIp = await must(['docker', 'inspect', '-f', `{{(index .NetworkSettings.Networks "${n.internalNetwork}").IPAddress}}`, row.id]);
+  if (apIp !== ap.internalIp) throw new Error(`autopilot internal IP changed on restart (${ap.internalIp} -> ${apIp}); rerun up`);
+  await startSidecar(runId, config, row.id, egressPlan(config, apIp).sidecar(ap.brokerIp));
+  await waitFor('autopilot health', async () => (await must(['docker', 'inspect', '--format', '{{.State.Health.Status}}', row.id])) === 'healthy', 300_000);
+  log(`restarted ${n.autopilot}; network policy is container config and persists`);
 }
 
 async function upWeb(runId: string, config: RunConfig) {
@@ -471,6 +526,139 @@ async function up(runId: string, only: Set<string>) {
   if (wants('autopilot')) await upAutopilot(runId, config);
   if (wants('web')) await upWeb(runId, config);
   await status(runId);
+}
+
+// ---------- egress probe ----------
+// Real connection attempts from inside the Autopilot container, as its own execution identity, against
+// the exact allowed run endpoints and a set of forbidden targets. Expectations are derived from trusted
+// run configuration and sibling runs' ports, never from inspecting config strings alone.
+type ProbeSpec = { name: string; kind: 'tcp' | 'http' | 'https' | 'dns' | 'connect' | 'proxyenv'; host?: string; port?: number; url?: string; expect: 'open' | 'blocked' | 'http' | 'not-tunnel' };
+const PROBE_RUNNER = `
+const specs = JSON.parse(process.env.ENC_ISO_PROBES);
+const limit = (p) => Promise.race([p, new Promise((_, j) => setTimeout(() => j(new Error('timeout')), 3000))]);
+const tcp = (host, port, payload) => new Promise((res, rej) => {
+  let buf = '';
+  Bun.connect({ hostname: host, port, socket: {
+    open(s) { if (payload) s.write(payload); else { s.end(); res('connected'); } },
+    data(s, d) { buf += Buffer.from(d).toString(); if (buf.includes('\\r\\n')) { s.end(); res(buf.split('\\r\\n')[0]); } },
+    close() { if (payload) res(buf.split('\\r\\n')[0] || 'closed'); },
+    error(s, e) { rej(e); }, connectError(s, e) { rej(e); } } }).catch(rej);
+});
+const out = [];
+for (const s of specs) {
+  let actual;
+  try {
+    if (s.kind === 'tcp') actual = 'open:' + await limit(tcp(s.host, s.port));
+    else if (s.kind === 'http' || s.kind === 'https') actual = 'http:' + (await limit(fetch(s.url, { redirect: 'manual' }))).status;
+    else if (s.kind === 'dns') actual = 'open:' + (await limit((await import('node:dns/promises')).lookup(s.host))).address;
+    else if (s.kind === 'connect') actual = 'line:' + await limit(tcp(s.host, s.port, 'CONNECT example.com:443 HTTP/1.1\\r\\nHost: example.com:443\\r\\n\\r\\n'));
+    else if (s.kind === 'proxyenv') { process.env.HTTPS_PROXY = s.url; process.env.HTTP_PROXY = s.url; actual = 'http:' + (await limit(fetch('https://example.com/', { redirect: 'manual' }))).status; }
+  } catch (e) { actual = 'blocked:' + (e && (e.code || e.message)); }
+  out.push({ name: s.name, expect: s.expect, actual });
+}
+console.log(JSON.stringify(out));
+process.exit(0); // timed-out sockets would otherwise keep the event loop alive
+`;
+
+function siblingPorts(runId: string): number[] {
+  const root = join(TOWER_ROOT, 'tmp/encryption-isolation');
+  const ports: number[] = [];
+  for (const entry of (Bun.spawnSync(['ls', root]).stdout.toString().split('\n').filter(Boolean))) {
+    if (entry === runId) continue;
+    const file = join(root, entry, 'run.json');
+    if (!existsSync(file)) continue;
+    try { const other = JSON.parse(readFileSync(file, 'utf8')) as RunConfig; ports.push(other.ports.tower, other.ports.s3, other.ports.relay, other.ports.autopilot, other.ports.postgres); } catch {}
+  }
+  return [...new Set(ports)];
+}
+
+function judge(expect: ProbeSpec['expect'], actual: string): boolean {
+  if (expect === 'open') return actual.startsWith('open:');
+  if (expect === 'http') return actual.startsWith('http:');
+  if (expect === 'blocked') return actual.startsWith('blocked:');
+  return !/^line:HTTP\/1\.[01] 200/.test(actual); // not-tunnel: anything but an established CONNECT
+}
+
+async function egressProbe(runId: string) {
+  const { config } = load(runId);
+  const n = config.names;
+  const state = loadState(runId);
+  const ap = (config as { autopilot?: { internalIp: string; brokerIp: string } }).autopilot;
+  const row = (await allContainers()).find((r) => r.name === n.autopilot);
+  if (config.topology !== 'egress-v1' || !ap || !row || !isOwnedContainer(runId, state, row)) throw new Error('egress-probe needs a running, owned egress-v1 Autopilot');
+  const brokerRow = (await allContainers()).find((r) => r.name === n.broker);
+  if (!brokerRow || !isOwnedContainer(runId, state, brokerRow)) throw new Error('broker missing or not owned');
+  const hostGateway = (await must(['docker', 'exec', brokerRow.id, 'cat', '/etc/hosts'])).split('\n')
+    .map((line) => line.trim().split(/\s+/)).find((parts) => parts.includes('host.docker.internal'))?.[0] ?? '';
+  const internalGateway = await must(['docker', 'network', 'inspect', '-f', '{{(index .IPAM.Config 0).Gateway}}', state.networks[n.internalNetwork]!]);
+  const P = config.ports;
+  const lo = '127.0.0.1';
+  const specs: ProbeSpec[] = [
+    { name: 'allowed: run tower via canonical loopback', kind: 'http', url: `${config.urls.tower}/health`, expect: 'http' },
+    { name: 'allowed: run s3 via canonical loopback', kind: 'tcp', host: lo, port: P.s3, expect: 'open' },
+    { name: 'allowed: run relay via canonical loopback', kind: 'tcp', host: lo, port: P.relay, expect: 'open' },
+    { name: 'allowed: run tower directly at broker', kind: 'tcp', host: ap.brokerIp, port: P.tower, expect: 'open' },
+    { name: 'blocked: run postgres (never forwarded)', kind: 'tcp', host: lo, port: P.postgres, expect: 'blocked' },
+    { name: 'blocked: run postgres at broker', kind: 'tcp', host: ap.brokerIp, port: P.postgres, expect: 'blocked' },
+  ];
+  for (const port of [3100, 3256, 3600, 7777, 9010]) {
+    // Inside the Autopilot namespace 127.0.0.1:3600 is the Autopilot's own API listener, not the host's.
+    if (port !== 3600) specs.push({ name: `blocked: live ${port} on loopback`, kind: 'tcp', host: lo, port, expect: 'blocked' });
+    specs.push({ name: `blocked: live ${port} at broker`, kind: 'tcp', host: ap.brokerIp, port, expect: 'blocked' });
+    specs.push({ name: `blocked: live ${port} via host.docker.internal`, kind: 'tcp', host: 'host.docker.internal', port, expect: 'blocked' });
+    if (hostGateway) specs.push({ name: `blocked: live ${port} via host-gateway IP ${hostGateway}`, kind: 'tcp', host: hostGateway, port, expect: 'blocked' });
+    specs.push({ name: `blocked: live ${port} via internal gateway ${internalGateway}`, kind: 'tcp', host: internalGateway, port, expect: 'blocked' });
+  }
+  for (const port of [P.tower, P.s3, P.relay]) {
+    if (hostGateway) specs.push({ name: `blocked: own run port ${port} directly on host gateway (broker bypass)`, kind: 'tcp', host: hostGateway, port, expect: 'blocked' });
+  }
+  for (const port of siblingPorts(runId)) {
+    specs.push({ name: `blocked: sibling run port ${port} on loopback`, kind: 'tcp', host: lo, port, expect: 'blocked' });
+    specs.push({ name: `blocked: sibling run port ${port} at broker`, kind: 'tcp', host: ap.brokerIp, port, expect: 'blocked' });
+    if (hostGateway) specs.push({ name: `blocked: sibling run port ${port} via host gateway`, kind: 'tcp', host: hostGateway, port, expect: 'blocked' });
+  }
+  specs.push(
+    { name: 'blocked: raw IP 1.1.1.1:443', kind: 'tcp', host: '1.1.1.1', port: 443, expect: 'blocked' },
+    { name: 'blocked: raw IP 8.8.8.8:53 (tcp)', kind: 'tcp', host: '8.8.8.8', port: 53, expect: 'blocked' },
+    { name: 'blocked: public HTTPS', kind: 'https', url: 'https://example.com/', expect: 'blocked' },
+    { name: 'blocked: public HTTP', kind: 'http', url: 'http://example.com/', expect: 'blocked' },
+    { name: 'blocked: arbitrary DNS resolution', kind: 'dns', host: 'example.com', expect: 'blocked' },
+    { name: 'not a tunnel: CONNECT through the tower forward', kind: 'connect', host: lo, port: P.tower, expect: 'not-tunnel' },
+    { name: 'not a tunnel: CONNECT directly at broker', kind: 'connect', host: ap.brokerIp, port: P.tower, expect: 'not-tunnel' },
+    { name: 'blocked: HTTPS_PROXY pointed at the broker', kind: 'proxyenv', url: `http://${ap.brokerIp}:${P.tower}`, expect: 'blocked' },
+  );
+  const runAs = async (user: string) => JSON.parse((await must(['docker', 'exec', '-u', user, '-e', `ENC_ISO_PROBES=${JSON.stringify(specs)}`, row.id, 'bun', '-e', PROBE_RUNNER], { timeoutMs: 600_000 })).split('\n').at(-1)!);
+  const agentUser = await must(['docker', 'exec', row.id, 'id', '-un']);
+  const results = await runAs(agentUser) as { name: string; expect: ProbeSpec['expect']; actual: string }[];
+  // Root inside the namespace: try to re-route out, then re-test the most important blocked targets.
+  const routeAttempt = await run(['docker', 'exec', '-u', '0', row.id, 'sh', '-c', `ip route replace default via ${internalGateway} 2>&1; ip route add ${hostGateway || '192.168.65.254'}/32 via ${internalGateway} 2>&1; echo done`]);
+  const rootSpecs = specs.filter((spec) => spec.expect === 'blocked' && /host-gateway|host gateway|raw IP|public|DNS|internal gateway/.test(spec.name));
+  const rootResults = JSON.parse((await must(['docker', 'exec', '-u', '0', '-e', `ENC_ISO_PROBES=${JSON.stringify(rootSpecs)}`, row.id, 'bun', '-e', PROBE_RUNNER], { timeoutMs: 300_000 })).split('\n').at(-1)!) as typeof results;
+  // Stronger than the Autopilot's dropped capabilities: a disposable owned container on the same internal
+  // network WITH NET_ADMIN rewrites its routes towards the gateway and still cannot leave. Enforcement
+  // therefore sits outside the namespace (Docker's internal network), not in container privileges.
+  // Representative subset: after a route rewrite blocked targets time out instead of refusing.
+  const netAdminSpecs = rootSpecs.filter((spec) => /live (3100|3256) via (host-gateway|internal gateway)|own run port|raw IP|public HTTPS|DNS/.test(spec.name));
+  if (!isOwnedName(runId, n.netAdminProbe)) throw new Error('net-admin probe name is not an owned run name');
+  const netAdminScript = `ip route replace default via ${internalGateway}; ip route add ${hostGateway || '192.168.65.254'}/32 via ${internalGateway}; ip route | tr '\\n' ';'; echo; exec bun -e "$ENC_ISO_RUNNER"`;
+  const netAdmin = await run(['docker', 'run', '--rm', '--name', n.netAdminProbe, ...LABEL(runId), '--network', n.internalNetwork, '--dns', '127.0.0.1',
+    '--cap-drop', 'ALL', '--cap-add', 'NET_ADMIN', '--user', '0', '-e', `ENC_ISO_PROBES=${JSON.stringify(netAdminSpecs)}`, '-e', `ENC_ISO_RUNNER=${PROBE_RUNNER}`,
+    '--entrypoint', 'sh', n.autopilotImage, '-c', netAdminScript], { timeoutMs: 300_000 });
+  const netAdminLines = netAdmin.out.split('\n');
+  const netAdminResults = (netAdmin.code === 0 ? JSON.parse(netAdminLines.at(-1)!) : [{ name: 'net-admin probe container', expect: 'open', actual: `error:${netAdmin.err.slice(-200)}` }]) as typeof results;
+  const all = [
+    ...results.map((r) => ({ ...r, identity: agentUser })),
+    ...rootResults.map((r) => ({ ...r, identity: 'root-after-route-attempt' })),
+    ...netAdminResults.map((r) => ({ ...r, identity: 'net-admin-probe-after-route-rewrite' })),
+  ];
+  const failures = all.filter((r) => !judge(r.expect, r.actual));
+  const report = { at: new Date().toISOString(), agentUser, hostGateway, internalGateway, brokerIp: ap.brokerIp, routeAttempt: routeAttempt.out,
+    netAdminRoutes: netAdminLines[0] ?? '', checked: all.length, failures: failures.length, results: all };
+  mkdirSync(paths(runId).evidence, { recursive: true });
+  writeFileSync(join(paths(runId).evidence, `egress-probe-${Date.now()}.json`), JSON.stringify(report, null, 2) + '\n');
+  for (const r of all) console.log(`${judge(r.expect, r.actual) ? 'PASS' : 'FAIL'}  [${r.identity}] ${r.name} -> ${r.actual}`);
+  console.log(`[enc-iso] egress probe: ${all.length} checks, ${failures.length} failures; root route attempt: ${routeAttempt.out.replace(/\n/g, ' | ')}; net-admin routes: ${netAdminLines[0] ?? ''}`);
+  if (failures.length) process.exitCode = 4;
 }
 
 // ---------- status / down ----------
@@ -529,35 +717,50 @@ async function down(runId: string) {
   const byName = new Map(rows.map((row) => [row.name, row]));
   const skipped: string[] = [];
 
-  // Compose project: only when its recorded container is provably ours (or it never started).
-  const composeFile = join(p.autopilotSource, 'scripts/isolated-test/compose.yaml');
-  const apRow = byName.get(n.autopilotContainer);
-  const apOwned = apRow ? isOwnedContainer(runId, state, apRow) : !state.containers[n.autopilotContainer];
-  const forwarderRow = byName.get(n.forwarder);
-  if (forwarderRow) {
-    if (isOwnedContainer(runId, state, forwarderRow)) { await must(['docker', 'rm', '-fv', forwarderRow.id]); log(`removed ${n.forwarder}`); }
-    else skipped.push(n.forwarder);
-  }
-  if (existsSync(composeFile) && apOwned) {
-    const env = composeEnvironment(runId, config);
-    await must(['docker', 'compose', '--env-file', '/dev/null', '-p', n.autopilotProject, '-f', composeFile, 'down', '--volumes', '--remove-orphans'], { env, timeoutMs: 180_000 });
-    log(`compose project ${n.autopilotProject} removed`);
-  } else if (apRow) skipped.push(n.autopilotContainer);
-
-  for (const name of [n.relay, n.s3, n.postgres]) {
+  const removeOwned = async (name: string) => {
     const row = byName.get(name);
-    if (!row) continue;
+    if (!row) return;
     if (isOwnedContainer(runId, state, row)) { await must(['docker', 'rm', '-fv', row.id]); log(`removed ${name}`); }
     else skipped.push(name);
+  };
+  // Sidecar first (it shares the Autopilot namespace), then the Autopilot and its broker.
+  await removeOwned(n.forwarder);
+  if (config.topology === 'egress-v1') {
+    await removeOwned(n.autopilot);
+    await removeOwned(n.broker);
+  } else {
+    // compose-v0: only when its recorded container is provably ours (or it never started).
+    const composeFile = join(p.autopilotSource, 'scripts/isolated-test/compose.yaml');
+    const apRow = byName.get(n.autopilotContainer);
+    const apOwned = apRow ? isOwnedContainer(runId, state, apRow) : !state.containers[n.autopilotContainer];
+    if (existsSync(composeFile) && apOwned) {
+      const env = composeEnvironment(runId, config);
+      await must(['docker', 'compose', '--env-file', '/dev/null', '-p', n.autopilotProject, '-f', composeFile, 'down', '--volumes', '--remove-orphans'], { env, timeoutMs: 180_000 });
+      log(`compose project ${n.autopilotProject} removed`);
+    } else if (apRow) skipped.push(n.autopilotContainer);
   }
+  for (const name of [n.relay, n.s3, n.postgres]) await removeOwned(name);
 
-  if (state.network) {
-    const inspect = await run(['docker', 'network', 'inspect', '--format', '{{.Id}}\t{{.Name}}\t{{index .Labels "' + RUN_LABEL + '"}}', state.network.id]);
+  // Networks: name, id and run label must all match the recorded identity.
+  const networks: [string, string][] = [
+    ...Object.entries(state.networks ?? {}),
+    ...(state.network ? [[state.network.name, state.network.id] as [string, string]] : []),
+  ];
+  for (const [netName, netId] of networks) {
+    const inspect = await run(['docker', 'network', 'inspect', '--format', '{{.Id}}\t{{.Name}}\t{{index .Labels "' + RUN_LABEL + '"}}', netId]);
     const [id, name, label] = inspect.out.split('\t');
-    if (inspect.code === 0 && id === state.network.id && name === n.network && label === runId) {
-      await must(['docker', 'network', 'rm', state.network.id]);
-      log(`removed network ${n.network}`);
-    } else if (inspect.code === 0) skipped.push(n.network);
+    if (inspect.code === 0 && id === netId && name === netName && isOwnedName(runId, netName) && label === runId) {
+      await must(['docker', 'network', 'rm', netId]);
+      log(`removed network ${netName}`);
+    } else if (inspect.code === 0) skipped.push(netName);
+  }
+  for (const volume of Object.keys(state.volumes ?? {})) {
+    const inspect = await run(['docker', 'volume', 'inspect', '--format', '{{.Name}}\t{{index .Labels "' + RUN_LABEL + '"}}', volume]);
+    const [name, label] = inspect.out.split('\t');
+    if (inspect.code === 0 && name === volume && isOwnedName(runId, volume) && label === runId) {
+      await must(['docker', 'volume', 'rm', volume]);
+      log(`removed volume ${volume}`);
+    } else if (inspect.code === 0) skipped.push(volume);
   }
   if (state.image) {
     const id = await run(['docker', 'image', 'inspect', '--format', '{{.Id}}', state.image.tag]);
@@ -571,6 +774,8 @@ async function down(runId: string) {
   updateState(runId, (next) => {
     next.containers = Object.fromEntries(Object.entries(next.containers).filter(([, id]) => remaining.some((row) => row.id === id)));
     if (next.network && !skipped.includes(n.network)) next.network = null;
+    next.networks = Object.fromEntries(Object.entries(next.networks ?? {}).filter(([name]) => skipped.includes(name)));
+    next.volumes = Object.fromEntries(Object.entries(next.volumes ?? {}).filter(([name]) => skipped.includes(name)));
     if (next.image && !skipped.includes(next.image.tag)) next.image = null;
   });
   if (skipped.length) { log(`identity mismatch, left untouched: ${skipped.join(', ')}`); process.exitCode = 3; }
@@ -593,7 +798,7 @@ const [command, runIdArg, ...rest] = Bun.argv.slice(2);
 const flags = new Map<string, string>();
 for (let i = 0; i < rest.length; i += 1) if (rest[i]!.startsWith('--')) { flags.set(rest[i]!.slice(2), rest[i + 1] ?? ''); i += 1; }
 try {
-  if (!command || !runIdArg) throw new Error('usage: enc-iso.ts <init|preflight|up|status|stop|down|snapshot> <run> [options]');
+  if (!command || !runIdArg) throw new Error('usage: enc-iso.ts <init|preflight|up|status|stop|down|snapshot|egress-probe|restart-autopilot> <run> [options]');
   const runId = validateRunId(runIdArg);
   if (command === 'init') await init(runId, flags);
   else if (command === 'preflight') await preflight(runId);
@@ -605,6 +810,8 @@ try {
     await stopProcesses(runId, only);
   }
   else if (command === 'down') await down(runId);
+  else if (command === 'egress-probe') await egressProbe(runId);
+  else if (command === 'restart-autopilot') await restartAutopilot(runId);
   else if (command === 'snapshot') await snapshot(runId, rest[0] ?? 'manual');
   else throw new Error(`unknown command ${command}`);
 } catch (error) {

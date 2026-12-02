@@ -16,8 +16,9 @@ This document covers the environment only. It does not define or approve the enc
 | Storage | `docker run nstack-seaweedfs:4.55-nstack.1`, `enc-iso-<run>-s3` | anonymous volume, generated app/admin/JWT keys, run bucket + sentinel |
 | Relay | pinned `nostr-rs-relay`, `enc-iso-<run>-relay` | anonymous volume, publish limited to synthetic users |
 | Tower | host `bun` from this checkout via `tower-launcher.ts` | bound to `127.0.0.1` only, explicit env file, fresh service key |
-| Autopilot | Autopilot's supported `scripts/isolated-test` image, compose project `enc-iso-<run>-ap` | built from `git archive` of the recorded commit, new volume, own HOME/data, generated admin and bot identities, recipe overlays recorded in `run.json` |
-| Forwarder | `oven/bun` sidecar `enc-iso-<run>-ap-fwd` sharing the Autopilot network namespace | makes the canonical `http://127.0.0.1:<port>` URLs work inside the container |
+| Autopilot | Autopilot's supported `scripts/isolated-test` image, built from a `git archive` of the recorded commit and run directly as `enc-iso-<run>-ap` | **only** on the run's `--internal` network `enc-iso-<run>-int`; no published ports; all capabilities dropped; `no-new-privileges`; dead DNS resolver; labelled data volume `enc-iso-<run>-ap-data`; generated admin and bot identities; recipe overlays recorded in `run.json` |
+| Egress broker | `oven/bun` container `enc-iso-<run>-egress-broker` on the internal network and the owned bridge `enc-iso-<run>-egress` | the Autopilot's only path out: fixed forwards to the run's own Tower, S3 and relay ports, plus the single inbound Autopilot API port; non-root; read-only; all capabilities dropped |
+| Loopback sidecar | `oven/bun` container `enc-iso-<run>-ap-fwd` sharing the Autopilot network namespace | keeps the canonical `http://127.0.0.1:<port>` URLs working by relaying them to the broker; non-root; all capabilities dropped |
 | Web A / Web B | Vite dev servers for the web checkout via `web-server.mjs` | two origins (two ports), loopback only, `/api` proxied to the run Tower, run-owned cache |
 | Browser clients | `web-contexts.ts` (Playwright, installed Chrome) | separate persistent profiles per origin; NIP-07 signer per synthetic user, keys stay in the harness process |
 
@@ -48,6 +49,7 @@ bun scripts/encryption-isolation/enc-iso.ts down <run>        # stop run process
 
 - `up <run> --only data,tower,autopilot,web` starts individual parts. Pass `data` first; it runs preflight and the pre-snapshot.
 - `--autopilot <repo>` and `--web <repo>` on `init` select other checkouts. Revisions are recorded in `run.json`.
+- `egress-probe <run>` proves the enforced boundary, and `restart-autopilot <run>` restarts the Autopilot behind it (see below).
 - After a Tower code change, run `stop <run> --only tower` then `up <run> --only tower`. Migrations re-run against the run database. `--only webA,webB` restarts the web servers. Use `down` for the whole stack.
 - The first Autopilot image build takes several minutes. Later builds reuse the Docker cache.
 - `openClients(run)` from `web-contexts.ts` gives end-to-end tests two signed-in-capable pages.
@@ -64,8 +66,35 @@ bun scripts/encryption-isolation/enc-iso.ts down <run>        # stop run process
 - **Exact ownership.** Docker names are an exact generated set, never a prefix, so run `abc` can never claim `enc-iso-abc-def-*`. Every container, network and image ID is recorded in `state.json` when it is created. Teardown removes a resource only when its live name, ID and label all match: `io.nstack.enc-iso.run=<run>`, or the exact compose project for the Autopilot container. Mismatches are left untouched and reported, and `down` exits with status 3.
 - **Process identity.** Each run process carries `--enc-iso-owner=<absolute run dir>` as an exact argv token, and its PID and start time are recorded. A process is stopped only when the PID, start time and token all match. A recycled PID or a sibling run never matches. Unit tests and a live decoy test (a sibling-run container and process both survived `down`) cover this.
 - **Live diff.** `down` writes a post-snapshot. `evidence/live-diff.json` must report every pre-existing container unchanged (same name, ID and image), and `down` exits with status 2 otherwise.
-- **Docker config for the build.** Compose builds use a run-owned `DOCKER_CONFIG` that holds only CLI plugin directories, plus an explicit `DOCKER_HOST`. Host registry credentials are never consulted, and the host credential helper cannot block the build on a Keychain prompt.
-- **Not network-enforced.** Isolation is enforced by configuration, not by the network. The Autopilot container is configured only with run URLs (the live `127.0.0.1:3100` is unreachable inside it), but Docker Desktop's `host.docker.internal` gateway can still reach host ports. The deterministic test model makes no outbound calls. Add an egress policy before running a real model or tools that browse.
+- **Docker config for the build.** Container builds use a run-owned `DOCKER_CONFIG` that holds only CLI plugin directories, plus an explicit `DOCKER_HOST`. Host registry credentials are never consulted, and the host credential helper cannot block the build on a Keychain prompt.
+- **Network-enforced egress (topology `egress-v1`).** See the next section. Older runs created before this revision (no `topology` in `run.json`) keep the earlier compose topology. That topology is **not** network-enforced and must not be used for real models or tools. Their teardown stays exact.
+
+### Enforced egress boundary (`egress-v1`)
+
+Configured URLs or proxy variables cannot be trusted: a shell, a raw socket or a model tool can ignore them. The boundary is therefore placed where the agent cannot change it:
+
+1. **Internal network.** The Autopilot container joins only a Docker `--internal` network. Docker gives that network no gateway route, no access to the host or `host.docker.internal`, no internet and no external DNS. The container also gets `--dns 127.0.0.1`. Enforcement sits in Docker's networking outside the container namespace: a probe container **with** `NET_ADMIN` that rewrites its default route to the gateway still cannot leave.
+2. **Broker.** A separate broker container is attached to both the internal network and an owned bridge. It runs `forwarder.ts` with a fixed rule list derived only from `run.json` by `egressPlan()`:
+   - outbound: the run's Tower, S3 and relay ports to `host.docker.internal:<same port>`, pinned with `--add-host …:host-gateway` (no DNS involved);
+   - inbound: `127.0.0.1:<autopilot port>` on the host to the Autopilot's internal IP, port 3600.
+
+   Live ports, out-of-range ports, Postgres and the web ports are refused. The forwarder only copies TCP bytes: there is no CONNECT, no protocol parsing and no caller-chosen destination. An HTTP redirect cannot be followed, because the Autopilot can reach no other host.
+3. **Canonical URLs unchanged.** The loopback sidecar in the Autopilot namespace serves `127.0.0.1:<run port>` and relays to the broker. Signed NIP-98 URLs and `Host` headers stay byte-identical: a signature for the canonical URL authenticates, and a signature for another host is rejected.
+4. **Provider path disabled.** There is no provider rule, and `providerEgressRule()` refuses any configuration until a dedicated test key and an exact upstream are approved and qualified. No host credential is mounted or forwarded, so there is nothing to fall back to.
+
+The policy is container network configuration, so it persists across restarts. `restart-autopilot <run>` restarts the Autopilot (its internal IP must not change) and recreates the sidecar.
+
+`egress-probe <run>` makes real connection attempts from inside the Autopilot container and fails (exit 4) on any unexpected result. It writes `evidence/egress-probe-*.json`. It runs three passes:
+- **as the Autopilot user.** Allowed: Tower over HTTP, S3, relay, and the broker directly. Blocked:
+  - Postgres;
+  - live 3100/3256/3600/7777/9010 on loopback, at the broker, via `host.docker.internal`, the host-gateway IP and the internal gateway;
+  - the run's own ports directly on the host gateway (a broker bypass);
+  - each sibling run's Tower, storage, relay, Autopilot API and database ports;
+  - raw IPs, public HTTP and HTTPS, and DNS.
+
+  Also: `CONNECT` is not tunnelled, and `HTTPS_PROXY` aimed at the broker fails.
+- **as root** in the Autopilot container, after a route change (refused: capabilities dropped).
+- **from an owned throwaway container with `NET_ADMIN`** after a successful route rewrite.
 
 ### Autopilot build-recipe overlay
 
@@ -84,7 +113,7 @@ The harness repairs only the build recipe in its exported copy. It adds `!clis/*
 | Autopilot server, broker vault, default profile, Tower subscription consumer, dispatch, session binding and signed reply publisher | Graph, blossom, grasp, push and billing are disabled |
 | Web client from the current checkout; Chrome contexts with real NIP-07 signing and NIP-44 | Tower runs on the host, not in its production image |
 
-Real model inference is a separate gate (H5). The supported inference-only route is Autopilot credits mode, in which the agent receives only a session-bound proxy token. It needs a dedicated spend-capped provider key that must not be copied from the live instance. On a shared macOS user, a claude agent with no token can fall back to the operator's Keychain login. Do not enable a model in this stack until a dedicated credential is approved and the fallback is closed.
+Real model inference is a separate gate (H5). It also requires the `egress-v1` topology and a passing `egress-probe`. The supported inference-only route is Autopilot credits mode, in which the agent receives only a session-bound proxy token. It needs a dedicated spend-capped provider key that must not be copied from the live instance. On a shared macOS user, a claude agent with no token can fall back to the operator's Keychain login. Do not enable a model in this stack until a dedicated credential is approved and the fallback is closed.
 
 Workspace creation, the Agent Connect import of the Autopilot bot and the encrypted workflow itself are follow-on steps. They use the run URLs and identities from `run.json` and the Autopilot helper (`docker exec <container> bun scripts/isolated-test/api.ts …`).
 
@@ -94,6 +123,8 @@ Workspace creation, the Agent Connect import of the Autopilot bot and the encryp
 bun test ./scripts/encryption-isolation/harness.test.ts
 bun scripts/encryption-isolation/enc-iso.ts init <run> && bun scripts/encryption-isolation/enc-iso.ts up <run>
 bun scripts/encryption-isolation/enc-iso.ts status <run>
+bun scripts/encryption-isolation/enc-iso.ts egress-probe <run>        # must report 0 failures
+bun scripts/encryption-isolation/enc-iso.ts restart-autopilot <run> && bun scripts/encryption-isolation/enc-iso.ts egress-probe <run>
 bun scripts/encryption-isolation/web-contexts.ts <run>
 bun scripts/encryption-isolation/enc-iso.ts down <run>   # inspect evidence/live-diff.json
 ```
