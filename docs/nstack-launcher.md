@@ -1,5 +1,8 @@
 # Self-contained host launcher
 
+Download the [rc.7 SeaweedFS experimental preview](https://github.com/humansinstitute/nostr-stack/releases/tag/nstack-setup-v0.1.0-rc.7)
+and read its platform validation and Docker caveats before setup.
+
 The release packager creates a versioned `.tar.gz` containing the Bun executable,
 dependency-free host JavaScript, FIPS installer scripts, and committed source for
 the Compose build. Operators do not install Bun, Node, Git or npm packages on the
@@ -30,6 +33,10 @@ bundled runtime's absolute path and a hash-named script/assets snapshot.
 **Keep the extracted folder at its selected location** while registered; moving
 or removing it breaks the runtime path. Stop/uninstall before moving, then install
 from the new location. Closing the terminal does not stop the helper.
+
+Only one setup project can run at a time on a host: the bundle binds fixed helper
+port 43111 in addition to the selectable local API port. Stop an earlier setup
+project before starting another; keep its volumes for later use.
 
 ```sh
 ./nstack host status
