@@ -106,7 +106,7 @@ export const UI = {
   backupText: testid('e1-backup-text', 'S3 exported backup', { sensitive: true }),
   restoreText: testid('e1-restore-text', 'S3 restore input', { sensitive: true }),
   workspaceIdAttr: { selector: '[data-testid="e1-access-card"][data-workspace-id]', marker: 'data-workspace-id', purpose: 'S4 non-secret workspace UUID for evidence' },
-  recordRow: { selector: '[data-e1-state]', marker: 'e1RowAttrs', purpose: 'S5 rendered record: e1RowAttrs binds data-record-id, data-e1-state and (verified only) data-author-npub' },
+  recordRow: { selector: '[data-e1-state]', marker: 'syncE1RowAttrs', purpose: 'S5 rendered record: syncE1RowAttrs reactively projects data-record-id, data-e1-state and (verified only) data-author-npub' },
   unsupported: testid('e1-unsupported', 'S6 reason shown for disabled encrypted actions'),
   staleInstruction: testid('e1-stale-instruction', 'S7 stale instruction notice'),
   askAgain: testid('e1-ask-again', 'S7 explicit same-author resend'),
