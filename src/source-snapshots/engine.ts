@@ -31,6 +31,7 @@ export interface SourceReader {
 }
 type Capture = {
   reader: Reader; provider: string; parentId: string; accessScope: string;
+  completed: boolean; activeReads: number; invalidated: boolean;
   retentionEpoch: string; expires: number; head: string; rows: readonly SnapshotRow[]; bytes: number;
 };
 type Ticket = { capture: string; offset: number };
@@ -38,6 +39,7 @@ export type Page = {
   head: string; rows: readonly SnapshotRow[]; after: string | null; complete: boolean;
   completeness: 'complete_retained'; recovery: 'full_recapture';
 };
+const quotaKey = (r: Reader) => JSON.stringify([r.actor, r.app, r.workspace]);
 const equalReader = (a: Reader, b: Reader) => a.actor === b.actor && a.app === b.app && a.workspace === b.workspace && a.readVersion === b.readVersion;
 const scope = (p: Parent) => JSON.stringify([p.source_id, p.scope_id, p.channel_id]);
 const providerKey = (p: CompiledProvider) => p.checksum;
@@ -61,8 +63,16 @@ export class SourceSnapshotEngine {
     for (const [id, c] of this.captures) if (c.expires <= this.now()) this.drop(id);
   }
   private drop(id: string) {
-    this.retainedBytes -= this.captures.get(id)?.bytes ?? 0;
-    this.captures.delete(id);
+    const c = this.captures.get(id);
+    if (c) {
+      c.invalidated = true;
+      // Authorization failure or expiry can race another read. Remove tickets
+      // immediately, but keep its resident bytes/slot charged until all pins exit.
+      if (c.activeReads === 0) {
+        this.retainedBytes -= c.bytes;
+        this.captures.delete(id);
+      }
+    }
     for (const [ticket, value] of this.tickets) if (value.capture === id) this.tickets.delete(ticket);
   }
   private async authorize(cut: SourceCut, p: CompiledProvider, reader: Reader, parentId: string) {
@@ -82,10 +92,19 @@ export class SourceSnapshotEngine {
     this.validate(reader, parentId, limit); this.sweep();
     const bounds = snapshotLimits();
     // Reserve before the first await: concurrent captures cannot evade quota.
-    const key = JSON.stringify([reader.actor, reader.app, reader.workspace]);
-    const retained = [...this.captures.values()].filter(c => equalReader(c.reader, reader)).length;
-    if (retained + (this.reservations.get(key) ?? 0) >= bounds.per_actor_quota || this.captures.size + [...this.reservations.values()].reduce((a, b) => a + b, 0) >= 128) reject('snapshot_quota');
-    if (this.reservedBytes + this.retainedBytes + bounds.max_bytes > SourceSnapshotEngine.maxResidentBytes) reject('snapshot_quota');
+    const key = quotaKey(reader);
+    const pending = [...this.reservations.values()].reduce((a, b) => a + b, 0);
+    const pressured = () =>
+      [...this.captures.values()].filter(c => quotaKey(c.reader) === key).length + (this.reservations.get(key) ?? 0) >= bounds.per_actor_quota ||
+      this.captures.size + pending >= 128 ||
+      this.reservedBytes + this.retainedBytes + bounds.max_bytes > SourceSnapshotEngine.maxResidentBytes;
+    // Map insertion order is capture age. Only this quota reader's completed,
+    // idle captures may fund admission; profiles share quota, not page access.
+    for (const [id, c] of this.captures) {
+      if (!pressured()) break;
+      if (quotaKey(c.reader) === key && c.completed && c.activeReads === 0) this.drop(id);
+    }
+    if (pressured()) reject('snapshot_quota');
     this.reservedBytes += bounds.max_bytes;
     this.reservations.set(key, (this.reservations.get(key) ?? 0) + 1);
     try {
@@ -104,7 +123,7 @@ export class SourceSnapshotEngine {
         }
         const bytes = Buffer.byteLength(JSON.stringify(rows));
         if (bytes > bounds.max_bytes) reject('snapshot_limit');
-        return { reader: { ...reader }, provider: providerKey(p), parentId, accessScope: scope(parent), retentionEpoch: evidence.retentionEpoch,
+        return { completed: false, activeReads: 0, invalidated: false, reader: { ...reader }, provider: providerKey(p), parentId, accessScope: scope(parent), retentionEpoch: evidence.retentionEpoch,
           expires: this.now() + bounds.expiry_seconds * 1000, head: randomUUID(), rows: structuredClone(rows), bytes };
       });
       // Recheck current access after materialization, before releasing first page.
@@ -129,9 +148,17 @@ export class SourceSnapshotEngine {
     const ticket = this.tickets.get(after), c = ticket && this.captures.get(ticket.capture);
     if (!ticket || !c) reject('reset_required');
     if (!equalReader(reader, c.reader) || c.provider !== providerKey(p) || c.parentId !== parentId) reject('unavailable');
-    try { await this.check(reader, p, c); }
-    catch (error) { this.drop(ticket.capture); throw error; }
-    return this.page(ticket.capture, c, ticket.offset, limit);
+    c.activeReads++;
+    try {
+      await this.check(reader, p, c);
+      // Another read may have invalidated this capture while checking access.
+      if (c.invalidated) reject('reset_required');
+      return this.page(ticket.capture, c, ticket.offset, limit);
+    } catch (error) { this.drop(ticket.capture); throw error; }
+    finally {
+      c.activeReads--;
+      if (c.invalidated) this.drop(ticket.capture);
+    }
   }
   private page(id: string, c: Capture, offset: number, limit: number): Page {
     const rows = structuredClone(c.rows.slice(offset, offset + limit));
@@ -142,6 +169,7 @@ export class SourceSnapshotEngine {
       after = [...this.tickets].find(([, t]) => t.capture === id && t.offset === next)?.[0] ?? randomUUID();
       this.tickets.set(after, { capture: id, offset: next });
     }
+    if (after === null) c.completed = true;
     return { head: c.head, rows, after, complete: after === null, completeness: 'complete_retained', recovery: 'full_recapture' };
   }
 }

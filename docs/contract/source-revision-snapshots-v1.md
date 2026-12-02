@@ -95,7 +95,12 @@ Captures use separate, process-local bounded materialization; source credentials
 cannot write that store. There is no source DML or source adoption. Restart loses
 captures and requires reset. The App Data configured row/byte ceilings apply,
 including the parent: defaults 2,000 rows / 8,000,000 bytes; hard maxima 10,000 /
-8,388,608. Captures expire after one hour. There are at most 16 captures per
+8,388,608. Captures expire after at most one hour. Under admission pressure, the oldest
+completed captures for the same actor/app/workspace may be evicted earlier,
+including across read profiles. Incomplete captures and captures with a page
+read in progress are not reclaimed for admission; other readers are never
+evicted to fund it. Resident completed tickets remain replayable; evicted
+tickets require full recapture (`409 reset_required`). There are at most 16 captures per
 actor/app/workspace and 128 total, with a 128,000,000-byte aggregate serialized
 reservation/storage budget. Pending captures reserve their full configured byte
 ceiling before awaiting I/O. This bounds serialized payloads, not allocator or

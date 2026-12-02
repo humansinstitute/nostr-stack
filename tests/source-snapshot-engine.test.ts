@@ -22,10 +22,12 @@ function fixture(kind: 'file' | 'doc') {
   let allowed = true, time = 0;
   let evidence: Evidence = { schemaFingerprint: d.schema_fingerprint, retainedParentIndex: true, retention: 'complete', retentionProvenance: 'fixture-only:no-physical-purge', retentionEpoch: '1' };
   let afterChildren: (() => void) | undefined;
+  let beforeCut: (() => Promise<void>) | undefined;
   let cuts = 0;
   // Deterministic transaction model, NOT a Postgres/real-source acceptance test.
   const source: SourceReader = { async cut(fn) {
     cuts++;
+    await beforeCut?.();
     const cut = structuredClone({ parent, rows, evidence, allowed });
     return fn({
       parent: async () => cut.parent,
@@ -38,6 +40,7 @@ function fixture(kind: 'file' | 'doc') {
   return { engine, p, get parent() { return parent; }, set parent(v) { parent = v; },
     get rows() { return rows; }, set rows(v) { rows = v; },
     set allowed(v: boolean) { allowed = v; }, get evidence() { return evidence; }, set evidence(v) { evidence = v; },
+    set beforeCut(v: (() => Promise<void>) | undefined) { beforeCut = v; },
     set time(v: number) { time = v; }, set afterChildren(v: (() => void) | undefined) { afterChildren = v; }, get cuts() { return cuts; } };
 }
 
@@ -122,6 +125,95 @@ describe.each(['file', 'doc'] as const)('%s composite execution contract (transa
     const g=fixture(kind);g.rows=[{source_id:id(2),parent_id:id(2),revision:'1',deleted:false}];
     const page=await g.engine.capture(reader,g.p,id(2));
     expect(page.rows.map(r=>r.source_role)).toEqual(['parent','child']);
+  });
+  test('200 sequential completed captures reclaim oldest while resident tickets replay exactly', async () => {
+    const f = fixture(kind);
+    const first = await f.engine.capture(reader, f.p, id(2), 2);
+    const final = await f.engine.read(reader, f.p, id(2), first.after!, 2);
+    expect(await f.engine.read(reader, f.p, id(2), first.after!, 2)).toEqual(final);
+    for (let i = 0; i < 15; i++) await f.engine.capture(reader, f.p, id(2));
+    expect(await f.engine.read(reader, f.p, id(2), first.after!, 2)).toEqual(final);
+    await f.engine.capture(reader, f.p, id(2));
+    await expect(f.engine.read(reader, f.p, id(2), first.after!)).rejects.toThrow('reset_required');
+    for (let i = 0; i < 200; i++) expect((await f.engine.capture(reader, f.p, id(2))).complete).toBe(true);
+  });
+  test('profiles share incomplete quota but retain exact profile ticket binding', async () => {
+    const f = fixture(kind);
+    const first = await f.engine.capture({ ...reader, readVersion: 1 }, f.p, id(2), 1);
+    for (let i = 0; i < 15; i++) await f.engine.capture({ ...reader, readVersion: i + 2 }, f.p, id(2), 1);
+    await expect(f.engine.capture({ ...reader, readVersion: 99 }, f.p, id(2))).rejects.toThrow('snapshot_quota');
+    await expect(f.engine.read({ ...reader, readVersion: 2 }, f.p, id(2), first.after!)).rejects.toThrow('unavailable');
+    await f.engine.read({ ...reader, readVersion: 1 }, f.p, id(2), first.after!);
+    await f.engine.capture({ ...reader, readVersion: 99 }, f.p, id(2));
+    await expect(f.engine.read({ ...reader, readVersion: 1 }, f.p, id(2), first.after!)).rejects.toThrow('reset_required');
+  });
+  test('incomplete residents and pending captures share one quota across profiles', async () => {
+    const f = fixture(kind);
+    for (let i = 0; i < 15; i++) await f.engine.capture({ ...reader, readVersion: i + 1 }, f.p, id(2), 1);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    f.beforeCut = () => gate;
+    const pending = f.engine.capture({ ...reader, readVersion: 20 }, f.p, id(2), 1);
+    await expect(f.engine.capture({ ...reader, readVersion: 21 }, f.p, id(2))).rejects.toThrow('snapshot_quota');
+    release(); f.beforeCut = undefined;
+    expect((await pending).complete).toBe(false);
+    await expect(f.engine.capture(reader, f.p, id(2))).rejects.toThrow('snapshot_quota');
+  });
+  test('global pressure never reclaims other actor/app/workspace or incomplete captures', async () => {
+    const f = fixture(kind);
+    const scopes = Array.from({ length: 128 }, (_, i) => ({ ...reader, actor: `actor-${i}` }));
+    const first = await f.engine.capture(scopes[0]!, f.p, id(2), 2);
+    const final = await f.engine.read(scopes[0]!, f.p, id(2), first.after!);
+    for (const r of scopes.slice(1)) await f.engine.capture(r, f.p, id(2), 1);
+    for (const r of [{ ...reader, actor: 'new' }, { ...scopes[0]!, app: 'other' }, { ...scopes[0]!, workspace: id(99) }])
+      await expect(f.engine.capture(r, f.p, id(2))).rejects.toThrow('snapshot_quota');
+    expect(await f.engine.read(scopes[0]!, f.p, id(2), first.after!)).toEqual(final);
+    await expect(f.engine.capture(scopes[1]!, f.p, id(2))).rejects.toThrow('snapshot_quota');
+    await f.engine.capture(scopes[0]!, f.p, id(2));
+    await expect(f.engine.read(scopes[0]!, f.p, id(2), first.after!)).rejects.toThrow('reset_required');
+  });
+  test('completed capture stays pinned during concurrent page authorization', async () => {
+    const f = fixture(kind);
+    const first = await f.engine.capture(reader, f.p, id(2), 2);
+    const final = await f.engine.read(reader, f.p, id(2), first.after!);
+    for (let i = 0; i < 15; i++) await f.engine.capture(reader, f.p, id(2), 1);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    f.beforeCut = () => gate;
+    const replay = f.engine.read(reader, f.p, id(2), first.after!);
+    await expect(f.engine.capture(reader, f.p, id(2))).rejects.toThrow('snapshot_quota');
+    release(); f.beforeCut = undefined;
+    expect(await replay).toEqual(final);
+    await f.engine.capture(reader, f.p, id(2));
+    await expect(f.engine.read(reader, f.p, id(2), first.after!)).rejects.toThrow('reset_required');
+  });
+  test('byte pressure reclaims only own completed bytes and releases failed reservations exactly', async () => {
+    const f = fixture(kind);
+    const first = await f.engine.capture(reader, f.p, id(2), 2);
+    await f.engine.read(reader, f.p, id(2), first.after!);
+    const state = f.engine as any;
+    const bytes = state.retainedBytes;
+    const ceiling = SourceSnapshotEngine.maxResidentBytes;
+    // Scale the aggregate budget to one full default reservation plus one capture.
+    (SourceSnapshotEngine as any).maxResidentBytes = 8_000_000 + bytes - 1;
+    try {
+      await expect(f.engine.capture({ ...reader, actor: 'other' }, f.p, id(2))).rejects.toThrow('snapshot_quota');
+      expect(state.retainedBytes).toBe(bytes);
+      f.allowed = false;
+      await expect(f.engine.capture(reader, f.p, id(2))).rejects.toThrow('unavailable');
+      expect(state.retainedBytes).toBe(0);
+      expect(state.reservedBytes).toBe(0);
+      expect(state.reservations.size).toBe(0);
+      expect(state.tickets.size).toBe(0);
+      f.allowed = true;
+      const incomplete = await f.engine.capture(reader, f.p, id(2), 1);
+      await expect(f.engine.capture(reader, f.p, id(2))).rejects.toThrow('snapshot_quota');
+      expect(state.retainedBytes).toBe(bytes);
+      await f.engine.read(reader, f.p, id(2), incomplete.after!);
+      await f.engine.capture(reader, f.p, id(2));
+      expect(state.retainedBytes).toBe(bytes);
+      expect(state.reservedBytes).toBe(0);
+    } finally { (SourceSnapshotEngine as any).maxResidentBytes = ceiling; }
   });
   test('byte overflow rejects without a partial exact response',async()=>{
     const previous=process.env.NSTACK_APP_DATA_SNAPSHOT_MAX_BYTES;
