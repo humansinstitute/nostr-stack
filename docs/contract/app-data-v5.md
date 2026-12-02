@@ -407,3 +407,19 @@ Build with the repository Dockerfile, record `docker inspect --format '{{.Image}
 before and after the suite, and require equality through schema evolution.
 Remove task-owned containers and anonymous volumes after evidence capture. Keep
 shared runtimes, installed data and other workers' devices/caches intact.
+
+## Immutable read profiles
+
+An approved manifest may declare `legacy_read_version` naming an older approved
+version in the same workspace/application. Compatibility is verified at staging,
+approval and request time: existing columns and policies must be identical; only
+new columns/tables are allowed. `x-nstack-app-data-manifest-version` selects an
+approved profile on every v5 HTTP operation. Omission uses the declared legacy
+version, otherwise latest. Unknown versions fail; current ACLs and canonical CAS
+always apply. Capabilities distinguish the exact selected `manifest_version` /
+`manifest_sha256` from actual `storage_manifest_version` /
+`storage_manifest_sha256`, with `read_profile.verified`. Rows, mutation receipts
+and sync pages are projected; new tables are unavailable to old profiles. Cursors
+are bound to storage and reader versions. See [the inbox rollout](resource-inbox-v2.md)
+for the first application and recovery constraints. This creates no alternate
+write authority and does not permit a manifest to claim a false storage identity.

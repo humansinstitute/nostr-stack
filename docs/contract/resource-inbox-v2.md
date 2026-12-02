@@ -16,12 +16,14 @@ remains armed. Neither a missing manifest nor a failed grant permits a typed fal
 
 The v5.3 release declaration is additive to v5.2:
 
-- `resource_type` adds `file`.
+- The existing `resource_view_states` enum stays thread/task/document. Files use
+  the app-owned actor-keyed `file_resource_view_states` partition (enum `file`),
+  with the same columns, policy and natural key. Each resource key has one store.
 - Nullable bigint `inbox_dismissed_activity_version` and
   `inbox_unread_activity_version` default to absent.
 - Integer `inbox_version` defaults to zero.
 
-Manifest checksum: `1e9573d3adceae30687be06bccba850300b9bb241078cb1c2a680413b15d5040`.
+Manifest checksum: `a1372dc90a9ed00d504ca2f10c523891851beab08f3e412bf9bdfad08464c2bf`.
 The original activation pin stays intact; the adapter verifies it and the latest
 approved declaration on each request. Existing IDs, owners, watermarks, versions,
 imports and history are retained. Startup does not approve a manifest or change
@@ -50,7 +52,39 @@ view-state projection and compare activity against the stored dismissal version.
 The file activity policy treats all file activity as attention, like threads;
 mention filtering remains the existing mention policy. Other users' state and
 underlying file records are unchanged by inbox operations. Files appear under
-generic authority only when the approved resource enum includes `file`.
+generic authority only when the approved, verified file partition is available.
+
+## Backward-compatible read profiles
+
+Manifest 2 declares `legacy_read_version: 1`. On all App Data v5 HTTP operations,
+new clients send `x-nstack-app-data-manifest-version: 2`, including retries and
+cursor recovery. Omission selects the declared legacy profile, or latest when
+none is declared. An unknown/unapproved version fails explicitly. Direct native
+service callers without a transport profile retain latest-schema behavior.
+
+`capabilities.manifest_version` and `manifest_sha256` describe the exact immutable
+approved **read profile**, so old Mac manifest1 checks still match
+`2aa33c758776e0cbf3c77a102ea17495b07646085f37901ce30e0a67aec9fe91`.
+`storage_manifest_version` / `storage_manifest_sha256` expose actual canonical
+storage identity; `read_profile.verified` reports successful compatibility checks.
+The server verifies current bindings against storage and permits only additive
+new columns/tables: every old column definition and policy must remain identical.
+Unsafe enum/type/constraint reinterpretation is refused. This reusable mechanism
+also supports an independent inventory app adding fulfillment columns/tables.
+
+Legacy query/read/mutation/replay/sync images contain only the old columns and
+old tables. File rows are never placed in the old table. Query and sync cursors
+are bound to profile and storage versions; switching profiles requires reset.
+Sync filters tables before pagination and advances over the canonical journal
+head when exhausted, including when only hidden-table writes occurred. Snapshot
+and delta authorization always use current membership and policy. Old writes
+validate against their selected schema, preserve new columns and use the same
+canonical row CAS. No second data store, sync authority or typed fallback exists.
+Generic SSE remains invalidation hints without row images; clients recover through
+profile-bound sync. The unified typed resource-view-state event remains viewer-only;
+old typed parsers safely skip unknown file types. New clients refresh file state on
+existing file/comment hints. Client publication and live migration remain held
+until old Mac/Android protocol checks and new client end-to-end checks pass.
 
 ## Reviewed rollout
 
