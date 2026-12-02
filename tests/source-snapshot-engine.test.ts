@@ -147,6 +147,65 @@ describe.each(['file', 'doc'] as const)('%s composite execution contract (transa
     await f.engine.capture({ ...reader, readVersion: 99 }, f.p, id(2));
     await expect(f.engine.read({ ...reader, readVersion: 1 }, f.p, id(2), first.after!)).rejects.toThrow('reset_required');
   });
+  test('60 and 200 distinct visible parents can each be captured and refreshed', async () => {
+    for (const count of [60, 200]) {
+      const f = fixture(kind); f.rows = [];
+      for (let refresh = 0; refresh < 2; refresh++) {
+        for (let i = 0; i < count; i++) {
+          const parentId = id(i + 100);
+          f.parent = { ...f.parent!, source_id: parentId };
+          const page = await f.engine.capture(reader, f.p, parentId);
+          expect(page.complete).toBe(true);
+          expect(page.rows[0]!.source_id).toBe(parentId);
+        }
+      }
+      expect((f.engine as any).captures.size).toBe(16);
+    }
+  });
+  test('concurrent reservations across profiles share the same 16 slots', async () => {
+    const f = fixture(kind);
+    const results = await Promise.allSettled(Array.from({ length: 17 }, (_, i) =>
+      f.engine.capture({ ...reader, readVersion: i + 1 }, f.p, id(2), 1)));
+    expect(results.filter(r => r.status === 'fulfilled')).toHaveLength(16);
+    expect(results.filter(r => r.status === 'rejected')).toHaveLength(1);
+    expect((f.engine as any).reservedBytes).toBe(0);
+    expect((f.engine as any).reservations.size).toBe(0);
+  });
+  test('expiry and failed authorization keep bytes charged until all read pins exit', async () => {
+    for (const expire of [true, false]) {
+      const f = fixture(kind);
+      const first = await f.engine.capture(reader, f.p, id(2), 2);
+      await f.engine.read(reader, f.p, id(2), first.after!);
+      const state = f.engine as any, bytes = state.retainedBytes;
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      f.beforeCut = () => gate;
+      const pinned = f.engine.read(reader, f.p, id(2), first.after!);
+      f.beforeCut = undefined;
+      if (expire) f.time = 3_600_000;
+      else f.allowed = false;
+      await expect(f.engine.read(reader, f.p, id(2), first.after!)).rejects.toThrow(expire ? 'reset_required' : 'unavailable');
+      expect(state.retainedBytes).toBe(bytes);
+      expect(state.captures.size).toBe(1);
+      expect(state.tickets.size).toBe(0);
+      release();
+      await expect(pinned).rejects.toThrow(expire ? 'reset_required' : 'unavailable');
+      expect(state.retainedBytes).toBe(0);
+      expect(state.captures.size).toBe(0);
+    }
+  });
+  test('expiry during initial authorization releases the full reservation', async () => {
+    const f = fixture(kind);
+    let calls = 0;
+    f.beforeCut = async () => { if (++calls === 2) f.time = 3_600_000; };
+    await expect(f.engine.capture(reader, f.p, id(2))).rejects.toThrow('reset_required');
+    const state = f.engine as any;
+    expect(state.retainedBytes).toBe(0);
+    expect(state.reservedBytes).toBe(0);
+    expect(state.reservations.size).toBe(0);
+    f.beforeCut = undefined;
+    expect((await f.engine.capture(reader, f.p, id(2))).complete).toBe(true);
+  });
   test('incomplete residents and pending captures share one quota across profiles', async () => {
     const f = fixture(kind);
     for (let i = 0; i < 15; i++) await f.engine.capture({ ...reader, readVersion: i + 1 }, f.p, id(2), 1);
@@ -186,6 +245,30 @@ describe.each(['file', 'doc'] as const)('%s composite execution contract (transa
     expect(await replay).toEqual(final);
     await f.engine.capture(reader, f.p, id(2));
     await expect(f.engine.read(reader, f.p, id(2), first.after!)).rejects.toThrow('reset_required');
+  });
+  test('expiry invalidates tickets but charges pinned bytes until the read exits', async () => {
+    const f = fixture(kind);
+    const first = await f.engine.capture(reader, f.p, id(2), 2);
+    await f.engine.read(reader, f.p, id(2), first.after!);
+    const state = f.engine as any, bytes = state.retainedBytes;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    f.beforeCut = () => gate;
+    const replay = f.engine.read(reader, f.p, id(2), first.after!);
+    const ceiling = SourceSnapshotEngine.maxResidentBytes;
+    (SourceSnapshotEngine as any).maxResidentBytes = 8_000_000;
+    try {
+      f.time = 3_600_000;
+      await expect(f.engine.capture(reader, f.p, id(2))).rejects.toThrow('snapshot_quota');
+      expect(state.retainedBytes).toBe(bytes);
+      expect(state.captures.size).toBe(1);
+      expect(state.tickets.size).toBe(0);
+      release(); f.beforeCut = undefined;
+      await expect(replay).rejects.toThrow('reset_required');
+      expect(state.retainedBytes).toBe(0);
+      expect(state.captures.size).toBe(0);
+      expect((await f.engine.capture(reader, f.p, id(2))).complete).toBe(true);
+    } finally { release(); (SourceSnapshotEngine as any).maxResidentBytes = ceiling; }
   });
   test('byte pressure reclaims only own completed bytes and releases failed reservations exactly', async () => {
     const f = fixture(kind);
