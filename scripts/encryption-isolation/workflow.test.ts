@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { generateSecretKey, getPublicKey, nip44, verifyEvent } from 'nostr-tools';
 import { gzipSync } from 'node:zlib';
-import { LOCAL_MODEL, MODEL_HOLD_PORT, allocatePorts, e1ExecutorLaunchArgs, egressPlan, formatForwardRule, modelHoldRunArgs, newIdentity, ownedDockerNames, parseHoldLog, parseWebDefines, runNames } from './lib';
+import { webEnvText, LOCAL_MODEL, MODEL_HOLD_PORT, allocatePorts, e1ExecutorLaunchArgs, egressPlan, formatForwardRule, modelHoldRunArgs, newIdentity, ownedDockerNames, parseHoldLog, parseWebDefines, runNames } from './lib';
 import { CanaryScanner, answerCarriesFact, assertQuestionExcludesFact, canaryRef, encodedForms, generateCanaries } from './workflow/canaries';
 import { SENSITIVE_SELECTORS, STEPS, UI, blockedSteps, checkSelectors, forcedRollProblems, postRevocationDenials, postRevocationLeaks, prerequisiteBlock, protectedIds, streamsUsed, unclassifiedAfterRevocation } from './workflow/contract';
 import { incompleteRequired, isTransientHit, keyMarkerHits } from './workflow/server-scan';
@@ -823,5 +823,15 @@ describe('root freeze9 findings: any claim refuses; key markers at every base64 
       expect(keyMarkerHits('s', Buffer.from(prefix + bag).toString('base64url')).map((h) => h.marker).sort()).toEqual(['key_b64url', 'nstack-key-bag']);
     }
     expect(keyMarkerHits('s', Buffer.from('["ordinary","payload"]').toString('base64'))).toEqual([]);
+  });
+});
+
+describe('run web env file (init writes, preflight compares byte-for-byte)', () => {
+  test('synthetic app npub plus only recorded public VITE_* defines; anything else is refused', () => {
+    const pub = { appNpub: 'npub1app' } as never;
+    expect(webEnvText({ public: pub })).toBe('FLIGHT_DECK_PG_APP_NPUB=npub1app\n');
+    expect(webEnvText({ public: pub, webDefines: { VITE_E1_PILOT: '1' } })).toBe('VITE_E1_PILOT=1\nFLIGHT_DECK_PG_APP_NPUB=npub1app\n');
+    expect(() => webEnvText({ public: pub, webDefines: { SECRET_KEY: 'x' } })).toThrow();
+    expect(() => webEnvText({ public: pub, webDefines: { VITE_X: 'a b' } })).toThrow();
   });
 });

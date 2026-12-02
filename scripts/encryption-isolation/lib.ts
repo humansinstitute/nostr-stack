@@ -277,6 +277,18 @@ export type RunConfig = {
   webDefines?: Record<string, string>;
 };
 
+/**
+ * The exact run web env file: the synthetic app npub plus only the run's recorded public VITE_* defines
+ * (re-validated here). Written by init and compared byte-for-byte by preflight.
+ */
+export function webEnvText(config: Pick<RunConfig, 'webDefines' | 'public'>): string {
+  const defines = config.webDefines ?? {};
+  const serialised = Object.entries(defines).map(([key, value]) => `${key}=${value}`).join(',');
+  const validated = serialised ? parseWebDefines(serialised) : {};
+  if (JSON.stringify(validated) !== JSON.stringify(defines)) throw new Error('recorded web defines are not valid public VITE_* flags');
+  return envFileText({ ...validated, FLIGHT_DECK_PG_APP_NPUB: config.public.appNpub });
+}
+
 /** Parses `init --web-define KEY=VALUE[,KEY=VALUE]`: public VITE_* flags only, short plain values. */
 export function parseWebDefines(text: string): Record<string, string> {
   const out: Record<string, string> = {};

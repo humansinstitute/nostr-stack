@@ -19,7 +19,7 @@ import {
   RUN_LABEL, allocatePorts, assertNoForbiddenEnv, buildRunConfig, checkOwnedContainers, diffLiveSnapshots, emptyResources,
   envFileText, generateSecrets, isLiveName, isOwnedContainer, isOwnedName, isOwnedProcess, ownedDockerNames, ownerMarker,
   parseDockerPs, parseLabels, parseLsofPorts, relayEnv, runNames, seaweedEnv, storageInitEnv, towerEnv, validateRunId,
-  egressPlan, formatForwardRule, LOCAL_MODEL, modelRunArgs, assessModelSmoke, canonicalWebRoot, parseWebDefines, e1ExecutorEnv,
+  egressPlan, formatForwardRule, LOCAL_MODEL, modelRunArgs, assessModelSmoke, canonicalWebRoot, parseWebDefines, webEnvText, e1ExecutorEnv,
   MODEL_HOLD_PORT, modelHoldRunArgs, parseHoldLog, e1ExecutorLaunchArgs,
   type LiveSnapshot, type ProcessRecord, type RunConfig, type RunResources, type RunSecrets,
 } from './lib';
@@ -177,7 +177,7 @@ function writeEnvFiles(runId: string, config: RunConfig, secrets: RunSecrets) {
   writePrivate(join(p.envDir, 'relay.env'), envFileText(relay));
   writePrivate(join(p.envDir, 'postgres.env'), envFileText(postgres));
   // Public build-time define for the web client; the web repo's own .env.local is never loaded.
-  writeFileSync(join(p.webEnv, '.env'), envFileText({ ...config.webDefines, FLIGHT_DECK_PG_APP_NPUB: config.public.appNpub }));
+  writeFileSync(join(p.webEnv, '.env'), webEnvText(config));
 }
 
 // ---------- preflight ----------
@@ -191,8 +191,8 @@ async function preflight(runId: string, options: { record?: boolean } = {}): Pro
 
   for (const file of ['.env', '.env.local']) check(`tower checkout has no auto-loaded ${file}`, !existsSync(join(TOWER_ROOT, file)));
   check('tower root has no .env in run cwd', !existsSync(join(p.dir, '.env')));
-  check('web env dir defines only the synthetic app npub',
-    readFileSync(join(p.webEnv, '.env'), 'utf8').trim() === `FLIGHT_DECK_PG_APP_NPUB=${config.public.appNpub}`);
+  check('web env dir defines only the synthetic app npub and recorded public VITE_* flags',
+    readFileSync(join(p.webEnv, '.env'), 'utf8') === webEnvText(config));
   check('run dir is git-ignored', (await run(['git', '-C', TOWER_ROOT, 'check-ignore', '-q', p.dir])).code === 0, p.dir);
   check('private dir is 0700', ((await Bun.file(p.privateDir).stat()).mode & 0o077) === 0);
 
