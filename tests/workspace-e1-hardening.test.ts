@@ -1111,3 +1111,85 @@ describe('ENC-03 record-sync checkpoint metadata on encrypted workspaces', () =>
     expect((await rawPost(`${rs}/clients/${clientId}/adoption?protocol_version=2`, owner, 'null')).status).toBe(400);
   });
 });
+
+describe('ENC-03 E1 genesis creates the workspace app registration', () => {
+  const regRow = async (owner: string, app: string) => (await sql`
+    SELECT row_to_json(a)::text AS s FROM workspace_apps a WHERE workspace_owner_npub = ${owner} AND app_npub = ${app}`)[0]?.s ?? null;
+  const auditCount = async (workspaceId: string) => (await sql`
+    SELECT count(*)::int AS n FROM flightdeck_pg_audit_events WHERE workspace_id = ${workspaceId} AND action = 'workspace_app_registration.create'`)[0].n;
+
+  test('genesis -> descriptor -> app-registration reports installed, enabled, matching identity; registration POST stays refused', async () => {
+    const alice = makeUser();
+    const ws = await createEncrypted(alice);
+    expect((await api(`${P}/workspaces/${ws.workspaceId}/descriptor`, 'GET', alice)).status).toBe(200);
+    const reg = await api(`${P}/workspaces/${ws.workspaceId}/app-registration`, 'GET', alice);
+    expect(reg.status).toBe(200);
+    expect(reg.json.registration).toEqual({ installed: true, enabled: true, app_npub: ws.res.json.identity.app_npub, app_name: 'Ambulando' });
+    expect(reg.json.identity.workspace_id).toBe(ws.workspaceId);
+    expect(reg.json.identity.workspace_owner_npub).toBe(alice.npub);
+    expect(await auditCount(ws.workspaceId)).toBe(1);
+    const row = JSON.parse((await regRow(alice.npub, ws.res.json.identity.app_npub))!);
+    expect(row).toMatchObject({ app_name: 'Ambulando', enabled: true, capabilities: [], created_by_npub: alice.npub });
+    expect((await api(`${P}/workspaces/${ws.workspaceId}/apps/${ws.res.json.identity.app_npub}/registration`, 'POST', alice, { app_name: 'Falcon' })).status).toBe(409);
+  });
+
+  test('invalid genesis and an in-transaction identity conflict leave no registration', async () => {
+    const alice = makeUser();
+    const workspaceId = randomUUID();
+    const gen = await genesis(workspaceId, alice);
+    const app = (await api(`${P}/service`, 'GET', alice)).json?.identity?.app_npub ?? (await sql`SELECT app_npub FROM flightdeck_pg_workspaces LIMIT 1`)[0].app_npub;
+    expect((await api(`${P}/workspaces/encrypted`, 'POST', alice, { workspace_id: workspaceId, name: 'Project Falcon', epoch_event: gen.epochEvent, policy_event: gen.policyEvent })).status).toBe(422);
+    expect(await regRow(alice.npub, app)).toBeNull();
+    // A standard workspace already holds the derived identity for this UUID: genesis fails inside its transaction.
+    const other = makeUser();
+    const [tower] = await sql`SELECT tower_service_npub FROM flightdeck_pg_workspaces LIMIT 1`;
+    await setupFlightDeckPgDevWorkspace({ towerServiceNpub: tower.tower_service_npub, appNpub: app, workspaceServiceNpub: generatedFlightDeckPgWorkspaceServiceNpub(`e1:${workspaceId}`), creatorNpub: other.npub, workspaceName: 'Std identity holder' }, sql);
+    const conflict = await api(`${P}/workspaces/encrypted`, 'POST', alice, { workspace_id: workspaceId, name: 'Workspace 1', epoch_event: gen.epochEvent, policy_event: gen.policyEvent });
+    expect(conflict.status).toBe(409);
+    expect(await regRow(alice.npub, app)).toBeNull();
+  });
+
+  test('an existing disabled registration is unchanged and not re-enabled; retries and further workspaces never overwrite', async () => {
+    const alice = makeUser();
+    const first = await createEncrypted(alice);
+    const app = first.res.json.identity.app_npub as string;
+    const original = await regRow(alice.npub, app);
+    // exact replay and a second workspace of the same owner: byte-identical row, audit only once
+    const replay = await api(`${P}/workspaces/encrypted`, 'POST', alice, {
+      workspace_id: first.workspaceId, name: 'Workspace 1', initial_scope_name: 'Scope 1', initial_channel_name: 'general',
+      epoch_event: first.gen.epochEvent, policy_event: first.gen.policyEvent,
+    });
+    expect(replay.status).toBe(200);
+    const second = await createEncrypted(alice);
+    expect(await regRow(alice.npub, app)).toBe(original);
+    expect(await auditCount(first.workspaceId)).toBe(1);
+    expect(await auditCount(second.workspaceId)).toBe(0);
+
+    // operator-disabled registration for a fresh owner, created before genesis
+    const bob = makeUser();
+    await sql`INSERT INTO workspace_apps (workspace_owner_npub, app_npub, app_name, enabled, capabilities, created_by_npub)
+      VALUES (${bob.npub}, ${app}, 'Operator Name', false, ${sql.json(['operator_cap'])}, ${bob.npub})`;
+    const disabledBefore = await regRow(bob.npub, app);
+    const bobWs = await createEncrypted(bob);
+    expect(await regRow(bob.npub, app)).toBe(disabledBefore);
+    expect(await auditCount(bobWs.workspaceId)).toBe(0);
+    const reg = await api(`${P}/workspaces/${bobWs.workspaceId}/app-registration`, 'GET', bob);
+    expect(reg.json.registration).toMatchObject({ installed: true, enabled: false, app_name: 'Operator Name' });
+  });
+
+  test('exact replay restores a registration missing from a workspace created before the seam', async () => {
+    const alice = makeUser();
+    const ws = await createEncrypted(alice);
+    const app = ws.res.json.identity.app_npub as string;
+    await sql`DELETE FROM workspace_apps WHERE workspace_owner_npub = ${alice.npub} AND app_npub = ${app}`;
+    await sql`DELETE FROM flightdeck_pg_audit_events WHERE workspace_id = ${ws.workspaceId} AND action = 'workspace_app_registration.create'`;
+    expect((await api(`${P}/workspaces/${ws.workspaceId}/app-registration`, 'GET', alice)).json.registration.installed).toBe(false);
+    const replay = await api(`${P}/workspaces/encrypted`, 'POST', alice, {
+      workspace_id: ws.workspaceId, name: 'Workspace 1', initial_scope_name: 'Scope 1', initial_channel_name: 'general',
+      epoch_event: ws.gen.epochEvent, policy_event: ws.gen.policyEvent,
+    });
+    expect(replay.status).toBe(200);
+    expect((await api(`${P}/workspaces/${ws.workspaceId}/app-registration`, 'GET', alice)).json.registration).toMatchObject({ installed: true, enabled: true });
+    expect(await auditCount(ws.workspaceId)).toBe(1);
+  });
+});

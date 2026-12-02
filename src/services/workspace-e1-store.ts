@@ -43,6 +43,7 @@ import {
 } from './flightdeck-pg-api';
 import { generatedFlightDeckPgWorkspaceServiceNpub } from './flightdeck-pg-setup';
 import { getStorageObjectContent } from './storage';
+import { ensureWorkspaceAppRegistration } from './workspace-apps';
 
 type DbClient = ReturnType<typeof getDb>;
 type DbJsonValue = Parameters<DbClient['json']>[0];
@@ -347,6 +348,28 @@ async function isExactE1GenesisReplay(tx: DbClient, input: {
     && (scope?.channel_name ?? null) === input.initialChannelName;
 }
 
+const E1_WORKSPACE_APP_NAME = 'Ambulando';
+
+/**
+ * The workspace's own app registration (the row GET /app-registration reports). Standard setup
+ * creates it through its v4-linked seam; greenfield E1 workspaces have no such link, so genesis
+ * ensures it here with fixed server metadata. Insert-only: an existing row (another workspace of the
+ * same owner, an operator, a disabled registration) is never modified or re-enabled.
+ */
+async function ensureE1WorkspaceAppRegistration(tx: DbClient, workspace: FlightDeckPgWorkspace, creatorNpub: string, actorId: string | null) {
+  const { app, created } = await ensureWorkspaceAppRegistration(workspace.workspace_owner_npub, workspace.app_npub, {
+    appName: E1_WORKSPACE_APP_NAME,
+    capabilities: [],
+    createdByNpub: creatorNpub,
+  }, tx);
+  if (!created) return;
+  await tx`
+    INSERT INTO flightdeck_pg_audit_events (workspace_id, actor_id, action, resource_type, resource_id, metadata)
+    VALUES (${workspace.id}, ${actorId}, 'workspace_app_registration.create', 'workspace_app', ${app.id},
+            ${tx.json(asDbJson({ app_npub: workspace.app_npub, app_name: E1_WORKSPACE_APP_NAME, capabilities: [], origin: 'e1_genesis' }))})
+  `;
+}
+
 /** Unique violation on the workspace row itself (id or tower/service/app identity), not on child rows. */
 function isWorkspaceIdentityConflict(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false;
@@ -570,6 +593,9 @@ export async function createEncryptedFlightDeckPgWorkspace(input: {
         initialScopeName,
         initialChannelName,
       })) {
+        // A lost-ack replay may still lack the registration (e.g. created before this seam existed).
+        const [replayActor] = await tx<{ id: string }[]>`SELECT id FROM flightdeck_pg_actors WHERE npub = ${input.creatorNpub}`;
+        await ensureE1WorkspaceAppRegistration(tx, existingWorkspace, input.creatorNpub, replayActor?.id ?? null);
         const groupsRows = await tx<{ id: string; name: string }[]>`
           SELECT id, name FROM flightdeck_pg_groups WHERE workspace_id = ${workspaceId}
         `;
@@ -723,6 +749,8 @@ export async function createEncryptedFlightDeckPgWorkspace(input: {
       )
     `;
 
+    // Last step of the genesis transaction: any earlier failure rolls back before registration.
+    await ensureE1WorkspaceAppRegistration(tx, workspace!, input.creatorNpub, creator.id);
     const encryption = (await resolveWorkspaceE1State(workspaceId, tx))!;
     return {
       workspace: workspace!,
