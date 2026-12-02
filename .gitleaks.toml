@@ -41,6 +41,21 @@ regexes = [
   '''^key_commitment":\ "KI33BHBbcQccWQSRL8\-drtvoBT4XIVVuDtUzbsapTlc"$''',
 ]
 
+[[allowlists]]
+description = "E1 public canonical invite-token negative test vectors (synthetic non-secret fixture values)"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^scripts/encryption-isolation/fixtures/e1-invite-token-v1\.json$''']
+regexTarget = "match"
+regexes = [
+  # Line 21 (tower_with_path): decoded base64url JSON contains "https://tower.example/api","<synthetic-uuid>".
+  '''^api","0f8e4c1a\-2b3d\-4e5f\-8a9b\-0c1d2e3f4a5b"$''',
+  # Line 26 (key_commitment_31_bytes): synthetic base64url negative vector.
+  '''^key_commitment_31_bytes":\ "WyJ3bS1lMS1pbnZpdGUiLCIxIiwiaHR0cHM6Ly90b3dlci5leGFtcGxlIiwiMGY4ZTRjMWEtMmIzZC00ZTVmLThhOWItMGMxZDJlM2Y0YTViIiwiMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMSIsIjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIiLCIzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzIiwiUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJBIiwiVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVSJd"$''',
+  # Line 27 (secret_padded_b64): synthetic base64url negative vector.
+  '''^secret_padded_b64":\ "WyJ3bS1lMS1pbnZpdGUiLCIxIiwiaHR0cHM6Ly90b3dlci5leGFtcGxlIiwiMGY4ZTRjMWEtMmIzZC00ZTVmLThhOWItMGMxZDJlM2Y0YTViIiwiMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMSIsIjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIiLCIzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzIiwiUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFUSIsIlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlU9Il0"$''',
+]
+
 [[rules]]
 id = "nostr-nsec"
 description = "Nostr bech32 private key"
