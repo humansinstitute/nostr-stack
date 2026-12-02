@@ -13,7 +13,7 @@ import { importRows } from '../src/app-data/import';
 import { digest } from '../src/app-data/manifest';
 import { resolveOrCreateFlightDeckPgActor } from '../src/services/flightdeck-pg-authorization';
 import { activateGenericFamily, GenericFamilyActivationError, viewStateRowId } from '../src/services/generic-family-compat';
-import { advanceFlightDeckPgResourceActivity, moveFlightDeckPgDoc, moveFlightDeckPgTask, resolveFlightDeckPgResourceActivity } from '../src/services/flightdeck-pg-api';
+import { createFlightDeckPgFile, replaceFlightDeckPgFileContent, advanceFlightDeckPgResourceActivity, moveFlightDeckPgDoc, moveFlightDeckPgTask, resolveFlightDeckPgResourceActivity } from '../src/services/flightdeck-pg-api';
 import { readFlightDeckRecordPage } from '../src/services/flightdeck-record-delta';
 import { getCounts, sweepRecipient } from '../src/services/notification-inbox';
 import { markGenericViewed, readGenericViewedVersion, resolveGenericFamilyAuthority, relocateGenericViewStates } from '../src/services/generic-family-compat';
@@ -725,6 +725,70 @@ describe.skipIf(!url)('resource_view_state compatibility gate (typed API over Ap
       expect(await activate(guard, { expectedImportedRows: count })).toMatchObject({ already_active: false });
       expect((await inboxPut(guard, 'alice', 'task', t.id, { expected_inbox_version: 0, unread: true })).status).toBe(503);
       expect(await stateFor(guard, 'alice', t.id)).toMatchObject({ inbox_version: 0, inbox_unread_activity_version: null, inbox_dismissed: false });
+    });
+  });
+
+  describe('canonical inbox manifest upgrade and files', () => {
+    const upgraded = JSON.parse(readFileSync(new URL('./fixtures/ambulando-app-data.release.v5.3.json', import.meta.url), 'utf8'));
+    const put = (ws: Ws, who: string, type: string, id: string, body: unknown) => http(`${base(ws)}/resource-view-states/${type}/${id}/inbox`, 'PUT', body, who);
+    test('approved additive evolution preserves watermarks, owners, row IDs and the original authority pin', async () => {
+      const before = await genericRows(win);
+      const pin = await sql`SELECT * FROM flightdeck_pg_family_authority WHERE workspace_id=${win.id}`;
+      expect(digest(upgraded.manifest)).toBe(upgraded.checksum);
+      expect(await stage(ctx(win, 'owner'), { expected_manifest_version: 1, manifest: upgraded.manifest })).toMatchObject({ approved: false });
+      expect(await approve(ctx(win, 'owner'), { manifest_version: 2 })).toMatchObject({ approved: true });
+      const after = await genericRows(win);
+      expect(after.map(r => [r.id,r.created_by_actor_id,r.viewed_activity_version,r.row_version])).toEqual(before.map(r => [r.id,r.created_by_actor_id,r.viewed_activity_version,r.row_version]));
+      expect(await sql`SELECT * FROM flightdeck_pg_family_authority WHERE workspace_id=${win.id}`).toEqual(pin);
+      expect((await resolveGenericFamilyAuthority(sql as never, win.id))!.manifestVersion).toBe(2);
+    });
+    test('generic inbox is actor isolated, CAS guarded, recoverable and clears explicit unread without lowering viewed', async () => {
+      const t = await createTask(win, 'bob', 'Canonical inbox');
+      await mark(win, 'alice', 'task', t.id, 1);
+      const typed = JSON.stringify(await typedRows(win));
+      const dismissed = await put(win, 'alice', 'task', t.id, { expected_inbox_version: 0, dismissed_activity_version: 1 });
+      expect(dismissed.status).toBe(200);
+      expect(dismissed.body.state).toMatchObject({ inbox_version: 1, inbox_dismissed: true });
+      expect((await stateFor(win, 'bob', t.id)).inbox_dismissed).toBe(false);
+      expect((await put(win, 'alice', 'task', t.id, { expected_inbox_version: 0, unread: true })).status).toBe(409);
+      expect((await put(win, 'alice', 'task', t.id, { expected_inbox_version: 1, dismissed_activity_version: 999 })).status).toBe(409);
+      const restored = await put(win, 'alice', 'task', t.id, { expected_inbox_version: 1, dismissed_activity_version: null });
+      expect(restored.body.state).toMatchObject({ inbox_version: 2, inbox_dismissed: false });
+      const unread = await put(win, 'alice', 'task', t.id, { expected_inbox_version: 2, unread: true });
+      expect(unread.body.state).toMatchObject({ inbox_version: 3, inbox_unread: true, viewed_activity_version: 1 });
+      const viewed = await mark(win, 'alice', 'task', t.id, 1);
+      expect(viewed.body.state).toMatchObject({ inbox_version: 4, inbox_unread: false, viewed_activity_version: 1 });
+      expect((await stateFor(win, 'alice', t.id)).inbox_unread).toBe(false);
+      expect(JSON.stringify(await typedRows(win))).toBe(typed);
+      await put(win, 'alice', 'task', t.id, { expected_inbox_version: 4, dismissed_activity_version: 1 });
+      await comment(win, 'bob', t.id);
+      expect(await stateFor(win, 'alice', t.id)).toMatchObject({ inbox_dismissed: false, activity_version: 2 });
+      expect((await put(win, 'outsider', 'task', t.id, { expected_inbox_version: 0, unread: true })).status).toBe(403);
+      const [event] = await sql`SELECT payload FROM flightdeck_pg_outbox_events WHERE workspace_id=${win.id} AND event_type='flightdeck_pg.resource_view_state.updated' AND payload->>'resource_id'=${t.id} AND payload->>'viewer_actor_id'=${actors.alice.id} ORDER BY created_at DESC LIMIT 1`;
+      expect(event!.payload).toMatchObject({ viewer_actor_id: actors.alice.id, inbox_dismissed_activity_version: 1 });
+    });
+    for (const mode of ['typed', 'generic']) test(`${mode} file uses existing revisions, ACL, restore and resurfacing`, async () => {
+      const ws = mode === 'typed' ? home : win;
+      const [storage] = await sql`INSERT INTO v4_storage_objects(owner_npub,created_by_npub,file_name,content_type,storage_path) VALUES(${npub('owner')},${npub('owner')},'inbox.txt','text/plain',${randomUUID()}) RETURNING id`;
+      const file = await sql.begin(async tx => createFlightDeckPgFile({ workspaceId: ws.id, channel: { id: ws.channel, scope_id: ws.scope } as any, storageObjectId: storage!.id, actorId: actors.bob.id }, tx as never));
+      // channel.read is sufficient, as on canonical File reads.
+      const before = await stateFor(ws, 'alice', file.id);
+      expect(before).toMatchObject({ resource_type: 'file', activity_version: 1 });
+      const dismissed = await put(ws, 'alice', 'file', file.id, { expected_inbox_version: 0, dismissed_activity_version: 1 });
+      expect(dismissed.status).toBe(200);
+      expect(dismissed.body.state.inbox_dismissed).toBe(true);
+      const unread = await put(ws, 'alice', 'file', file.id, { expected_inbox_version: 1, unread: true });
+      expect(unread.body.state).toMatchObject({ inbox_dismissed: false, inbox_unread: true });
+      await put(ws, 'alice', 'file', file.id, { expected_inbox_version: 2, dismissed_activity_version: 1 });
+      await sql.begin(async tx => replaceFlightDeckPgFileContent({ workspaceId: ws.id, fileId: file.id, actorId: actors.bob.id, baseVersionId: file.current_version_id!, storageObjectId: storage!.id }, tx as never));
+      expect(await stateFor(ws, 'alice', file.id)).toMatchObject({ inbox_dismissed: false, activity_version: 2 });
+      expect((await put(ws, 'outsider', 'file', file.id, { expected_inbox_version: 0, unread: true })).status).toBe(403);
+      const bob = await stateFor(ws, 'bob', file.id);
+      expect(bob.inbox_dismissed).toBe(false);
+      await sql`UPDATE flightdeck_pg_permission_grants SET revoked_at=now() WHERE workspace_id=${ws.id} AND principal_actor_id=${actors.alice.id} AND resource_channel_id=${ws.channel} AND permission IN ('file.read','channel.read')`;
+      expect((await list(ws, 'alice')).body.states.some((r:any) => r.resource_id===file.id)).toBe(false);
+      expect((await put(ws, 'alice', 'file', file.id, { expected_inbox_version: 3, unread: true })).status).toBe(403);
+      await sql`UPDATE flightdeck_pg_permission_grants SET revoked_at=NULL WHERE workspace_id=${ws.id} AND principal_actor_id=${actors.alice.id} AND resource_channel_id=${ws.channel} AND permission IN ('file.read','channel.read')`;
     });
   });
 

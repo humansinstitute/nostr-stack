@@ -73,7 +73,7 @@ export function recordVisibility(workspaceId: string, actorId: string, viewer: {
         : ['task_comment','task_assignment'].includes(e.family) ? 'task' : e.family === 'doc_comment' ? 'document' : e.family === 'message' && r.thread_id ? 'thread' : null;
       const parentId = e.family === 'resource_view_state' ? r.resource_id : parentType === 'task' ? r.task_id : parentType === 'thread' ? r.thread_id : r.doc_id;
       if (parentType && e.operation !== 'delete') {
-        const table = { task: 'flightdeck_pg_tasks', document: 'flightdeck_pg_docs', thread: 'flightdeck_pg_threads' }[parentType as 'task'];
+        const table = { task: 'flightdeck_pg_tasks', document: 'flightdeck_pg_docs', thread: 'flightdeck_pg_threads', file: 'flightdeck_pg_files' }[parentType as 'task'];
         if (!table || !parentId) return false;
         const key = `parent:${parentType}:${parentId}`;
         if (!decisions.has(key)) {

@@ -1292,7 +1292,7 @@ function decodeFlightDeckPgResourceViewStateCursor(raw: string | null | undefine
   if (!raw) return { resourceType: 'thread', resourceId: '00000000-0000-0000-0000-000000000000' };
   try {
     const parsed = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as Record<string, unknown>;
-    if (parsed.version !== 1 || !['thread', 'task', 'document'].includes(String(parsed.resource_type)) || typeof parsed.resource_id !== 'string' || !isUuid(parsed.resource_id)) return null;
+    if (parsed.version !== 1 || !['thread', 'task', 'document', 'file'].includes(String(parsed.resource_type)) || typeof parsed.resource_id !== 'string' || !isUuid(parsed.resource_id)) return null;
     return { resourceType: parsed.resource_type as FlightDeckPgResourceViewStateType, resourceId: parsed.resource_id };
   } catch {
     return null;
@@ -13115,8 +13115,8 @@ flightDeckPgRouter.get('/workspaces/:workspaceId/resource-view-states', async (c
   if ('response' in result) return result.response;
   const { context, identity } = result;
   const resourceTypeRaw = c.req.query('resource_type')?.trim() || null;
-  if (resourceTypeRaw && !['thread', 'task', 'document'].includes(resourceTypeRaw)) {
-    return validationError(c, identity, [{ path: 'resource_type', code: 'invalid', message: 'resource_type must be thread, task, or document' }]);
+  if (resourceTypeRaw && !['thread', 'task', 'document', 'file'].includes(resourceTypeRaw)) {
+    return validationError(c, identity, [{ path: 'resource_type', code: 'invalid', message: 'resource_type must be thread, task, document, or file' }]);
   }
   const cursor = decodeFlightDeckPgResourceViewStateCursor(c.req.query('cursor'));
   if (!cursor) return validationError(c, identity, [{ path: 'cursor', code: 'invalid', message: 'cursor must be a valid resource view-state cursor' }]);
@@ -13147,12 +13147,12 @@ flightDeckPgRouter.put('/workspaces/:workspaceId/resource-view-states/:resourceT
   if ('response' in result) return result.response;
   const { context, identity } = result;
   const resourceType = c.req.param('resourceType') as FlightDeckPgResourceViewStateType;
-  if (!['thread', 'task', 'document'].includes(resourceType)) return jsonError(c, 404, 'resource_not_found', 'View-state resource not found', identity);
+  if (!['thread', 'task', 'document', 'file'].includes(resourceType)) return jsonError(c, 404, 'resource_not_found', 'View-state resource not found', identity);
   const resource = await resolveFlightDeckPgResourceActivity(context.workspace.id, resourceType, c.req.param('resourceId'));
   if (!resource) return jsonError(c, 404, 'resource_not_found', 'View-state resource not found', identity);
-  const permission = resourceType === 'thread' ? 'channel.read' : resourceType === 'task' ? 'task.read' : 'doc.read';
+  const permission = resourceType === 'thread' ? 'channel.read' : resourceType === 'task' ? 'task.read' : resourceType === 'file' ? 'file.read' : 'doc.read';
   const decision = await authorizeFlightDeckPgOperation({ actorNpub: auth.userNpub, appNpub: context.workspace.app_npub, workspaceId: context.workspace.id, permission, resource: { type: 'channel', channelId: resource.channel_id } });
-  if (!decision.allowed) return authorizationError(c, decision, identity, permission);
+  if (!decision.allowed && !(resourceType === 'file' && (await authorizeFlightDeckPgStorageRead({ actorNpub: auth.userNpub, appNpub: context.workspace.app_npub, workspaceId: context.workspace.id, entityType: 'file', channelId: resource.channel_id })).allowed)) return authorizationError(c, decision, identity, permission);
   if (resourceType === 'thread' && context.actor.kind !== 'human' && !(await isFlightDeckPgThreadParticipant({ workspaceId: context.workspace.id, threadId: resource.resource_id, actorId: context.actor.id, actorNpub: auth.userNpub }))) {
     return jsonError(c, 403, 'thread_participation_required', 'Bot must participate in the thread to update its view state', identity);
   }
@@ -13182,12 +13182,12 @@ flightDeckPgRouter.put('/workspaces/:workspaceId/resource-view-states/:resourceT
   if ('response' in result) return result.response;
   const { context, identity } = result;
   const resourceType = c.req.param('resourceType') as FlightDeckPgResourceViewStateType;
-  if (!['thread', 'task', 'document'].includes(resourceType)) return jsonError(c, 404, 'resource_not_found', 'View-state resource not found', identity);
+  if (!['thread', 'task', 'document', 'file'].includes(resourceType)) return jsonError(c, 404, 'resource_not_found', 'View-state resource not found', identity);
   const resource = await resolveFlightDeckPgResourceActivity(context.workspace.id, resourceType, c.req.param('resourceId'));
   if (!resource) return jsonError(c, 404, 'resource_not_found', 'View-state resource not found', identity);
-  const permission = resourceType === 'thread' ? 'channel.read' : resourceType === 'task' ? 'task.read' : 'doc.read';
+  const permission = resourceType === 'thread' ? 'channel.read' : resourceType === 'task' ? 'task.read' : resourceType === 'file' ? 'file.read' : 'doc.read';
   const decision = await authorizeFlightDeckPgOperation({ actorNpub: auth.userNpub, appNpub: context.workspace.app_npub, workspaceId: context.workspace.id, permission, resource: { type: 'channel', channelId: resource.channel_id } });
-  if (!decision.allowed) return authorizationError(c, decision, identity, permission);
+  if (!decision.allowed && !(resourceType === 'file' && (await authorizeFlightDeckPgStorageRead({ actorNpub: auth.userNpub, appNpub: context.workspace.app_npub, workspaceId: context.workspace.id, entityType: 'file', channelId: resource.channel_id })).allowed)) return authorizationError(c, decision, identity, permission);
   if (resourceType === 'thread' && context.actor.kind !== 'human' && !(await isFlightDeckPgThreadParticipant({ workspaceId: context.workspace.id, threadId: resource.resource_id, actorId: context.actor.id, actorNpub: auth.userNpub }))) {
     return jsonError(c, 403, 'thread_participation_required', 'Bot must participate in the thread to update its inbox state', identity);
   }
@@ -13241,12 +13241,12 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/resource-view-states/mark-view
     const value = item && typeof item === 'object' && !Array.isArray(item) ? item as Record<string, unknown> : {};
     const resourceType = String(value.resource_type || '') as FlightDeckPgResourceViewStateType;
     const resourceId = String(value.resource_id || '').trim();
-    if (!['thread', 'task', 'document'].includes(resourceType) || !resourceId) return validationError(c, identity, [{ path: `resources.${index}`, code: 'invalid', message: 'each resource needs resource_type and resource_id' }]);
+    if (!['thread', 'task', 'document', 'file'].includes(resourceType) || !resourceId) return validationError(c, identity, [{ path: `resources.${index}`, code: 'invalid', message: 'each resource needs resource_type and resource_id' }]);
     const resource = await resolveFlightDeckPgResourceActivity(context.workspace.id, resourceType, resourceId);
     if (!resource) return jsonError(c, 404, 'resource_not_found', 'A requested view-state resource was not found', identity, { index, resource_type: resourceType, resource_id: resourceId });
-    const permission = resourceType === 'thread' ? 'channel.read' : resourceType === 'task' ? 'task.read' : 'doc.read';
+    const permission = resourceType === 'thread' ? 'channel.read' : resourceType === 'task' ? 'task.read' : resourceType === 'file' ? 'file.read' : 'doc.read';
     const decision = await authorizeFlightDeckPgOperation({ actorNpub: auth.userNpub, appNpub: context.workspace.app_npub, workspaceId: context.workspace.id, permission, resource: { type: 'channel', channelId: resource.channel_id } });
-    if (!decision.allowed) return authorizationError(c, decision, identity, permission);
+    if (!decision.allowed && !(resourceType === 'file' && (await authorizeFlightDeckPgStorageRead({ actorNpub: auth.userNpub, appNpub: context.workspace.app_npub, workspaceId: context.workspace.id, entityType: 'file', channelId: resource.channel_id })).allowed)) return authorizationError(c, decision, identity, permission);
     if (resourceType === 'thread' && context.actor.kind !== 'human' && !(await isFlightDeckPgThreadParticipant({ workspaceId: context.workspace.id, threadId: resourceId, actorId: context.actor.id, actorNpub: auth.userNpub }))) return jsonError(c, 403, 'thread_participation_required', 'Bot must participate in every requested thread', identity);
     resources.push(resource);
   }

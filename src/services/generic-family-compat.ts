@@ -117,10 +117,10 @@ async function verifyAuthority(sql: Sql, workspaceId: string, family: GenericFam
 // ---------------------------------------------------------------------------------------------------------------
 // resource_view_state
 // ---------------------------------------------------------------------------------------------------------------
-export type ViewStateResource = { resource_type: 'thread' | 'task' | 'document'; resource_id: string; scope_id: string; channel_id: string };
+export type ViewStateResource = { resource_type: 'thread' | 'task' | 'document' | 'file'; resource_id: string; scope_id: string; channel_id: string };
 export type ViewStateRecord = {
   workspace_id: string; viewer_actor_id: string; resource_type: ViewStateResource['resource_type']; resource_id: string;
-  scope_id: string; channel_id: string; viewed_activity_version: number; row_version: number; created_at: Date; updated_at: Date;
+  scope_id: string; channel_id: string; viewed_activity_version: number; inbox_version?: number; inbox_dismissed_activity_version?: number | null; inbox_unread_activity_version?: number | null; row_version: number; created_at: Date; updated_at: Date;
 };
 
 /** Same derivation native clients use for the first row of a natural key, so an adapter row and a client row never differ in id. */
@@ -137,6 +137,8 @@ type GenericRow = Record<string, any>;
 const toRecord = (workspaceId: string, row: GenericRow): ViewStateRecord => ({
   workspace_id: workspaceId, viewer_actor_id: row.created_by_actor_id, resource_type: row.resource_type, resource_id: row.resource_id,
   scope_id: row.scope_id, channel_id: row.channel_id, viewed_activity_version: Number(row.viewed_activity_version),
+  inbox_version: Number(row.inbox_version ?? 0), inbox_dismissed_activity_version: row.inbox_dismissed_activity_version == null ? null : Number(row.inbox_dismissed_activity_version),
+  inbox_unread_activity_version: row.inbox_unread_activity_version == null ? null : Number(row.inbox_unread_activity_version),
   row_version: Number(row.row_version), created_at: new Date(row.created_at), updated_at: new Date(row.updated_at),
 });
 
@@ -145,8 +147,9 @@ export function genericViewStateSource(sql: Sql, authority: GenericFamilyAuthori
   return sql`(
     SELECT ${workspaceId}::uuid AS workspace_id, g.created_by_actor_id AS viewer_actor_id, g.resource_type, g.resource_id,
       g.viewed_activity_version, g.row_version::int AS row_version, g.created_at, g.updated_at,
-      -- Deck inbox state has no App Data column: it reads as absent here and is never taken from the inert typed row.
-      NULL::bigint AS inbox_dismissed_activity_version, NULL::bigint AS inbox_unread_activity_version, 0 AS inbox_version
+      ${(hasGenericInbox(authority) ? sql`g.inbox_dismissed_activity_version` : sql`NULL::bigint`)} AS inbox_dismissed_activity_version,
+      ${(hasGenericInbox(authority) ? sql`g.inbox_unread_activity_version` : sql`NULL::bigint`)} AS inbox_unread_activity_version,
+      ${(hasGenericInbox(authority) ? sql`g.inbox_version` : sql`0`)} AS inbox_version
     FROM ${sql(authority.qualified)} g
     WHERE g.workspace_id = ${workspaceId} AND g.created_by_actor_id = ${actorId} AND g.deleted_at IS NULL
   )`;
@@ -208,13 +211,15 @@ export async function markGenericViewed(
   await sql`SELECT pg_advisory_xact_lock(hashtextextended(${`generic-view-state:${ws}:${actorId}:${resource.resource_type}:${resource.resource_id}`}, 0))`;
   for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
     const current = await readRow(sql, authority, actorId, resource.resource_type, resource.resource_id);
-    if (current && Number(current.viewed_activity_version) >= viewedActivityVersion) return { state: toRecord(ws, current), changed: false };
+    const clearsOverride = current?.inbox_unread_activity_version != null && viewedActivityVersion >= Number(current.inbox_unread_activity_version);
+    if (current && Number(current.viewed_activity_version) >= viewedActivityVersion && !clearsOverride) return { state: toRecord(ws, current), changed: false };
     const now = new Date().toISOString();
     try {
       const row = await guarded(sql, (s) => {
         if (current) {
           return writeRow(s, authority, current.id, {
-            row_version: String(BigInt(current.row_version) + 1n), viewed_activity_version: String(viewedActivityVersion),
+            row_version: String(BigInt(current.row_version) + 1n), viewed_activity_version: String(Math.max(Number(current.viewed_activity_version), viewedActivityVersion)),
+            ...(clearsOverride ? { inbox_unread_activity_version: null, inbox_version: Number(current.inbox_version ?? 0) + 1 } : {}),
             scope_id: resource.scope_id, channel_id: resource.channel_id, updated_at: now, updated_by_actor_id: actorId, deleted_at: null,
           }, String(current.row_version), actorId);
         }
@@ -231,6 +236,56 @@ export async function markGenericViewed(
     } catch (error) {
       if (!lostRace(error)) throw mapPrivilege(error);
     }
+  }
+  throw new GenericFamilyUnavailableError('write_contention');
+}
+
+/** Additive app-owned manifest evolution; old watermarks remain readable before approval. */
+export function hasGenericInbox(authority: GenericFamilyAuthority): boolean {
+  const c = authority.definition.columns;
+  return c.inbox_version?.type === 'int' && c.inbox_version.default === 0
+    && c.inbox_dismissed_activity_version?.type === 'bigint' && c.inbox_dismissed_activity_version.nullable === true
+    && c.inbox_unread_activity_version?.type === 'bigint' && c.inbox_unread_activity_version.nullable === true;
+}
+
+/** Engine CAS, including insert races and native-client writes; never touches the inert typed store. */
+export async function mutateGenericInbox(sql: Sql, authority: GenericFamilyAuthority,
+  input: { actorId: string; resource: ViewStateResource & { activity_version: number }; expectedInboxVersion: number;
+    dismissedActivityVersion?: number | null; unread?: boolean; viewedActivityVersion?: number },
+): Promise<{ status: 'ok' | 'conflict'; state: ViewStateRecord; changed: boolean }> {
+  if (!hasGenericInbox(authority)) throw new GenericFamilyUnavailableError('inbox_manifest_upgrade_required');
+  const { resource, actorId } = input;
+  const ws = authority.workspaceId;
+  await sql`SELECT pg_advisory_xact_lock(hashtextextended(${`generic-view-state:${ws}:${actorId}:${resource.resource_type}:${resource.resource_id}`}, 0))`;
+  for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
+    const current = await readRow(sql, authority, actorId, resource.resource_type, resource.resource_id);
+    const now = new Date().toISOString();
+    const row: GenericRow = current ?? {
+      id: viewStateRowId(resource.resource_type, resource.resource_id), workspace_id: ws, container_id: null, row_version: '0',
+      created_at: now, created_by_actor_id: actorId, updated_at: now, updated_by_actor_id: actorId, deleted_at: null,
+      resource_type: resource.resource_type, resource_id: resource.resource_id, scope_id: resource.scope_id, channel_id: resource.channel_id,
+      viewed_activity_version: '0', inbox_version: 0, inbox_dismissed_activity_version: null, inbox_unread_activity_version: null,
+    };
+    if (Number(row.inbox_version ?? 0) !== input.expectedInboxVersion) return { status: 'conflict', state: toRecord(ws, row), changed: false };
+    const state = toRecord(ws, row);
+    let viewed = state.viewed_activity_version, dismissed = state.inbox_dismissed_activity_version ?? null, unread = state.inbox_unread_activity_version ?? null;
+    if (input.dismissedActivityVersion !== undefined) dismissed = input.dismissedActivityVersion === null ? null : Math.max(dismissed ?? 0, input.dismissedActivityVersion);
+    if (input.unread === true) { unread = Number(resource.activity_version); dismissed = null; }
+    if (input.unread === false) {
+      viewed = Math.max(viewed, input.viewedActivityVersion!);
+      if (unread !== null && input.viewedActivityVersion! >= unread) unread = null;
+    }
+    if (viewed === state.viewed_activity_version && dismissed === state.inbox_dismissed_activity_version && unread === state.inbox_unread_activity_version)
+      return { status: 'ok', state, changed: false };
+    const data = { ...row, row_version: String(BigInt(row.row_version) + 1n), scope_id: resource.scope_id, channel_id: resource.channel_id,
+      viewed_activity_version: String(viewed), inbox_dismissed_activity_version: dismissed === null ? null : String(dismissed),
+      inbox_unread_activity_version: unread === null ? null : String(unread), inbox_version: input.expectedInboxVersion + 1,
+      updated_at: now, updated_by_actor_id: actorId };
+    remainingColumns(authority.definition, data);
+    try {
+      const written = await guarded(sql, (s) => writeRow(s, authority, row.id, data, String(row.row_version), actorId));
+      return { status: 'ok', state: toRecord(ws, written), changed: true };
+    } catch (error) { if (!lostRace(error)) throw mapPrivilege(error); }
   }
   throw new GenericFamilyUnavailableError('write_contention');
 }

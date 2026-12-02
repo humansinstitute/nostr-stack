@@ -7,6 +7,7 @@ import { inboxApiEnabled } from './notification-core';
 import {
   baselineGenericViewStates,
   GenericFamilyUnavailableError,
+  mutateGenericInbox,
   genericViewStateSource,
   mapPrivilege,
   markGenericViewed,
@@ -8418,6 +8419,13 @@ function visibleResourceViewStateBaselineSelect(
             AND ((pg.principal_type = 'actor' AND pg.principal_actor_id = ${input.actorId})
               OR (pg.principal_type = 'group' AND pg.principal_group_id IN ${sql(groupIds)}))
         )
+      UNION ALL
+      SELECT 'file', f.id, f.scope_id, f.channel_id, flightdeck_pg_file_activity_version(f.workspace_id,f.id)
+      FROM flightdeck_pg_files f
+      WHERE f.workspace_id = ${input.workspaceId} AND f.deleted_at IS NULL AND f.archived_at IS NULL
+        AND EXISTS (SELECT 1 FROM flightdeck_pg_permission_grants pg WHERE pg.workspace_id=f.workspace_id
+          AND pg.resource_type='channel' AND pg.resource_channel_id=f.channel_id AND pg.permission IN ('file.read','channel.read') AND pg.revoked_at IS NULL
+          AND ((pg.principal_type='actor' AND pg.principal_actor_id=${input.actorId}) OR (pg.principal_type='group' AND pg.principal_group_id IN ${sql(groupIds)})))
     ) visible
   `;
 }
@@ -8438,7 +8446,7 @@ async function insertVisibleFlightDeckPgResourceViewStateBaseline(
   if (authority) {
     // The rollout marker stays here; the watermarks themselves are App Data rows.
     const visible = await sql<Array<ViewStateResource & { activity_version: string }>>`${visibleResourceViewStateBaselineSelect(input, sql)}`;
-    await baselineGenericViewStates(sql, authority, { actorId: input.actorId, resources: visible });
+    await baselineGenericViewStates(sql, authority, { actorId: input.actorId, resources: visible.filter(r => authority.definition.columns.resource_type.enum?.includes(r.resource_type)) });
     return true;
   }
   await sql`
@@ -8488,6 +8496,12 @@ export async function listVisibleFlightDeckPgResourceViewStates(
           FROM flightdeck_pg_docs d
         WHERE d.workspace_id=${input.workspaceId} AND d.deleted_at IS NULL AND d.archived_at IS NULL
           AND EXISTS (SELECT 1 FROM flightdeck_pg_permission_grants pg WHERE pg.workspace_id=d.workspace_id AND pg.resource_channel_id=d.channel_id AND pg.resource_type='channel' AND pg.permission IN ('doc.read','channel.read') AND pg.revoked_at IS NULL AND ((pg.principal_type='actor' AND pg.principal_actor_id=${input.actorId}) OR (pg.principal_type='group' AND pg.principal_group_id IN ${client(groupIds)})))
+        UNION ALL
+        SELECT 'file', f.id, f.scope_id, f.channel_id, flightdeck_pg_file_activity_version(f.workspace_id,f.id), f.created_at, f.updated_at,
+          flightdeck_pg_file_activity_version(f.workspace_id,f.id) AS attention_activity_version
+        FROM flightdeck_pg_files f WHERE f.workspace_id=${input.workspaceId} AND f.deleted_at IS NULL AND f.archived_at IS NULL
+          AND ${!authority || authority.definition.columns.resource_type.enum?.includes('file') === true}
+          AND EXISTS (SELECT 1 FROM flightdeck_pg_permission_grants pg WHERE pg.workspace_id=f.workspace_id AND pg.resource_channel_id=f.channel_id AND pg.resource_type='channel' AND pg.permission IN ('file.read','channel.read') AND pg.revoked_at IS NULL AND ((pg.principal_type='actor' AND pg.principal_actor_id=${input.actorId}) OR (pg.principal_type='group' AND pg.principal_group_id IN ${client(groupIds)})))
       )
       SELECT
         ${input.workspaceId}::uuid AS workspace_id,
@@ -8528,6 +8542,10 @@ export async function resolveFlightDeckPgResourceActivity(
   resourceId: string,
   sql: DbClient = getDb(),
 ): Promise<FlightDeckPgResourceActivityRow | null> {
+  if (resourceType === 'file') {
+    const [file] = await sql<FlightDeckPgResourceActivityRow[]>`SELECT 'file'::text AS resource_type,id AS resource_id,scope_id,channel_id,flightdeck_pg_file_activity_version(workspace_id,id) AS activity_version FROM flightdeck_pg_files WHERE workspace_id=${workspaceId} AND id=${resourceId} AND deleted_at IS NULL AND archived_at IS NULL`;
+    return file ?? null;
+  }
   const rows = resourceType === 'thread'
     ? await sql<FlightDeckPgResourceActivityRow[]>`SELECT 'thread'::text AS resource_type, id AS resource_id, scope_id, channel_id, activity_version FROM flightdeck_pg_threads WHERE workspace_id=${workspaceId} AND id=${resourceId} AND deleted_at IS NULL AND archived_at IS NULL`
     : resourceType === 'task'
@@ -8631,18 +8649,15 @@ export type FlightDeckPgInboxMutationResult =
  * Atomic actor-private inbox write guarded by the inbox_version CAS token. The viewer-owned typed row is the only
  * thing touched, and the monotonic viewed cursor is never lowered.
  *
- * Inbox state lives only on the typed row. When App Data owns resource_view_state in the workspace the typed row is
- * inert history and the App Data manifest declares no inbox column, so the write is refused (neutral 503) rather than
- * creating a second writable store.
+ * Under App Data authority the compatibility adapter writes the same canonical actor-owned row through engine CAS.
+ * An old manifest must be explicitly upgraded; no typed fallback is permitted.
  */
 export async function mutateFlightDeckPgResourceInbox(
   input: FlightDeckPgInboxMutationInput,
   sql: DbClient = getDb(),
 ): Promise<FlightDeckPgInboxMutationResult> {
   const run = async (client: DbClient): Promise<FlightDeckPgInboxMutationResult> => {
-    if (await resolveGenericFamilyAuthority(client, input.workspaceId, 'resource_view_state')) {
-      throw new GenericFamilyUnavailableError('inbox_state_not_in_app_data');
-    }
+    const authority = await resolveGenericFamilyAuthority(client, input.workspaceId, 'resource_view_state');
     // Re-resolve inside the transaction so versions are validated against current state.
     const resource = await resolveFlightDeckPgResourceActivity(input.workspaceId, input.resourceType, input.resourceId, client);
     if (!resource) return { status: 'not_found' };
@@ -8663,6 +8678,17 @@ export async function mutateFlightDeckPgResourceInbox(
       scope_id: resource.scope_id, channel_id: resource.channel_id, viewed_activity_version: 0, inbox_dismissed_activity_version: null,
       inbox_unread_activity_version: null, inbox_version: 0, row_version: 0, created_at: new Date(0), updated_at: new Date(0),
     });
+    if (authority) {
+      for (const version of [input.dismissedActivityVersion, input.viewedActivityVersion]) {
+        if (typeof version === 'number' && version > activityVersion) return { status: 'activity_version_ahead', activityVersion };
+      }
+      const result = await mutateGenericInbox(client, authority, { ...input, resource: { ...resource, activity_version: activityVersion } });
+      const state = await withProjection(result.state);
+      if (result.status === 'conflict') return { status: 'conflict', state };
+      if (result.changed) await notifySubjectViewed(client, result.state);
+      const outbox = result.changed ? await createFlightDeckPgResourceViewStateOutboxEvent({ workspaceId: input.workspaceId, actorId: input.actorId, state: result.state, activityVersion, projection: state }, client) : null;
+      return { status: 'ok', state, changed: result.changed, outbox };
+    }
     let [row] = await lock();
     if (Number(row?.inbox_version ?? 0) !== input.expectedInboxVersion) return { status: 'conflict', state: await withProjection(row ?? absent()) };
     for (const version of [input.dismissedActivityVersion, input.viewedActivityVersion]) {

@@ -1666,7 +1666,7 @@ CREATE TABLE IF NOT EXISTS flightdeck_pg_resource_view_states (
   CONSTRAINT flightdeck_pg_resource_view_states_channel_fkey
     FOREIGN KEY (workspace_id, scope_id, channel_id)
     REFERENCES flightdeck_pg_channels(workspace_id, scope_id, id) ON DELETE CASCADE,
-  CHECK (resource_type IN ('thread', 'task', 'document')),
+  CHECK (resource_type IN ('thread', 'task', 'document', 'file')),
   CHECK (viewed_activity_version >= 0),
   CHECK (row_version >= 1)
 );
@@ -4055,6 +4055,19 @@ END $$;
 -- end_context_tree_sync_v1
 
 -- personal_attention_v1
+ALTER TABLE flightdeck_pg_resource_view_states DROP CONSTRAINT IF EXISTS flightdeck_pg_resource_view_states_resource_type_check;
+ALTER TABLE flightdeck_pg_resource_view_states ADD CONSTRAINT flightdeck_pg_resource_view_states_resource_type_check CHECK(resource_type IN ('thread','task','document','file'));
+CREATE OR REPLACE FUNCTION flightdeck_pg_file_activity_version(w UUID, target UUID) RETURNS BIGINT LANGUAGE plpgsql STABLE AS $$
+DECLARE version BIGINT; comments BIGINT := 0;
+BEGIN
+ SELECT row_version INTO version FROM flightdeck_pg_files WHERE workspace_id=w AND id=target AND deleted_at IS NULL AND archived_at IS NULL;
+ IF version IS NULL THEN RETURN 0; END IF;
+ IF to_regclass('flightdeck_pg_file_comments') IS NOT NULL THEN
+   SELECT COALESCE(sum(row_version),0) INTO comments FROM flightdeck_pg_file_comments WHERE workspace_id=w AND file_id=target;
+ END IF;
+ RETURN version + comments;
+END $$;
+
 ALTER TABLE flightdeck_pg_tasks ADD COLUMN IF NOT EXISTS attention JSONB;
 ALTER TABLE flightdeck_pg_docs ADD COLUMN IF NOT EXISTS attention JSONB;
 
@@ -4166,6 +4179,8 @@ CREATE TRIGGER fd_doc_initial_attention BEFORE INSERT ON flightdeck_pg_docs FOR 
 CREATE OR REPLACE FUNCTION flightdeck_pg_attention_version(w UUID, kind TEXT, target UUID, viewer UUID)
 RETURNS BIGINT LANGUAGE sql STABLE AS $$
   SELECT COALESCE(MAX(version),0) FROM (
+    SELECT flightdeck_pg_file_activity_version(w,target) AS version WHERE kind='file'
+    UNION ALL
     SELECT t.activity_version AS version FROM flightdeck_pg_threads t
       WHERE kind='thread' AND t.workspace_id=w AND t.id=target AND t.deleted_at IS NULL AND t.archived_at IS NULL
     UNION ALL
@@ -4194,7 +4209,9 @@ ALTER TABLE flightdeck_pg_resource_view_states ADD COLUMN IF NOT EXISTS attentio
 ALTER TABLE flightdeck_pg_resource_view_states ADD COLUMN IF NOT EXISTS attention_unread BOOLEAN NOT NULL DEFAULT false;
 CREATE OR REPLACE FUNCTION flightdeck_pg_project_view_attention() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
-  IF NEW.resource_type='thread' THEN
+  IF NEW.resource_type='file' THEN
+    NEW.activity_version:=flightdeck_pg_file_activity_version(NEW.workspace_id,NEW.resource_id);
+  ELSIF NEW.resource_type='thread' THEN
     SELECT activity_version INTO NEW.activity_version FROM flightdeck_pg_threads WHERE workspace_id=NEW.workspace_id AND id=NEW.resource_id;
   ELSIF NEW.resource_type='task' THEN
     SELECT activity_version INTO NEW.activity_version FROM flightdeck_pg_tasks WHERE workspace_id=NEW.workspace_id AND id=NEW.resource_id;

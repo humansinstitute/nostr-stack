@@ -1259,7 +1259,7 @@ export interface FlightDeckPgDocRecoveryVersion {
   updated_at: Date;
 }
 
-export type FlightDeckPgResourceViewStateType = 'thread' | 'task' | 'document';
+export type FlightDeckPgResourceViewStateType = 'thread' | 'task' | 'document' | 'file';
 
 export interface FlightDeckPgResourceViewState {
   /** Exact direct-human mention position, independent of ordinary activity and assignment attention. */
