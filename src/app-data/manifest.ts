@@ -9,7 +9,7 @@ export function fields(value: any, keys: string[]) {
 }
 export type Column = {type:'uuid'|'text'|'int'|'bigint'|'bool'|'timestamptz'|'json';nullable?:boolean;default?:any;max_len?:number;enum?:string[];max_bytes?:number;schema?:any;immutable?:boolean;monotonic?:'increase'|'decrease';transitions?:Record<string,string[]>;initial?:string[];server?:'now'|'counter'};
 export type Table = {profile:'MR'|'IH';key_scope?:'global'|'actor';columns:Record<string,Column>;indexes:string[][];unique?:string[][];foreign_keys?:{columns:string[];table:string;references:string[];on_delete:'restrict'}[];policy:{mode:'owner_only'|'container'|'owner_or_grant';owner_column?:string;delegation?:string;grants?:{table:string;grantee_column:string;read_column?:string;write_column?:string};read?:string;insert?:string;update_own?:string;update_any?:string;delete_own?:string;delete_any?:string}};
-export type Manifest = {version:number;app_slug:string;verbs:Record<string,string>;tables:Record<string,Table>};
+export type Manifest = {legacy_read_version?:number;version:number;app_slug:string;verbs:Record<string,string>;tables:Record<string,Table>};
 /** Existing channel-anchored registered permissions an app verb may alias, by class. Grant-management
  * (channel.manage/grant/grants.*) and every workspace/scope-anchored permission are deliberately absent. */
 export const readAliases=['channel.read','task.read','doc.read','file.read','audio_note.read'];
@@ -26,7 +26,8 @@ function schema(s:any, depth=0) {
   try {new Ajv({strict:true}).compile(s);} catch {fail('bad_json_schema');}
 }
 export function validateManifest(m:any): asserts m is Manifest {
-  fields(m,['version','app_slug','verbs','tables']);
+  fields(m,['version','app_slug','verbs','tables','legacy_read_version']);
+  if(m.legacy_read_version !== undefined && (!Number.isSafeInteger(m.legacy_read_version) || m.legacy_read_version < 1 || m.legacy_read_version >= m.version)) fail('bad_read_profile');
   if(!Number.isSafeInteger(m.version)||m.version<1||!/^[a-z][a-z0-9_]{0,31}$/.test(m.app_slug)) fail('bad_manifest');
   fields(m.verbs,Object.keys(m.verbs??{}));
   if(Object.keys(m.verbs).length>64) fail('too_many_verbs');
@@ -133,4 +134,11 @@ export function checks(c:string,d:Column) {
   if(d.type==='json') parts.push(`octet_length(${q}::text)<=${d.max_bytes}`);
   if(c==='id'&&d.type==='text') parts.push(`${q} ~ '^[A-Za-z0-9._:-]{1,128}$'`);
   return parts.length?`CHECK (${parts.join(' AND ')})`:'';
+}
+
+/** A compatibility profile permits only new columns/tables, never reinterpretation of an old field or policy. */
+export function verifyReadProfile(old: Manifest, current: Manifest) {
+  additive(old, current);
+  for (const [name, t] of Object.entries(old.tables)) for (const [column, definition] of Object.entries(t.columns))
+    if (digest(definition) !== digest(current.tables[name].columns[column])) fail('unsafe_read_profile',409);
 }

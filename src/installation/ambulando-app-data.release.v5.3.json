@@ -7,7 +7,7 @@
   },
   "kind": "release",
   "manifest_version": 2,
-  "checksum": "1e9573d3adceae30687be06bccba850300b9bb241078cb1c2a680413b15d5040",
+  "checksum": "a1372dc90a9ed00d504ca2f10c523891851beab08f3e412bf9bdfad08464c2bf",
   "families": [
     {
       "family": "resource_view_state",
@@ -38,7 +38,66 @@
             "enum": [
               "thread",
               "task",
-              "document",
+              "document"
+            ],
+            "immutable": true
+          },
+          "resource_id": {
+            "type": "uuid",
+            "immutable": true
+          },
+          "scope_id": {
+            "type": "uuid"
+          },
+          "channel_id": {
+            "type": "uuid"
+          },
+          "viewed_activity_version": {
+            "type": "bigint",
+            "default": "0",
+            "monotonic": "increase"
+          },
+          "inbox_version": {
+            "type": "int",
+            "default": 0
+          },
+          "inbox_dismissed_activity_version": {
+            "type": "bigint",
+            "nullable": true
+          },
+          "inbox_unread_activity_version": {
+            "type": "bigint",
+            "nullable": true
+          }
+        },
+        "indexes": [
+          [
+            "resource_type",
+            "resource_id"
+          ]
+        ],
+        "policy": {
+          "mode": "owner_only"
+        },
+        "unique": [
+          [
+            "created_by_actor_id",
+            "resource_type",
+            "resource_id"
+          ]
+        ]
+      },
+      "file_resource_view_states": {
+        "profile": "MR",
+        "key_scope": "actor",
+        "columns": {
+          "id": {
+            "type": "uuid"
+          },
+          "resource_type": {
+            "type": "text",
+            "max_len": 16,
+            "enum": [
               "file"
             ],
             "immutable": true
@@ -88,6 +147,7 @@
           ]
         ]
       }
-    }
+    },
+    "legacy_read_version": 1
   }
 }

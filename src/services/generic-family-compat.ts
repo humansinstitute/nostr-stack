@@ -31,6 +31,7 @@ export interface GenericFamilyAuthority {
   manifestVersion: number;
   /** Table definition from the latest approved manifest. */
   definition: Table;
+  fileAuthority?: GenericFamilyAuthority;
 }
 
 export class GenericFamilyUnavailableError extends Error {
@@ -107,11 +108,30 @@ async function verifyAuthority(sql: Sql, workspaceId: string, family: GenericFam
   } catch {
     throw new GenericFamilyUnavailableError('binding_guard');
   }
-  return {
+  const authority: GenericFamilyAuthority = {
     family, workspaceId, appNpub: record.app_npub, logicalTable: record.logical_table,
     schema: binding.schema_name, table: binding.physical_table, qualified: (ident(binding.schema_name), ident(binding.physical_table), `${binding.schema_name}.${binding.physical_table}`),
     manifestVersion: Number(latest!.version), definition: definition!,
   };
+  const files = latest?.manifest.tables.file_resource_view_states;
+  if (files) {
+    const problem = spec.problem({ ...files, columns: { ...files.columns, resource_type: { ...files.columns.resource_type, enum: ['thread','task','document'] } } });
+    if (problem || files.columns.resource_type.enum?.join(',') !== 'file') throw new GenericFamilyUnavailableError('file_partition_schema');
+    const [b] = await sql<{ schema_name:string;physical_table:string;state:string;key_scope:string;profile:string }[]>`SELECT schema_name,physical_table,state,key_scope,profile FROM nstack_app.bindings WHERE workspace_id=${workspaceId} AND app_npub=${record.app_npub} AND logical_table='file_resource_view_states'`;
+    if (!b || b.state !== 'active' || b.key_scope !== 'actor' || b.profile !== 'MR') throw new GenericFamilyUnavailableError('file_partition_binding');
+    try { await verifyBinding(sql as never,{workspace:workspaceId,app:record.app_npub,actor:''},null,'file_resource_view_states'); }
+    catch { throw new GenericFamilyUnavailableError('file_partition_guard'); }
+    authority.fileAuthority = { ...authority, logicalTable:'file_resource_view_states', schema:b.schema_name,table:b.physical_table,
+      qualified:(ident(b.schema_name),ident(b.physical_table),`${b.schema_name}.${b.physical_table}`),definition:files };
+    if (!hasGenericInbox(authority.fileAuthority)) throw new GenericFamilyUnavailableError('file_partition_inbox');
+  }
+  return authority;
+}
+
+function authorityForType(authority:GenericFamilyAuthority,resourceType:string) {
+  if(resourceType !== 'file' || authority.logicalTable === 'file_resource_view_states')return authority;
+  if(!authority.fileAuthority)throw new GenericFamilyUnavailableError('file_manifest_upgrade_required');
+  return authority.fileAuthority;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -144,6 +164,7 @@ const toRecord = (workspaceId: string, row: GenericRow): ViewStateRecord => ({
 
 /** The viewer's rows shaped like the typed table, for the LEFT JOIN in the typed list. */
 export function genericViewStateSource(sql: Sql, authority: GenericFamilyAuthority, workspaceId: string, actorId: string) {
+  if(authority.fileAuthority) return sql`(${genericViewStateSource(sql,{...authority,fileAuthority:undefined},workspaceId,actorId)} UNION ALL ${genericViewStateSource(sql,authority.fileAuthority,workspaceId,actorId)})`;
   return sql`(
     SELECT ${workspaceId}::uuid AS workspace_id, g.created_by_actor_id AS viewer_actor_id, g.resource_type, g.resource_id,
       g.viewed_activity_version, g.row_version::int AS row_version, g.created_at, g.updated_at,
@@ -156,6 +177,7 @@ export function genericViewStateSource(sql: Sql, authority: GenericFamilyAuthori
 }
 
 async function readRow(sql: Sql, authority: GenericFamilyAuthority, actorId: string, resourceType: string, resourceId: string): Promise<GenericRow | undefined> {
+  authority=authorityForType(authority,resourceType);
   try {
     const [result] = await sql<{ row: GenericRow }[]>`SELECT to_jsonb(g) AS row FROM ${sql(authority.qualified)} g WHERE workspace_id = ${authority.workspaceId} AND created_by_actor_id = ${actorId}
       AND resource_type = ${resourceType} AND resource_id = ${resourceId} AND deleted_at IS NULL`;
@@ -207,6 +229,7 @@ export async function markGenericViewed(
   input: { actorId: string; resource: ViewStateResource; viewedActivityVersion: number },
 ): Promise<{ state: ViewStateRecord; changed: boolean }> {
   const { actorId, resource, viewedActivityVersion } = input;
+  authority=authorityForType(authority,resource.resource_type);
   const ws = authority.workspaceId;
   await sql`SELECT pg_advisory_xact_lock(hashtextextended(${`generic-view-state:${ws}:${actorId}:${resource.resource_type}:${resource.resource_id}`}, 0))`;
   for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
@@ -253,6 +276,7 @@ export async function mutateGenericInbox(sql: Sql, authority: GenericFamilyAutho
   input: { actorId: string; resource: ViewStateResource & { activity_version: number }; expectedInboxVersion: number;
     dismissedActivityVersion?: number | null; unread?: boolean; viewedActivityVersion?: number },
 ): Promise<{ status: 'ok' | 'conflict'; state: ViewStateRecord; changed: boolean }> {
+  authority=authorityForType(authority,input.resource.resource_type);
   if (!hasGenericInbox(authority)) throw new GenericFamilyUnavailableError('inbox_manifest_upgrade_required');
   const { resource, actorId } = input;
   const ws = authority.workspaceId;
@@ -296,7 +320,8 @@ export async function baselineGenericViewStates(
   input: { actorId: string; resources: Array<ViewStateResource & { activity_version: number | string }> },
 ): Promise<number> {
   try {
-    return await baselineRows(sql, authority, input);
+    const regular=input.resources.filter(r=>r.resource_type!=='file'),files=input.resources.filter(r=>r.resource_type==='file');
+    return await baselineRows(sql, authority, {...input,resources:regular}) + (files.length && authority.fileAuthority ? await baselineRows(sql,authority.fileAuthority,{...input,resources:files}):0);
   } catch (error) {
     throw mapPrivilege(error);
   }
@@ -336,8 +361,9 @@ async function baselineRows(
 export async function relocateGenericViewStates(
   sql: Sql, input: { workspaceId: string; actorId: string; resourceType: ViewStateResource['resource_type']; resourceId: string; scopeId: string; channelId: string },
 ): Promise<number> {
-  const authority = await resolveGenericFamilyAuthority(sql, input.workspaceId);
+  let authority = await resolveGenericFamilyAuthority(sql, input.workspaceId);
   if (!authority) return 0;
+  authority=authorityForType(authority,input.resourceType);
   const rows = await sql<{ id: string; created_by_actor_id: string }[]>`
     SELECT id, created_by_actor_id FROM ${sql(authority.qualified)}
     WHERE workspace_id = ${input.workspaceId} AND resource_type = ${input.resourceType} AND resource_id = ${input.resourceId} AND deleted_at IS NULL

@@ -77,7 +77,7 @@ export function recordVisibility(workspaceId: string, actorId: string, viewer: {
         if (!table || !parentId) return false;
         const key = `parent:${parentType}:${parentId}`;
         if (!decisions.has(key)) {
-          const [parent] = await sql`SELECT 1 FROM ${sql(table)} WHERE workspace_id=${workspaceId} AND id=${parentId} AND deleted_at IS NULL`;
+          const [parent] = await sql`SELECT 1 FROM ${sql(table)} WHERE workspace_id=${workspaceId} AND id=${parentId} AND deleted_at IS NULL ${parentType === 'file' ? sql`AND archived_at IS NULL` : sql``}`;
           decisions.set(key, !!parent);
         }
         if (!decisions.get(key)) return false;

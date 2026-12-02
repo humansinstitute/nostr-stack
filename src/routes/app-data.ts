@@ -16,7 +16,9 @@ appDataRouter.all('/:workspaceId/apps/:appNpub/*',async c=>{
   }catch{return c.json({code:'invalid_auth'},401);}
  }
  const auth=await requireNip98AuthResolved(c);if(auth instanceof Response)return auth;
- const ctx={workspace:c.req.param('workspaceId'),app:c.req.param('appNpub'),actor:auth.signerNpub};
+ const requested=c.req.header('x-nstack-app-data-manifest-version');
+ if(requested!==undefined&&!/^[1-9][0-9]{0,8}$/.test(requested))return c.json({code:'unsupported_read_profile'},400);
+ const ctx={readVersion:requested===undefined?0:Number(requested),workspace:c.req.param('workspaceId'),app:c.req.param('appNpub'),actor:auth.signerNpub};
  const suffix=c.req.path.split(`/apps/${ctx.app}/`)[1],method=c.req.method;
  try {
   const body=['GET','HEAD'].includes(method)?{}:await c.req.json();

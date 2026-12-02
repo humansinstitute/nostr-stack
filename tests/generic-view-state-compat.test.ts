@@ -42,11 +42,11 @@ describe.skipIf(!url)('resource_view_state compatibility gate (typed API over Ap
   const ctx = (ws: Ws, who: string) => ({ workspace: ws.id, app: appNpub, actor: npub(who) });
   const base = (ws: Ws) => `/api/v4/flightdeck-pg/workspaces/${ws.id}`;
 
-  async function http(path: string, method = 'GET', body?: unknown, who = 'owner') {
+  async function http(path: string, method = 'GET', body?: unknown, who = 'owner', readVersion?:number) {
     const raw = body === undefined ? '' : JSON.stringify(body), tags = [['u', `http://localhost${path}`], ['method', method]];
     if (body !== undefined) tags.push(['payload', createHash('sha256').update(raw).digest('hex')]);
     const event = finalizeEvent({ kind: 27235, created_at: Math.floor(Date.now() / 1000), content: '', tags }, sk(who));
-    const response = await app.request(path, { method, headers: { Authorization: `Nostr ${Buffer.from(JSON.stringify(event)).toString('base64')}`, 'content-type': 'application/json' }, ...(body === undefined ? {} : { body: raw }) });
+    const response = await app.request(path, { method, headers: { Authorization: `Nostr ${Buffer.from(JSON.stringify(event)).toString('base64')}`, 'content-type': 'application/json', ...(readVersion===undefined?{}:{'x-nstack-app-data-manifest-version':String(readVersion)}) }, ...(body === undefined ? {} : { body: raw }) });
     return { status: response.status, body: (await response.json().catch(() => ({}))) as any };
   }
   async function createDoc(ws: Ws, who: string) {
@@ -767,6 +767,21 @@ describe.skipIf(!url)('resource_view_state compatibility gate (typed API over Ap
       const [event] = await sql`SELECT payload FROM flightdeck_pg_outbox_events WHERE workspace_id=${win.id} AND event_type='flightdeck_pg.resource_view_state.updated' AND payload->>'resource_id'=${t.id} AND payload->>'viewer_actor_id'=${actors.alice.id} ORDER BY created_at DESC LIMIT 1`;
       expect(event!.payload).toMatchObject({ viewer_actor_id: actors.alice.id, inbox_dismissed_activity_version: 1 });
     });
+    test('concurrent generic inbox CAS admits one writer and preserves native watermark-only changes', async () => {
+      const t = await createTask(win, 'bob', 'Inbox race');
+      const outcomes = await Promise.all([
+        put(win, 'alice', 'task', t.id, { expected_inbox_version: 0, unread: true }),
+        put(win, 'alice', 'task', t.id, { expected_inbox_version: 0, dismissed_activity_version: 1 }),
+      ]);
+      expect(outcomes.map(r=>r.status).sort()).toEqual([200,409]);
+      const current = (await read(ctx(win, 'alice'), 'resource_view_states', viewStateRowId('task',t.id))).row;
+      const native = await mutate(ctx(win, 'alice'), 'resource_view_states', current.id, { client_mutation_id: randomUUID(), expected_row_version: current.row_version, data: { viewed_activity_version: '1' } }, 'update');
+      expect(native.conflict).not.toBe(true);
+      const updated = await put(win, 'alice', 'task', t.id, { expected_inbox_version: 1, unread: true });
+      expect(updated.body.state).toMatchObject({ inbox_version: 2, viewed_activity_version: 1, inbox_dismissed: false, inbox_unread: true });
+      const bulk = await http(`${base(win)}/resource-view-states/mark-viewed`, 'POST', { resources: [{ resource_type:'task', resource_id:t.id }] }, 'alice');
+      expect(bulk.body.states[0]).toMatchObject({ inbox_version:3, inbox_unread:false, viewed_activity_version:1 });
+    });
     for (const mode of ['typed', 'generic']) test(`${mode} file uses existing revisions, ACL, restore and resurfacing`, async () => {
       const ws = mode === 'typed' ? home : win;
       const [storage] = await sql`INSERT INTO v4_storage_objects(owner_npub,created_by_npub,file_name,content_type,storage_path) VALUES(${npub('owner')},${npub('owner')},'inbox.txt','text/plain',${randomUUID()}) RETURNING id`;
@@ -782,6 +797,12 @@ describe.skipIf(!url)('resource_view_state compatibility gate (typed API over Ap
       await put(ws, 'alice', 'file', file.id, { expected_inbox_version: 2, dismissed_activity_version: 1 });
       await sql.begin(async tx => replaceFlightDeckPgFileContent({ workspaceId: ws.id, fileId: file.id, actorId: actors.bob.id, baseVersionId: file.current_version_id!, storageObjectId: storage!.id }, tx as never));
       expect(await stateFor(ws, 'alice', file.id)).toMatchObject({ inbox_dismissed: false, activity_version: 2 });
+      await put(ws, 'alice', 'file', file.id, { expected_inbox_version: 3, dismissed_activity_version: 2 });
+      const [fc] = await sql`INSERT INTO flightdeck_pg_file_comments(workspace_id,scope_id,channel_id,file_id,file_version_id,body,created_by_actor_id,updated_by_actor_id)
+        VALUES(${ws.id},${ws.scope},${ws.channel},${file.id},${file.current_version_id!},'File activity',${actors.bob.id},${actors.bob.id}) RETURNING id`;
+      expect(await stateFor(ws, 'alice', file.id)).toMatchObject({ inbox_dismissed: false, activity_version: 3 });
+      await sql`UPDATE flightdeck_pg_file_comments SET row_version=row_version+1,deleted_at=now() WHERE id=${fc!.id}`;
+      expect(await stateFor(ws, 'alice', file.id)).toMatchObject({ activity_version: 4 });
       expect((await put(ws, 'outsider', 'file', file.id, { expected_inbox_version: 0, unread: true })).status).toBe(403);
       const bob = await stateFor(ws, 'bob', file.id);
       expect(bob.inbox_dismissed).toBe(false);
@@ -789,6 +810,58 @@ describe.skipIf(!url)('resource_view_state compatibility gate (typed API over Ap
       expect((await list(ws, 'alice')).body.states.some((r:any) => r.resource_id===file.id)).toBe(false);
       expect((await put(ws, 'alice', 'file', file.id, { expected_inbox_version: 3, unread: true })).status).toBe(403);
       await sql`UPDATE flightdeck_pg_permission_grants SET revoked_at=NULL WHERE workspace_id=${ws.id} AND principal_actor_id=${actors.alice.id} AND resource_channel_id=${ws.channel} AND permission IN ('file.read','channel.read')`;
+    });
+  });
+
+  describe('unchanged legacy protocol against latest canonical storage', () => {
+    const v5=()=>`/api/v5/workspaces/${win.id}/apps/${appNpub}`;
+    test('legacy Mac strict manifest1 and legacy Android enum decoding continue unchanged', async () => {
+      const cap=await http(v5()+'/capabilities','GET',undefined,'alice');
+      expect(cap.status).toBe(200);
+      expect(cap.body).toMatchObject({manifest_version:'1',manifest_sha256:release.checksum,storage_manifest_version:'2',read_profile:{version:'1',verified:true}});
+      expect(cap.body.tables.map((t:any)=>t.name)).toEqual(['resource_view_states']);
+      const list=await http(v5()+'/tables/resource_view_states/query','POST',{limit:200},'alice');
+      expect(list.status).toBe(200);
+      for(const row of list.body.rows) {
+        expect(['task','document','thread']).toContain(row.resource_type);
+        expect('inbox_version' in row).toBe(false);
+      }
+      const denied=await http(v5()+'/tables/file_resource_view_states/query','POST',{},'alice');
+      expect(denied.status).toBe(404);
+      const latest=await http(v5()+'/capabilities','GET',undefined,'alice',2);
+      expect(latest.body).toMatchObject({manifest_version:'2',manifest_sha256:JSON.parse(readFileSync(new URL('./fixtures/ambulando-app-data.release.v5.3.json',import.meta.url),'utf8')).checksum});
+      expect(latest.body.tables.map((t:any)=>t.name)).toContain('file_resource_view_states');
+      expect((await http(v5()+'/capabilities','GET',undefined,'alice',42)).status).toBe(409);
+      expect((await http(v5()+'/capabilities','GET',undefined,'outsider')).status).toBe(404);
+    });
+    test('legacy read/write and replay preserve inbox fields and emit only the selected schema', async () => {
+      const t=await createTask(win,'bob','Legacy interleaved');
+      const inbox=await http(`${base(win)}/resource-view-states/task/${t.id}/inbox`,'PUT',{expected_inbox_version:0,unread:true},'alice');
+      expect(inbox.status).toBe(200);
+      const path=v5()+'/tables/resource_view_states/rows/'+viewStateRowId('task',t.id);
+      const current=await http(path,'GET',undefined,'alice');
+      expect('inbox_version' in current.body.row).toBe(false);
+      const mutation={client_mutation_id:randomUUID(),expected_row_version:current.body.row.row_version,data:{viewed_activity_version:'1'}};
+      const marked=await http(path,'PATCH',mutation,'alice');
+      expect(marked.status).toBe(200);
+      expect('inbox_version' in marked.body.row).toBe(false);
+      const latest=await http(path,'GET',undefined,'alice',2);
+      expect(latest.body.row).toMatchObject({inbox_version:1,inbox_unread_activity_version:'1',viewed_activity_version:'1'});
+      expect((await http(path,'PATCH',mutation,'alice')).body.replayed).toBe(true);
+      const hidden=await http(path,'PATCH',{...mutation,client_mutation_id:randomUUID(),expected_row_version:marked.body.row.row_version,data:{inbox_version:9}},'alice');
+      expect(hidden.status).toBe(400);
+    });
+    test('sync hides the file partition, advances safely and binds cursors to the reader profile', async () => {
+      const first=await http(v5()+'/sync','POST',{limit:200},'alice');
+      expect(first.status).toBe(200);
+      expect(first.body.rows.every((r:any)=>r.logical_table==='resource_view_states'&&!('inbox_version' in r.row))).toBe(true);
+      expect((await http(v5()+'/sync','POST',{cursor:first.body.cursor,limit:200},'alice',2)).status).toBe(409);
+      const latest=await http(v5()+'/sync','POST',{limit:200},'alice',2);
+      expect(latest.body.rows.some((r:any)=>r.logical_table==='file_resource_view_states')).toBe(true);
+      expect((await http(v5()+'/sync','POST',{cursor:latest.body.cursor,limit:200},'alice')).status).toBe(409);
+      const q=await http(v5()+'/tables/resource_view_states/query','POST',{limit:1},'alice');
+      expect(q.body.after).toBeTruthy();
+      expect((await http(v5()+'/tables/resource_view_states/query','POST',{limit:1,after:q.body.after},'alice',2)).status).toBe(409);
     });
   });
 

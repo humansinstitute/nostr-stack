@@ -3,8 +3,8 @@ import { randomUUID } from 'crypto';
 import { authorizeFlightDeckPgOperation } from '../services/flightdeck-pg-authorization';
 import { connection,verifyRole,type Db } from './connections';
 import { snapshotLimits,SnapshotLimitError } from './limits';
-import { additive,checks,columnSql,delegations,digest,fail,fields,ident,literal,validateManifest,value,type Manifest,type Table } from './manifest';
-export type Context={workspace:string;app:string;actor:string};
+import { additive,checks,columnSql,delegations,digest,fail,fields,ident,literal,validateManifest,verifyReadProfile,value,type Manifest,type Table } from './manifest';
+export type Context={workspace:string;app:string;actor:string;readVersion?:number};
 const aclTables='flightdeck_pg_workspaces,flightdeck_pg_actors,flightdeck_pg_workspace_memberships,flightdeck_pg_channels,flightdeck_pg_scopes,flightdeck_pg_permission_grants,flightdeck_pg_group_memberships,flightdeck_pg_group_edges,workspace_apps';
 export async function transaction<T>(ctx:Context,ddl:boolean,fn:(sql:Db,w:any,actor:any)=>Promise<T>):Promise<T> {
  if(!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(ctx.workspace)) fail('bad_workspace');
@@ -48,11 +48,30 @@ export async function stage(ctx:Context,input:any) {
   if(same) {if(same.checksum!==h) fail('manifest_version_reused',409);return {manifest_version:m.version,checksum:h,approved:same.approved};}
   const [last]=await sql`SELECT version,manifest FROM nstack_app.manifests WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} ORDER BY version DESC LIMIT 1`;
   if((last?.version??0)!==input.expected_manifest_version||m.version!==(last?.version??0)+1) fail('manifest_conflict',409);
-  additive(last?.manifest,m);await aliasesRegistered(sql,m);
+  additive(last?.manifest,m);await validateDeclaredProfile(sql,ctx,m);await aliasesRegistered(sql,m);
   await sql`INSERT INTO nstack_app.manifests(workspace_id,app_npub,version,checksum,manifest) VALUES(${ctx.workspace},${ctx.app},${m.version},${h},${sql.json(m as any)})`;
   return {manifest_version:m.version,checksum:h,approved:false};
  });
 }
+async function validateDeclaredProfile(sql:Db,ctx:Context,m:Manifest) {
+ if(m.legacy_read_version === undefined)return;
+ const [old]=await sql`SELECT manifest FROM nstack_app.manifests WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND version=${m.legacy_read_version} AND approved`;
+ if(!old)fail('read_profile_not_approved',409);
+ verifyReadProfile(old.manifest,m);
+}
+const systemColumns=['workspace_id','container_id','row_version','created_at','created_by_actor_id','updated_at','updated_by_actor_id','deleted_at'];
+function readerTable(r:any,name:string):Table { return table(r.reader??r.manifest,name); }
+function projectRow(r:any,name:string,row:any):any {
+ if(row == null)return row;
+ const allowed=new Set([...Object.keys(readerTable(r,name).columns),...systemColumns]);
+ return Object.fromEntries(Object.entries(row).filter(([key])=>allowed.has(key)));
+}
+function validateReaderInput(r:any,name:string,input:any) {
+ const reader=readerTable(r,name);
+ if(input.data){fields(input.data,Object.keys(reader.columns).filter(c=>c!=='id'&&!reader.columns[c].server));for(const [c,v] of Object.entries(input.data))value(reader.columns[c],v);}
+}
+function projectMutation(r:any,name:string,result:any):any {return {...result,...('row' in result?{row:projectRow(r,name,result.row)}:{})};}
+
 /** Verbs may only alias permissions that are registered as channel-anchored in this deployment. */
 async function aliasesRegistered(sql:Db,m:Manifest) {
  const wanted=[...new Set(Object.values(m.verbs))];
@@ -68,7 +87,13 @@ async function active(sql:Db,ctx:Context) {
  const registration=await registered(sql,ctx);
  const [m]=await sql`SELECT manifest,version FROM nstack_app.manifests WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND approved ORDER BY version DESC LIMIT 1`;
  if(!m) fail('manifest_not_active',409);
- return {...registration,manifest:m.manifest as Manifest,version:m.version};
+ const manifest = m.manifest as Manifest;
+ const version = ctx.readVersion === undefined ? Number(m.version) : ctx.readVersion || manifest.legacy_read_version || Number(m.version);
+ if (!Number.isSafeInteger(version) || version < 1 || version > Number(m.version)) fail('unsupported_read_profile',409);
+ const [profile] = await sql`SELECT manifest,checksum FROM nstack_app.manifests WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND approved AND version=${version}`;
+ if (!profile) fail('unsupported_read_profile',409);
+ verifyReadProfile(profile.manifest,manifest);
+ return {...registration,manifest,version:m.version,reader:profile.manifest as Manifest,readerVersion:version};
 }
 export async function approve(ctx:Context,input:any) {
  fields(input,['manifest_version']);if(!Number.isSafeInteger(input.manifest_version)) fail('bad_version');
@@ -79,7 +104,7 @@ export async function approve(ctx:Context,input:any) {
   if(next.approved) return {manifest_version:next.version,checksum:next.checksum,approved:true};
   const [prior]=await sql`SELECT manifest,version FROM nstack_app.manifests WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND approved ORDER BY version DESC LIMIT 1`;
   if((prior?.version??0)!==next.version-1) fail('approval_order_conflict',409);
-  validateManifest(next.manifest);additive(prior?.manifest,next.manifest);await aliasesRegistered(sql,next.manifest);
+  validateManifest(next.manifest);additive(prior?.manifest,next.manifest);await validateDeclaredProfile(sql,ctx,next.manifest);await aliasesRegistered(sql,next.manifest);
   const m:Manifest=next.manifest,s=ident(r.schema_name);
   if(!prior) await sql.unsafe(`CREATE SCHEMA ${s} AUTHORIZATION nstack_app_owner`);
   for(const [name,t] of Object.entries(m.tables)) {
@@ -186,10 +211,10 @@ export async function verifyBinding(sql:Db,ctx:Context,r:any,name:string) {
 }
 export async function read(ctx:Context,name:string,key:string) {
  return transaction(ctx,false,async(sql,w,actor)=>{
-  const r=await active(sql,ctx),t=table(r.manifest,name);await verifyBinding(sql,ctx,r,name);
+  const r=await active(sql,ctx),t=table(r.manifest,name);readerTable(r,name);await verifyBinding(sql,ctx,r,name);
   const row=await readPhysical(sql,r,name,key,actor.id);
   if(!row||row.deleted_at||!await rowAllowed(sql,ctx,w,actor,t,r.manifest,row)) fail('unavailable',404);
-  return {row};
+  return {row:projectRow(r,name,row)};
  });
 }
 type Op={table:string;key:string;kind:'insert'|'update'|'delete';input:any};
@@ -230,7 +255,9 @@ function rules(t:Table,current:any,data:any,kind:'insert'|'update'|'delete',now:
 }
 /** One authorized, validated row write. Returns a neutral conflict or the committed row. */
 async function apply(sql:Db,ctx:Context,w:any,actor:any,r:any,op:Op) {
- const {table:name,key,kind,input}=op,t=table(r.manifest,name);await verifyBinding(sql,ctx,r,name);
+ const {table:name,key,kind,input}=op,t=table(r.manifest,name),reader=readerTable(r,name);
+ if(input.data){fields(input.data,Object.keys(reader.columns).filter(c=>c!=='id'&&!reader.columns[c].server));for(const [c,v] of Object.entries(input.data))value(reader.columns[c],v);}
+ await verifyBinding(sql,ctx,r,name);
  const current=await readPhysical(sql,r,name,key,actor.id);
  const ownerColumn=t.policy.owner_column;
  const scope=current??{created_by_actor_id:actor.id,container_id:input.container_id??null,...ownerColumn?{[ownerColumn]:input.data?.[ownerColumn]}:{}};
@@ -272,20 +299,20 @@ export async function mutate(ctx:Context,name:string,key:string,input:any,kind:'
  if(!mutationId(input.client_mutation_id)||!expectedVersion(input.expected_row_version)) fail('bad_mutation');
  if(!keyPattern.test(key)) fail('bad_key');
  return transaction(ctx,false,async(sql,w,actor)=>{
-  const r=await active(sql,ctx),t=table(r.manifest,name);await verifyBinding(sql,ctx,r,name);
+  const r=await active(sql,ctx),t=table(r.manifest,name);validateReaderInput(r,name,input);await verifyBinding(sql,ctx,r,name);
   const h=digest([ctx.workspace,ctx.app,kind,name,key,input]);
   const [receipt]=await sql`SELECT * FROM nstack_app.receipts WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND actor_id=${actor.id} AND client_mutation_id=${input.client_mutation_id}`;
   if(receipt) {
    if(receipt.request_sha256!==h) fail('mutation_id_reused',409);
    const now=await readPhysical(sql,r,name,key,actor.id);
    if(!now||!await rowAllowed(sql,ctx,w,actor,t,r.manifest,now)) return {status:'committed',client_mutation_id:input.client_mutation_id,replayed:true,unavailable:true};
-   return {...receipt.result,replayed:true};
+   return projectMutation(r,name,{...receipt.result,replayed:true});
   }
   const done:any=await apply(sql,ctx,w,actor,r,{table:name,key,kind,input});
-  if(done.conflict) return {conflict:true,row_version:done.row_version,row:done.row};
+  if(done.conflict) return projectMutation(r,name,{conflict:true,row_version:done.row_version,row:done.row});
   const result={status:'committed',client_mutation_id:input.client_mutation_id,row:done.row,replayed:false};
   await sql`SELECT nstack_app.save_receipt(${ctx.workspace},${ctx.app},${actor.id},${input.client_mutation_id},${h},${sql.json(result)})`;
-  return result;
+  return projectMutation(r,name,result);
  });
 }
 const maxBatch=100;
@@ -303,6 +330,7 @@ export async function batch(ctx:Context,input:any) {
  try {
   return await transaction(ctx,false,async(sql,w,actor)=>{
    const r=await active(sql,ctx);
+   for(const op of ops)validateReaderInput(r,op.table,op.input);
    const h=digest([ctx.workspace,ctx.app,'batch',input]);
    const [receipt]=await sql`SELECT * FROM nstack_app.receipts WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND actor_id=${actor.id} AND client_mutation_id=${input.client_mutation_id}`;
    if(receipt) {
@@ -311,19 +339,19 @@ export async function batch(ctx:Context,input:any) {
     const results=[];
     for(const res of receipt.result.results) {
      const now=await readPhysical(sql,r,res.table,res.key,actor.id);
-     results.push(now&&await rowAllowed(sql,ctx,w,actor,table(r.manifest,res.table),r.manifest,now)?res:{table:res.table,key:res.key,unavailable:true});
+     results.push(now&&await rowAllowed(sql,ctx,w,actor,table(r.manifest,res.table),r.manifest,now)?projectMutation(r,res.table,res):{table:res.table,key:res.key,unavailable:true});
     }
     return {...receipt.result,results,replayed:true};
    }
    const results=[];
    for(const [index,op] of ops.entries()) {
     const done:any=await apply(sql,ctx,w,actor,r,op);
-    if(done.conflict) throw new BatchConflict({conflict:true,failed_index:index,table:done.table,key:done.key,row_version:done.row_version,row:done.row});
+    if(done.conflict) throw new BatchConflict({conflict:true,failed_index:index,table:done.table,key:done.key,row_version:done.row_version,row:projectRow(r,op.table,done.row)});
     results.push({table:op.table,key:op.key,row:done.row});
    }
    const result={status:'committed',client_mutation_id:input.client_mutation_id,results,replayed:false};
    await sql`SELECT nstack_app.save_receipt(${ctx.workspace},${ctx.app},${actor.id},${input.client_mutation_id},${h},${sql.json(result as any)})`;
-   return result;
+   return {...result,results:result.results.map(res=>projectMutation(r,res.table,res))};
   });
  } catch(e) {if(e instanceof BatchConflict) return e.payload;throw e;}
 }
@@ -355,7 +383,7 @@ export async function query(ctx:Context,name:string,input:any) {
  fields(input,['where','order','after','limit']);
  const limit=input.limit??100;if(!Number.isInteger(limit)||limit<1||limit>200) fail('bad_limit');
  return transaction(ctx,false,async(sql,w,actor)=>{
-  const r=await active(sql,ctx),t=table(r.manifest,name);await verifyBinding(sql,ctx,r,name);
+  const r=await active(sql,ctx),t=readerTable(r,name);await verifyBinding(sql,ctx,r,name);
   const where=input.where??[],order=input.order??[{column:'id',direction:'asc'}];
   if(!Array.isArray(where)||where.length>8||!Array.isArray(order)||order.length!==1) fail('bad_query');
   fields(order[0],['column','direction']);
@@ -377,7 +405,7 @@ export async function query(ctx:Context,name:string,input:any) {
    if(f.op==='prefix') {if(d.type!=='text') fail('bad_prefix');clauses.push(`${q} LIKE ${bind(f.value.replaceAll('\\','\\\\').replaceAll('%','\\%').replaceAll('_','\\_')+'%')}`);}
    else clauses.push(`${q} ${{eq:'=',neq:'<>',lt:'<',lte:'<=',gt:'>',gte:'>='}[f.op as string]} ${bind(f.value)}`);
   }
-  const fingerprint=digest([name,where,order]);
+  const fingerprint=digest([name,where,order,r.readerVersion]);
   if(input.after) {
    const state=await cursor(sql,ctx,actor,input.after);
    if(state.kind!=='query'||state.fingerprint!==fingerprint) fail('cursor_query_mismatch');
@@ -388,7 +416,7 @@ export async function query(ctx:Context,name:string,input:any) {
   }
   const q=`SELECT nstack_app.serialize(workspace_id,${bind(ctx.app)},${bind(name)},to_jsonb(t)) AS row FROM ${await location(sql,r,name)} t WHERE ${clauses.join(' AND ')} ORDER BY ${ident(column)} ${dir},${tie(t).map(c=>c+' '+dir).join(',')} LIMIT ${bind(limit+1)}`;
   const found=await sql.unsafe(q,params),rows:any[]=[];let bytes=0;
-  for(const f of found.slice(0,limit)){bytes+=Buffer.byteLength(JSON.stringify(f.row));if(bytes>1_000_000)break;rows.push(f.row);}
+  for(const f of found.slice(0,limit)){bytes+=Buffer.byteLength(JSON.stringify(f.row));if(bytes>1_000_000)break;rows.push(projectRow(r,name,f.row));}
   if(found.length&&!rows.length) fail('row_too_large',413);
   const more=found.length>rows.length,last=rows.at(-1);
   const after=more?await saveCursor(sql,ctx,actor,{kind:'query',fingerprint,version:r.version,id:last.id,actor:last.created_by_actor_id,value:last[column]}):null;
@@ -401,15 +429,16 @@ export async function sync(ctx:Context,input:any) {
   const r=await active(sql,ctx);
   const [clock]=await sql`SELECT position::text,epoch,access_revision::text,journal_floor::text FROM flightdeck_pg_record_clock WHERE workspace_id=${ctx.workspace}`;
   const k=clock??{position:'0',epoch:null,access_revision:'0',journal_floor:'0'};
-  const state=input.cursor?await cursor(sql,ctx,actor,input.cursor):{kind:'snapshot',position:k.position,epoch:k.epoch,access:k.access_revision,version:r.version,last_table:'',last_id:''};
+  const state=input.cursor?await cursor(sql,ctx,actor,input.cursor):{kind:'snapshot',position:k.position,epoch:k.epoch,access:k.access_revision,version:r.version,readerVersion:r.readerVersion,last_table:'',last_id:''};
   if(!['snapshot','delta'].includes(state.kind)) fail('cursor_kind_mismatch');
-  if(state.epoch!==k.epoch||state.version!==r.version||BigInt(state.position)<BigInt(k.journal_floor)) fail('reset_required',409);
+  if(state.epoch!==k.epoch||state.version!==r.version||(state.readerVersion??state.version)!==r.readerVersion||BigInt(state.position)<BigInt(k.journal_floor)) fail('reset_required',409);
   if(state.access!==k.access_revision) return {access_changed:{access_revision:k.access_revision},reset_required:true,rows:[],cursor:null};
   
   // Policies become SQL predicates before any row images leave the DB.
   const clauses:string[]=[],params:any[]=[ctx.workspace,ctx.app];
   const bind=(v:any)=>{params.push(v);return '$'+params.length;};
   for(const [name,t] of Object.entries(r.manifest.tables)) {
+   if(!(name in r.reader.tables))continue;
    const vis=await visibility(sql,ctx,w,actor,t,r.manifest);
    clauses.push(`(logical_table=${bind(name)} AND ${vis(c=>`(row->>'${ident(c).slice(1,-1)}')::uuid`,bind)})`);
   }
@@ -440,11 +469,11 @@ export async function sync(ctx:Context,input:any) {
    found=page.map(p=>({...p.entry,ordinal:p.ordinal}));
   } else found=await sql.unsafe(`SELECT position::text,logical_table,id,operation,row,canonical_key,acl_context FROM flightdeck_pg_record_journal WHERE workspace_id=$1 AND app_npub=$2 AND (${clauses.join(' OR ')}) AND position>${bind(state.position)}::bigint ORDER BY position LIMIT ${bind(limit+1)}`,params);
   const rows:any[]=[];let bytes=0;
-  for(const f of found.slice(0,limit)){bytes+=Buffer.byteLength(JSON.stringify(f));if(bytes>1_000_000)break;rows.push({...f,row:{...f.row,row_version:String(f.row.row_version)}});}
+  for(const f of found.slice(0,limit)){bytes+=Buffer.byteLength(JSON.stringify(f));if(bytes>1_000_000)break;rows.push({...f,row:projectRow(r,f.logical_table,{...f.row,row_version:String(f.row.row_version)})});}
   if(found.length&&!rows.length) fail('row_too_large',413);
   const more=found.length>rows.length,last=rows.at(-1);
   let next:any;
-  if(state.kind==='snapshot') next=more?{...state,offset:last.ordinal}:{kind:'delta',position:state.position,epoch:state.epoch,access:state.access,version:state.version};
+  if(state.kind==='snapshot') next=more?{...state,offset:last.ordinal}:{kind:'delta',position:state.position,epoch:state.epoch,access:state.access,version:state.version,readerVersion:state.readerVersion};
   else next={...state,position:more?last.position:k.position};
   return {phase:state.kind,rows,has_more:more,cursor:await saveCursor(sql,ctx,actor,next)};
  });
@@ -457,7 +486,7 @@ export async function capabilities(ctx:Context) {
   const [reg]=await sql`SELECT schema_name FROM nstack_app.registrations WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app}`;
   const [m]=reg?await sql`SELECT manifest,version FROM nstack_app.manifests WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND approved ORDER BY version DESC LIMIT 1`:[];
   if(!reg||!m) fail('not_installed',404);
-  const manifest=m.manifest as Manifest,r={workspace_id:ctx.workspace,app_npub:ctx.app,schema_name:reg.schema_name,manifest,version:m.version};
+  const r=await active(sql,ctx),manifest=r.reader;
   const snapshot=snapshotLimits();
   const tables=[];
   for(const [name,t] of Object.entries(manifest.tables)) {
@@ -470,10 +499,11 @@ export async function capabilities(ctx:Context) {
     foreign_keys:(t.foreign_keys??[]).map(fk=>({column:fk.columns[0],table:fk.table,on_delete:fk.on_delete})),
     binding:{state:b?.state??'missing',verified}});
   }
-  return {contract:'app-data-v5',app_slug:manifest.app_slug,manifest_version:String(m.version),manifest_sha256:digest(manifest),
+  return {contract:'app-data-v5',app_slug:manifest.app_slug,manifest_version:String(r.readerVersion),manifest_sha256:digest(manifest),
+   storage_manifest_version:String(r.version),storage_manifest_sha256:digest(r.manifest),read_profile:{version:String(r.readerVersion),verified:true,selection:'x-nstack-app-data-manifest-version'},
    ready:tables.every(t=>t.binding.state==='active'&&t.binding.verified),tables,
    limits:{snapshot:{max_rows:snapshot.max_rows,max_bytes:snapshot.max_bytes,hard_max_rows:snapshot.hard_rows,per_actor_quota:snapshot.per_actor_quota,expiry_seconds:snapshot.expiry_seconds},
     page:{max_limit:200,max_bytes:1_000_000},query:{max_limit:200},batch:{max_ops:maxBatch},row:{max_bytes:262144}},
-   features:['atomic_batch','actor_scoped_references','snapshot_limit_413_details']};
+   features:['manifest_read_profiles_v1','atomic_batch','actor_scoped_references','snapshot_limit_413_details']};
  });
 }

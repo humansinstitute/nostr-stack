@@ -5341,6 +5341,12 @@ export async function updateFlightDeckPgFile(
       AND (${input.rowVersion ?? null}::integer IS NULL OR row_version = ${input.rowVersion ?? null})
     RETURNING *
   `;
+  if (file && (input.patch.scopeId !== undefined || input.patch.channelId !== undefined)) {
+    const authority = await resolveGenericFamilyAuthority(sql, input.workspaceId);
+    if (authority) await relocateGenericViewStates(sql, { workspaceId: input.workspaceId, actorId: input.actorId, resourceType: 'file', resourceId: file.id, scopeId: file.scope_id, channelId: file.channel_id });
+    else await sql`UPDATE flightdeck_pg_resource_view_states SET scope_id=${file.scope_id},channel_id=${file.channel_id},row_version=row_version+1,updated_at=now()
+      WHERE workspace_id=${input.workspaceId} AND resource_type='file' AND resource_id=${file.id}`;
+  }
   return file ?? null;
 }
 
@@ -8446,7 +8452,7 @@ async function insertVisibleFlightDeckPgResourceViewStateBaseline(
   if (authority) {
     // The rollout marker stays here; the watermarks themselves are App Data rows.
     const visible = await sql<Array<ViewStateResource & { activity_version: string }>>`${visibleResourceViewStateBaselineSelect(input, sql)}`;
-    await baselineGenericViewStates(sql, authority, { actorId: input.actorId, resources: visible.filter(r => authority.definition.columns.resource_type.enum?.includes(r.resource_type)) });
+    await baselineGenericViewStates(sql, authority, { actorId: input.actorId, resources: visible.filter(r => r.resource_type === 'file' ? !!authority.fileAuthority : authority.definition.columns.resource_type.enum?.includes(r.resource_type)) });
     return true;
   }
   await sql`
@@ -8500,7 +8506,7 @@ export async function listVisibleFlightDeckPgResourceViewStates(
         SELECT 'file', f.id, f.scope_id, f.channel_id, flightdeck_pg_file_activity_version(f.workspace_id,f.id), f.created_at, f.updated_at,
           flightdeck_pg_file_activity_version(f.workspace_id,f.id) AS attention_activity_version
         FROM flightdeck_pg_files f WHERE f.workspace_id=${input.workspaceId} AND f.deleted_at IS NULL AND f.archived_at IS NULL
-          AND ${!authority || authority.definition.columns.resource_type.enum?.includes('file') === true}
+          AND ${!authority || !!authority.fileAuthority}
           AND EXISTS (SELECT 1 FROM flightdeck_pg_permission_grants pg WHERE pg.workspace_id=f.workspace_id AND pg.resource_channel_id=f.channel_id AND pg.resource_type='channel' AND pg.permission IN ('file.read','channel.read') AND pg.revoked_at IS NULL AND ((pg.principal_type='actor' AND pg.principal_actor_id=${input.actorId}) OR (pg.principal_type='group' AND pg.principal_group_id IN ${client(groupIds)})))
       )
       SELECT
