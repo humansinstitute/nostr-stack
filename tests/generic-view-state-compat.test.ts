@@ -851,11 +851,25 @@ describe.skipIf(!url)('resource_view_state compatibility gate (typed API over Ap
       const hidden=await http(path,'PATCH',{...mutation,client_mutation_id:randomUUID(),expected_row_version:marked.body.row.row_version,data:{inbox_version:9}},'alice');
       expect(hidden.status).toBe(400);
     });
+    test('unsafe profile reinterpretation is refused before staging', async () => {
+      const m=JSON.parse(readFileSync(new URL('./fixtures/ambulando-app-data.release.v5.3.json',import.meta.url),'utf8')).manifest;
+      m.version=3;m.tables.resource_view_states.columns.resource_type.enum.push('new_kind');
+      const rejected=await failure(()=>stage(ctx(win,'owner'),{expected_manifest_version:2,manifest:m}));
+      expect(rejected.code).toBe('unsafe_read_profile');
+      expect(await sql`SELECT 1 FROM nstack_app.manifests WHERE workspace_id=${win.id} AND version=3`).toHaveLength(0);
+    });
     test('sync hides the file partition, advances safely and binds cursors to the reader profile', async () => {
       const first=await http(v5()+'/sync','POST',{limit:200},'alice');
       expect(first.status).toBe(200);
       expect(first.body.rows.every((r:any)=>r.logical_table==='resource_view_states'&&!('inbox_version' in r.row))).toBe(true);
       expect((await http(v5()+'/sync','POST',{cursor:first.body.cursor,limit:200},'alice',2)).status).toBe(409);
+      // Writes hidden from profile1 still advance its delta cursor without emitting a poison row.
+      const [file]=await sql`SELECT id FROM flightdeck_pg_files WHERE workspace_id=${win.id} LIMIT 1`;
+      const fs=await stateFor(win,'alice',file!.id);
+      expect((await http(`${base(win)}/resource-view-states/file/${file!.id}/inbox`,'PUT',{expected_inbox_version:fs.inbox_version,unread:true},'alice')).status).toBe(200);
+      const delta=await http(v5()+'/sync','POST',{cursor:first.body.cursor,limit:200},'alice');
+      expect(delta.status).toBe(200);expect(delta.body.rows).toHaveLength(0);
+      expect(delta.body.cursor).not.toBe(first.body.cursor);
       const latest=await http(v5()+'/sync','POST',{limit:200},'alice',2);
       expect(latest.body.rows.some((r:any)=>r.logical_table==='file_resource_view_states')).toBe(true);
       expect((await http(v5()+'/sync','POST',{cursor:latest.body.cursor,limit:200},'alice')).status).toBe(409);

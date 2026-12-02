@@ -408,6 +408,7 @@ export async function query(ctx:Context,name:string,input:any) {
   const fingerprint=digest([name,where,order,r.readerVersion]);
   if(input.after) {
    const state=await cursor(sql,ctx,actor,input.after);
+   if((state.readerVersion??state.version)!==r.readerVersion)fail('reset_required',409);
    if(state.kind!=='query'||state.fingerprint!==fingerprint) fail('cursor_query_mismatch');
    if(state.version!==r.version) fail('reset_required',409);
    const comparison=dir==='asc'?'>':'<';
@@ -419,7 +420,7 @@ export async function query(ctx:Context,name:string,input:any) {
   for(const f of found.slice(0,limit)){bytes+=Buffer.byteLength(JSON.stringify(f.row));if(bytes>1_000_000)break;rows.push(projectRow(r,name,f.row));}
   if(found.length&&!rows.length) fail('row_too_large',413);
   const more=found.length>rows.length,last=rows.at(-1);
-  const after=more?await saveCursor(sql,ctx,actor,{kind:'query',fingerprint,version:r.version,id:last.id,actor:last.created_by_actor_id,value:last[column]}):null;
+  const after=more?await saveCursor(sql,ctx,actor,{kind:'query',fingerprint,version:r.version,readerVersion:r.readerVersion,id:last.id,actor:last.created_by_actor_id,value:last[column]}):null;
   return {rows,after,has_more:more};
  });
 }
