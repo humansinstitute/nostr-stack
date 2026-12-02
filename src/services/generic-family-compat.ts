@@ -157,9 +157,9 @@ export function genericViewStateSource(sql: Sql, authority: GenericFamilyAuthori
 
 async function readRow(sql: Sql, authority: GenericFamilyAuthority, actorId: string, resourceType: string, resourceId: string): Promise<GenericRow | undefined> {
   try {
-    const [row] = await sql<GenericRow[]>`SELECT * FROM ${sql(authority.qualified)} WHERE workspace_id = ${authority.workspaceId} AND created_by_actor_id = ${actorId}
+    const [result] = await sql<{ row: GenericRow }[]>`SELECT to_jsonb(g) AS row FROM ${sql(authority.qualified)} g WHERE workspace_id = ${authority.workspaceId} AND created_by_actor_id = ${actorId}
       AND resource_type = ${resourceType} AND resource_id = ${resourceId} AND deleted_at IS NULL`;
-    return row;
+    return result?.row;
   } catch (error) {
     throw mapPrivilege(error);
   }

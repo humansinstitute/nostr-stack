@@ -2,7 +2,7 @@
 CREATE OR REPLACE FUNCTION flightdeck_pg_refresh_file_view_attention() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 DECLARE target UUID;
 BEGIN
- target := CASE WHEN TG_TABLE_NAME='flightdeck_pg_files' THEN NEW.id ELSE NEW.file_id END;
+ IF TG_TABLE_NAME='flightdeck_pg_files' THEN target := NEW.id; ELSE target := NEW.file_id; END IF;
  UPDATE flightdeck_pg_resource_view_states SET activity_version=flightdeck_pg_file_activity_version(NEW.workspace_id,target)
  WHERE workspace_id=NEW.workspace_id AND resource_type='file' AND resource_id=target;
  RETURN NULL;
