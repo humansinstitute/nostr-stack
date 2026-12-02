@@ -67,10 +67,8 @@ function release() {
   held = false;
   emit({ type: 'gate', held: false, at: new Date().toISOString() });
   for (const conn of live) {
-    if (conn.releasedAt === null) {
-      conn.releasedAt = new Date().toISOString();
-      emit({ type: 'conn', seq: conn.seq, released_at: conn.releasedAt, status: 'released' });
-    }
+    conn.releasedAt = new Date().toISOString();
+    emit({ type: 'conn', seq: conn.seq, released_at: conn.releasedAt, status: 'released' });
     if (conn.upstream) write(conn.upstream, conn.toUpstream); else connectUpstream(conn);
   }
 }
@@ -87,7 +85,8 @@ Bun.listen<Conn>({
       const conn: Conn = { seq, client, toUpstream: [], toClient: [], connecting: false, closed: false, releasedAt: null };
       client.data = conn;
       live.add(conn);
-      emit({ type: 'conn', seq, received_at: new Date().toISOString(), status: held ? 'held' : 'forwarded' });
+      const now = new Date().toISOString();
+      emit({ type: 'conn', seq, received_at: now, ...(held ? { held_at: now } : {}), status: held ? 'held' : 'forwarded' });
       if (!held) connectUpstream(conn);
     },
     data(client, chunk) {
@@ -95,7 +94,7 @@ Bun.listen<Conn>({
       conn.toUpstream.push(new Uint8Array(chunk));
       if (held) {
         // A keep-alive connection opened before the hold must not slip a new request through.
-        if (conn.releasedAt === null && conn.upstream) emit({ type: 'conn', seq: conn.seq, status: 'held' });
+        if (conn.upstream) emit({ type: 'conn', seq: conn.seq, held_at: new Date().toISOString(), released_at: null, status: 'held' });
         return;
       }
       if (conn.upstream) write(conn.upstream, conn.toUpstream);

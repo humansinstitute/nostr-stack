@@ -11,11 +11,13 @@ import { gzipSync } from 'node:zlib';
 import { LOCAL_MODEL, MODEL_HOLD_PORT, allocatePorts, e1ExecutorLaunchArgs, egressPlan, formatForwardRule, modelHoldRunArgs, newIdentity, ownedDockerNames, parseHoldLog, parseWebDefines, runNames } from './lib';
 import { CanaryScanner, answerCarriesFact, assertQuestionExcludesFact, canaryRef, encodedForms, generateCanaries } from './workflow/canaries';
 import { SENSITIVE_SELECTORS, STEPS, UI, blockedSteps, checkSelectors, forcedRollProblems, postRevocationDenials, postRevocationLeaks, prerequisiteBlock, protectedIds, streamsUsed, unclassifiedAfterRevocation } from './workflow/contract';
-import { incompleteRequired, isTransientHit } from './workflow/server-scan';
+import { incompleteRequired, isTransientHit, keyMarkerHits } from './workflow/server-scan';
+import { OWNER_POST_PATHS, windowAudits } from './workflow/ap';
 import { API_LOADED_PATHS, EMPTY_SHA256, apiGateCoverageProblems, compareFingerprint, fingerprintDrift, guardRun, loadedSourceProblem, judgeEgressProbe, latestEgressProbeProblem, milestoneGateProblems, observeFingerprint, parseGateManifest, type ComponentGate, type Fingerprint } from './workflow/gates';
 import { keyMaterialFindings } from './workflow/browser';
 import { TAMPER_VARIANTS, tamperFirstE1Row } from './workflow/inject';
-import { acceptInviteBody, judgeEmissions, judgeThreadReadBinding, lockBody, parseBrokerAudits, parseInviteToken, parseToolAudits, recordsDigest, restoreBody, splitEmissionQueries, tokenFromInviteLink, tokenMismatches, type ClaimRow, type ToolAudit } from './workflow/bot';
+import { anyClaimProblem, staleAdmissionProblem } from './workflow/run';
+import { heldSince, acceptInviteBody, activeSubscriptionProblems, nstackConnectBody, judgeEmissions, judgeThreadReadBinding, lockBody, parseBrokerAudits, parseInviteToken, parseToolAudits, recordsDigest, restoreBody, splitEmissionQueries, tokenFromInviteLink, tokenMismatches, type ClaimRow, type ToolAudit } from './workflow/bot';
 import { assertNpub, bootstrapIdentities, bootstrapSql, durableIdentityQuery, parseBootstrapOutput, parseDurableRows } from './workflow/identities';
 import { e1ExecutorEnv } from './lib';
 import { attachSigner, secretOf } from './web-contexts';
@@ -265,6 +267,13 @@ describe('run guard', () => {
 });
 
 describe('selector contract and step logic', () => {
+  test('B6: a unique marker that occurs twice is ambiguous and blocks its steps', () => {
+    const marker = UI.memberRemoveNpub.marker;
+    expect(checkSelectors(`${marker}`).present).toContain('memberRemoveNpub');
+    expect(checkSelectors(`${marker} ${marker}`).missing).toContain('memberRemoveNpub');
+    expect(blockedSteps(checkSelectors(`${marker} ${marker}`).missing).find((b) => b.id === 'M1.10')?.missing).toContain('memberRemoveNpub');
+  });
+
   test('static selector check reports missing UI exactly and blocks dependent steps', () => {
     const html = `<button class="auth-option auth-extension">x</button><div data-testid="e1-status"></div>`;
     const { present, missing } = checkSelectors(html);
@@ -528,12 +537,12 @@ describe('model hold gate and executor launch wiring', () => {
   test('hold log parsing: latest gate state, one record per connection, released time kept', () => {
     const log = [
       '{"type":"gate","held":false,"listening":8090}', '{"type":"conn","seq":1,"received_at":"t1","status":"forwarded"}',
-      '{"type":"gate","held":true}', '{"type":"conn","seq":2,"received_at":"t2","status":"held"}',
+      '{"type":"gate","held":true,"at":"h1"}', '{"type":"conn","seq":2,"received_at":"t2","status":"held"}',
       '{"type":"gate","held":false}', '{"type":"conn","seq":2,"released_at":"t3","status":"released"}', 'garbage', '{"type":"conn","seq":2,"released_at":"t3","status":"client_closed"}',
     ].join('\n');
     const state = parseHoldLog(log);
     expect(state.held).toBe(false);
-    expect(state.events).toEqual([{ seq: 1, received_at: 't1', released_at: null, status: 'forwarded' }, { seq: 2, received_at: 't2', released_at: 't3', status: 'client_closed' }]);
+    expect(state.events).toEqual([{ seq: 1, received_at: 't1', held_at: null, released_at: null, status: 'forwarded' }, { seq: 2, received_at: 't2', held_at: null, released_at: 't3', status: 'client_closed' }]);
   });
 });
 
@@ -584,17 +593,45 @@ describe('M2 bot helpers', () => {
     expect(Object.keys(JSON.parse(restoreBody('npub1x', 'w')))).toEqual(['botNpub', 'workspaceId']);
   });
 
-  test('parses AP daily log audit lines rendered by util.format (inspect style, incl. multi-line)', () => {
-    const tool = { sessionId: 'e1-exec-11111111-2222-4333-8444-555555555555', execution_id: 'exec-abc', instruction_uuid: '0f8e4c1a-2b3d-4e5f-8a9b-0c1d2e3f4a5b', action: 'thread_read', status: 200, record_count: 3, records_digest: 'a'.repeat(64) };
-    const broker = { capabilityId: 'cap-1', sessionId: tool.sessionId, botNpub: 'npub1bot', operation: 'identity.read', outcome: 'allowed' };
-    const text = [
-      `2026-12-02T17:00:00.000Z INFO ${format('[workspace-e1-tool]', tool)}`,
-      `2026-12-02T17:00:00.001Z INFO ${format('[capability-broker]', broker)}`,
-      `2026-12-02T17:00:00.002Z INFO ${format('[workspace-e1-tool]', { ...tool, records_digest: null, record_count: 0, status: 404 })}`,
-      '2026-12-02T17:00:00.003Z INFO [capability-broker] migrated stable agent identity npub1…',
-    ].join('\n');
+  const tool = { sessionId: 'e1-exec-11111111-2222-4333-8444-555555555555', execution_id: 'exec-abc', instruction_uuid: '0f8e4c1a-2b3d-4e5f-8a9b-0c1d2e3f4a5b', action: 'thread_read', status: 200, record_count: 3, records_digest: 'a'.repeat(64) };
+  const broker = { capabilityId: 'cap-1', sessionId: tool.sessionId, botNpub: 'npub1bot', profileId: null, operation: 'identity.read', outcome: 'allowed', at: '2026-12-02T17:00:00.001Z' };
+  // Exactly the AP DailyLogWriter line: `${ISO} [LEVEL] ${util.format(...args)}`.
+  const daily = (tag: string, entry: unknown, iso = '2026-12-02T17:00:00.000Z') => `${iso} [INFO] ${format(tag, entry)}`;
+
+  test('parses daily-log audit records as written by the AP (inline and multi-line util.format)', () => {
+    const text = [daily('[workspace-e1-tool]', tool), daily('[capability-broker]', broker), daily('[workspace-e1-tool]', { ...tool, records_digest: null, record_count: 0, status: 404 }),
+      '2026-12-02T17:00:00.003Z [INFO] [capability-broker] migrated stable agent identity npub1…'].join('\n');
+    expect(format('[workspace-e1-tool]', tool).split('\n').length).toBeGreaterThan(1); // really multi-line
     expect(parseToolAudits(text)).toEqual([tool, { ...tool, records_digest: null, record_count: 0, status: 404 }]);
     expect(parseBrokerAudits(text)).toEqual([{ sessionId: tool.sessionId, operation: 'identity.read', outcome: 'allowed' }]);
+  });
+
+  test('B2: forged records are ignored (mid-line tags, container stdout, extra/missing keys, denied entries)', () => {
+    const forged = [
+      `2026-12-02T17:00:01.000Z [INFO] user text ${format('[workspace-e1-tool]', tool)} ${format('[capability-broker]', broker)}`,
+      format('[workspace-e1-tool]', tool), // container stdout: no timestamp/level prefix
+      daily('[workspace-e1-tool]', { ...tool, extra: 'x' }),
+      daily('[workspace-e1-tool]', { sessionId: tool.sessionId, action: 'thread_read' }),
+      daily('[capability-broker]', { ...broker, outcome: 'denied', reason: 'nope' }),
+      daily('[capability-broker]', { ...broker, rateLimit: { currentCount: 1, limit: 1, windowMs: 1, retryAfterMs: 1, windowResetsAt: 'x' } }),
+      `2026-12-02T17:00:02.000Z [WARN] ${format('[workspace-e1-tool]', tool)}`,
+      `2026-12-02T17:00:03.000Z [INFO] user text 2026-12-02T17:00:03.000Z [INFO] ${format('[workspace-e1-tool]', tool)}`,
+      `x 2026-12-02T17:00:04.000Z [INFO] ${format('[capability-broker]', broker)}`,
+    ].join('\n');
+    expect(parseToolAudits(forged)).toEqual([]);
+    expect(parseBrokerAudits(forged)).toEqual([]);
+  });
+
+  test('B4: windowAudits keeps every appended multi-line record (positional, no dedupe) and ignores earlier bytes', () => {
+    const before = new Map([['server-2026-12-02.log', `${daily('[workspace-e1-tool]', tool)}\n${daily('[capability-broker]', broker)}\n`]]);
+    const appended = [daily('[workspace-e1-tool]', tool), daily('[capability-broker]', broker), daily('[workspace-e1-tool]', tool), daily('[capability-broker]', broker)].join('\n');
+    const after = new Map([['server-2026-12-02.log', `${before.get('server-2026-12-02.log')}${appended}\n`], ['server-2026-12-03.log', `${daily('[capability-broker]', broker)}\n`]]);
+    const window = windowAudits(before, after);
+    expect(window.tool).toHaveLength(2);
+    expect(window.broker).toHaveLength(3);
+    expect(window.actions).toEqual(['thread_read']);
+    const one = windowAudits(new Map(), new Map([['server-2026-12-02.log', `${daily('[workspace-e1-tool]', tool)}\n${daily('[capability-broker]', broker)}\n`]]));
+    expect([one.tool.length, one.broker.length]).toEqual([1, 1]);
   });
 
   test('records digest matches the AP gateway definition (ASCII sort, newline join, no trailing newline)', () => {
@@ -607,7 +644,7 @@ describe('M2 bot helpers', () => {
   const session = 'e1-exec-aaaa';
   const audit = (extra: Partial<ToolAudit> = {}): ToolAudit => ({ sessionId: session, execution_id: 'x-1', instruction_uuid: 'i-1', action: 'thread_read', status: 200, record_count: 2, records_digest: 'd'.repeat(64), ...extra });
   const allowed = { sessionId: session, operation: 'identity.read', outcome: 'allowed' };
-  const base = { before: { claims: [], outcomes: [] }, after: { claims: [claim('completed', { result_ref: 'r' })], outcomes: [] }, toolAudits: [audit()], brokerAudits: [allowed], expectedDigest: 'd'.repeat(64) };
+  const base = { before: { claims: [], outcomes: [] }, after: { claims: [claim('completed', { result_ref: 'r' })], outcomes: [] }, toolAudits: [audit()], brokerAudits: [allowed], expectedDigest: 'd'.repeat(64), expectedInstructionUuid: 'i-1' };
 
   test('binding judge: passes only for one completed claim, one session, bound audit, matching digest and count', () => {
     expect(judgeThreadReadBinding(base)).toEqual({ problems: [], executionId: 'x-1', sessionId: session, threadReads: 1 });
@@ -623,8 +660,10 @@ describe('M2 bot helpers', () => {
       ['no successful read', { toolAudits: [audit({ status: 404, record_count: 0, records_digest: null })] }],
       ['broker count differs', { brokerAudits: [allowed, allowed] }],
       ['answer without any tool call', { toolAudits: [], brokerAudits: [] }],
+      ['completed claim for another instruction (B3)', { expectedInstructionUuid: 'i-asked' }],
     ];
     for (const [name, change] of cases) expect(judgeThreadReadBinding({ ...base, ...change }).problems.length, name).toBeGreaterThan(0);
+    expect(judgeThreadReadBinding({ ...base, expectedInstructionUuid: 'i-asked' }).problems).toContain('the completed claim is not for the asked instruction');
   });
 
   test('emission queries split from the vendored 293 SQL and the judge flags every unexpected emission', () => {
@@ -691,5 +730,98 @@ describe('F.1 tamper transform (harness injection)', () => {
     const body = { messages: [{ id: 'x', metadata: {} }] };
     expect(tamperFirstE1Row(body, 'ciphertext', 'c'.repeat(64))).toEqual({ body, recordId: null });
     expect(TAMPER_VARIANTS).toEqual(['ciphertext', 'author', 'route', 'metadata']);
+  });
+});
+
+describe('Neon cross-check fixes (2b supported subscription, 5d markers)', () => {
+  const ws = '0f8e4c1a-2b3d-4e5f-8a9b-0c1d2e3f4a5b';
+  const conn = { name: 'Workspace 1', workspaceId: ws, workspaceOwnerNpub: 'npub1owner', workspaceServiceNpub: 'npub1wss', directHttpsUrl: 'http://127.0.0.1:47918/', serviceNpub: 'npub1tower' };
+  test('nstack-connect body carries only the public connection fields and the profile id', () => {
+    const body = JSON.parse(nstackConnectBody('agent-1', conn));
+    expect(Object.keys(body)).toEqual(['agentProfileId', 'workspaces']);
+    expect(Object.keys(body.workspaces[0])).toEqual(['name', 'workspaceId', 'workspaceOwnerNpub', 'workspaceServiceNpub', 'directHttpsUrl', 'serviceNpub']);
+    expect(JSON.stringify(body)).not.toMatch(/nsec|token|secret/i);
+  });
+  test('accept-invite precondition: exactly one active subscription for bot+workspace, owned, on the run Tower', () => {
+    const sub = (extra: Record<string, unknown> = {}) => ({ workspaceId: ws, botNpub: 'npub1bot', managedByNpub: 'npub1apowner', backendBaseUrl: 'http://127.0.0.1:47918/', ...extra });
+    const expected = { workspaceId: ws, botNpub: 'npub1bot', towerOrigin: 'http://127.0.0.1:47918' };
+    expect(activeSubscriptionProblems({ subscriptions: [sub()] }, expected)).toEqual([]);
+    expect(activeSubscriptionProblems({ subscriptions: [] }, expected)).toHaveLength(1);
+    expect(activeSubscriptionProblems({ subscriptions: [sub(), sub()] }, expected)).toHaveLength(1);
+    expect(activeSubscriptionProblems({ subscriptions: [sub({ lifecycleStatus: 'paused' })] }, expected)).toHaveLength(1);
+    expect(activeSubscriptionProblems({ subscriptions: [sub({ backendBaseUrl: 'http://127.0.0.1:3100/' })] }, expected)).toEqual(['subscription backend is not the run Tower']);
+    expect(activeSubscriptionProblems({ subscriptions: [sub({ managedByNpub: '' })] }, expected)).toEqual(['subscription has no managing owner']);
+    expect(activeSubscriptionProblems(null, expected)).toHaveLength(1);
+  });
+  test('harness owner POSTs are allowlisted (control plane + nstack-connect only)', () => {
+    expect(OWNER_POST_PATHS.some((re) => re.test('/api/agent-chat/nstack-connect'))).toBe(true);
+    for (const path of ['/api/workspace-encryption/control/accept-invite', '/api/workspace-encryption/control/lock', '/api/workspace-encryption/control/restore']) expect(OWNER_POST_PATHS.some((re) => re.test(path))).toBe(true);
+    for (const path of ['/api/workspace-encryption/control/install-grant', '/api/agent-chat/agent-connect/import', '/api/agent-chat/nstack-connect/discover', '/api/admin/x']) expect(OWNER_POST_PATHS.some((re) => re.test(path))).toBe(false);
+  });
+  test('server key-marker scan finds plaintext key bags and recovery payloads (raw and base64)', () => {
+    expect(keyMarkerHits('s', '{"nstack-key-bag":1}').map((h) => h.marker)).toEqual(['nstack-key-bag']);
+    expect(keyMarkerHits('s', `..${Buffer.from('key_b64url').toString('base64').replace(/=+$/, '')}..`).map((h) => h.marker)).toEqual(['key_b64url']);
+    expect(keyMarkerHits('s', new Uint8Array(Buffer.from('nstack-recovery-v1')))).toHaveLength(1);
+    expect(keyMarkerHits('s', 'ordinary ciphertext AAAABBBB')).toEqual([]);
+  });
+  test('browser key-material scan flags plaintext key-bag markers', () => {
+    const identity = newIdentity();
+    expect(keyMaterialFindings('{"type":"nstack-key-bag","key_b64url":"x"}', [identity])).toEqual(['plaintext key-bag marker nstack-key-bag', 'plaintext key-bag marker key_b64url']);
+    expect(keyMaterialFindings('{"protected":"AAAA"}', [identity])).toEqual([]);
+  });
+});
+
+describe('run-risk hardening (r2, m1) and B1 network', () => {
+  test('r2: only a connection held at or after the gate hold time and not yet released counts', () => {
+    const events = (e: Partial<{ status: string; held_at: string | null; released_at: string | null }>) => [{ status: 'held', held_at: '2026-01-01T00:00:05.000Z', released_at: null, ...e }];
+    expect(heldSince(events({}), '2026-01-01T00:00:04.000Z')).toBe(true);
+    expect(heldSince(events({ held_at: '2026-01-01T00:00:03.000Z' }), '2026-01-01T00:00:04.000Z')).toBe(false);
+    expect(heldSince(events({ released_at: '2026-01-01T00:00:06.000Z' }), '2026-01-01T00:00:04.000Z')).toBe(false);
+    expect(heldSince(events({ status: 'forwarded' }), '2026-01-01T00:00:04.000Z')).toBe(false);
+    expect(heldSince(events({}), null)).toBe(false);
+    const log = ['{"type":"gate","held":true,"at":"2026-01-01T00:00:04.000Z"}', '{"type":"conn","seq":7,"received_at":"2026-01-01T00:00:01.000Z","status":"forwarded"}', '{"type":"conn","seq":7,"held_at":"2026-01-01T00:00:05.000Z","released_at":null,"status":"held"}'].join('\n');
+    const parsed = parseHoldLog(log);
+    expect(parsed.heldAt).toBe('2026-01-01T00:00:04.000Z');
+    expect(heldSince(parsed.events, parsed.heldAt)).toBe(true); // keep-alive connection held after the hold
+  });
+  test('m1: a non-canonical base64url secret (same 32 bytes) is refused', () => {
+    const vectors = JSON.parse(readFileSync(join(import.meta.dir, 'fixtures/e1-invite-token-v1.json'), 'utf8')) as { json: string };
+    const fields = JSON.parse(vectors.json) as string[];
+    const secret = fields[8]!;
+    const last = secret.at(-1)!;
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+    const twin = alphabet[alphabet.indexOf(last) ^ 1]!; // flips only padding bits of the final sextet
+    const variant = `${secret.slice(0, -1)}${twin}`;
+    expect(Buffer.from(variant, 'base64url').equals(Buffer.from(secret, 'base64url'))).toBe(true);
+    const token = Buffer.from(JSON.stringify([...fields.slice(0, 8), variant])).toString('base64url');
+    expect(() => parseInviteToken(token)).toThrow('invalid_invite_token');
+  });
+  test('B1: the model-only network is an owned run name', () => {
+    expect(ownedDockerNames('rn9')).toContain(runNames('rn9').modelNetwork);
+  });
+});
+
+describe('F.6a stale-at-admission status (root review)', () => {
+  test('requires a stored row with exactly instruction_stale; missing or admitted rows fail', () => {
+    expect(staleAdmissionProblem({ status: 'instruction_stale' })).toBeNull();
+    expect(staleAdmissionProblem(null)).toContain('no instruction row');
+    expect(staleAdmissionProblem({ status: 'admitted' })).toContain('expected instruction_stale');
+    expect(staleAdmissionProblem({ status: 'stale' })).toContain('expected instruction_stale');
+  });
+});
+
+describe('root freeze9 findings: any claim refuses; key markers at every base64 alignment', () => {
+  test('a refused instruction with any claim state fails (claimed, failed, completed); other instructions do not', () => {
+    for (const state of ['claimed', 'failed', 'completed']) expect(anyClaimProblem([{ instruction_uuid: 'i-1', state }], 'i-1')).toContain(state);
+    expect(anyClaimProblem([{ instruction_uuid: 'i-2', state: 'completed' }], 'i-1')).toBeNull();
+    expect(anyClaimProblem([], 'i-1')).toBeNull();
+  });
+  test('key markers are found inside base64 JSON at byte offsets 0, 1 and 2 (and base64url)', () => {
+    const bag = JSON.stringify(['nstack-key-bag', { key_b64url: 'x' }]);
+    for (const prefix of ['', 'a', 'ab']) {
+      expect(keyMarkerHits('s', Buffer.from(prefix + bag).toString('base64')).map((h) => h.marker).sort()).toEqual(['key_b64url', 'nstack-key-bag']);
+      expect(keyMarkerHits('s', Buffer.from(prefix + bag).toString('base64url')).map((h) => h.marker).sort()).toEqual(['key_b64url', 'nstack-key-bag']);
+    }
+    expect(keyMarkerHits('s', Buffer.from('["ordinary","payload"]').toString('base64'))).toEqual([]);
   });
 });

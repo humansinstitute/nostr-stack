@@ -3,6 +3,7 @@
 import { CANARY_IDS, type Canaries, type CanaryHit, type CanaryScanner } from './canaries';
 import { STEPS, UI, prerequisiteBlock, type StepStatus, type UiKey } from './contract';
 import { dumpProfileLocal, pageSurface, type Profile } from './browser';
+import { parseInviteToken, tokenFromInviteLink } from './bot';
 
 // ---------- step machinery ----------
 export type StepResult = { id: string; title: string; status: StepStatus; detail: string; at: string };
@@ -62,14 +63,27 @@ export async function connect(profile: Profile, url: string) {
   if (await confirm.isVisible()) await confirm.click();
 }
 
+/** Opens an avatar-menu entry: the menu is opened first when the entry is hidden. */
+async function clickAvatarEntry(profile: Profile, key: UiKey) {
+  const entry = profile.page.locator(`${UI[key].selector}:visible`).first();
+  if (!(await entry.count())) await $(profile, 'avatarMenu').first().click();
+  await profile.page.locator(`${UI[key].selector}:visible`).first().click();
+}
+
+/** Manage Workspace through whichever normal opener is visible (sidebar option or avatar menu). */
+export async function openManageWorkspace(profile: Profile) {
+  await clickAvatarEntry(profile, 'manageWorkspace');
+}
+
 /** Settings > Encryption, reached through the normal Manage Workspace path. */
 export async function openPanel(profile: Profile) {
   if (!(await $(profile, 'accessCard').isVisible())) {
-    if (!(await $(profile, 'settingsTabEncryption').isVisible())) await $(profile, 'manageWorkspace').first().click();
+    if (!(await $(profile, 'settingsTabEncryption').isVisible())) await openManageWorkspace(profile);
     await $(profile, 'settingsTabEncryption').click();
   }
   await visible(profile, 'accessCard');
 }
+
 
 /** Back from Settings to the conversation view through the sidebar Chat button. */
 export async function backToWorkspace(profile: Profile) {
@@ -100,7 +114,7 @@ export async function syncAndAwaitState(profile: Profile) {
 /** Members list (admins): Manage Workspace -> Groups & Members -> members sub-tab. */
 export async function openMembers(profile: Profile) {
   if (!(await $(profile, 'membersTab').isVisible())) {
-    if (!(await $(profile, 'groupsMembersTab').isVisible())) await $(profile, 'manageWorkspace').first().click();
+    if (!(await $(profile, 'groupsMembersTab').isVisible())) await openManageWorkspace(profile);
     await $(profile, 'groupsMembersTab').click();
   }
   await $(profile, 'membersTab').click();
@@ -114,8 +128,26 @@ export async function removeMember(profile: Profile, memberNpub: string) {
   await visible(profile, 'memberAdmin');
   await $(profile, 'memberRemovePreview').click();
   await $(profile, 'memberRemoveNpub').fill(memberNpub);
+  const clickedAt = new Date().toISOString();
   await $(profile, 'memberRemoveConfirm').click();
   await row.waitFor({ state: 'detached', timeout: 60_000 });
+  // The removal must have been confirmed by Tower, not just hidden in the UI.
+  if (!profile.responses.some((r) => r.at >= clickedAt && r.method === 'POST' && /\/members\/[^/]+\/remove(\?|$)/.test(new URL(r.url).pathname) && r.status >= 200 && r.status < 300)) {
+    throw new Error('member removal was not confirmed by a successful Tower response');
+  }
+  return clickedAt;
+}
+
+/** Task description as rendered in the task detail (opened through the task row). */
+export async function expectTaskBody(profile: Profile, taskTitle: string, text: string, timeout = 60_000) {
+  await verifiedRecord(profile, taskTitle).first().click();
+  await profile.page.locator('.task-description-section').filter({ hasText: text }).first().waitFor({ state: 'visible', timeout });
+}
+
+/** Document body as rendered in the open document (viewer or editor), opened through the document row. */
+export async function expectDocBody(profile: Profile, docTitle: string, text: string, timeout = 60_000) {
+  await verifiedRecord(profile, docTitle).first().click();
+  await profile.page.locator('[data-testid="doc-body-input"], .doc-preview-surface, .doc-rich-editor').filter({ hasText: text }).first().waitFor({ state: 'visible', timeout });
 }
 
 export async function sendMessage(profile: Profile, text: string) {
@@ -171,6 +203,9 @@ export async function invite(owner: Profile, recipient: Profile, recipientNpub: 
   await visible(owner, 'inviteLink');
   const link = await $(owner, 'inviteLink').inputValue();
   secretsInMemory.push(link, new URL(link).hash);
+  // The bare token and its decoded invite secret are client-only too (scanned for in every request).
+  const token = tokenFromInviteLink(link);
+  secretsInMemory.push(token, parseInviteToken(token).inviteSecret);
   // Same application on the recipient's own origin; path and secret fragment are unchanged.
   const target = new URL(link);
   const local = new URL(recipient.origin);

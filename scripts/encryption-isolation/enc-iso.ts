@@ -462,7 +462,7 @@ async function modelHold(runId: string, action: string) {
     state = await read();
   }
   if (action !== 'status' && state.held !== (action === 'hold')) throw new Error(`model hold gate did not confirm ${action}`);
-  console.log(JSON.stringify({ held: state.held, connections: state.events.length, events: state.events.slice(-20) }));
+  console.log(JSON.stringify({ held: state.held, heldAt: state.heldAt, connections: state.events.length, events: state.events.slice(-20) }));
 }
 
 async function upAutopilot(runId: string, config: RunConfig) {
@@ -517,7 +517,8 @@ async function upAutopilot(runId: string, config: RunConfig) {
 
   // Enforced boundary: the Autopilot joins only an --internal network (no gateway, no host, no internet,
   // no external DNS). Its sole path out is the broker, a separate container with fixed forwards.
-  for (const [net, internal] of [[n.internalNetwork, true], [n.egressNetwork, false]] as const) {
+  const networks: [string, boolean][] = [[n.internalNetwork, true], [n.egressNetwork, false], ...(config.model ? [[n.modelNetwork, true] as [string, boolean]] : [])];
+  for (const [net, internal] of networks) {
     const netId = await must(['docker', 'network', 'create', ...(internal ? ['--internal'] : []), ...LABEL(runId), net]);
     updateState(runId, (state) => { state.networks[net] = netId; });
   }
@@ -533,11 +534,14 @@ async function upAutopilot(runId: string, config: RunConfig) {
       await must(['docker', 'pull', LOCAL_MODEL.image], { env: dockerEnv, timeoutMs: 1_800_000 });
     }
     await assertVerifiedWeights(modelWeightsPath(runId));
-    await dockerRunOwned(runId, n.model, modelRunArgs({ internalNetwork: n.internalNetwork, weightsPath: modelWeightsPath(runId), keyPath: modelKeyPath(runId) }));
-    modelIp = await must(['docker', 'inspect', '-f', `{{(index .NetworkSettings.Networks "${n.internalNetwork}").IPAddress}}`, loadState(runId).containers[n.model]!]);
-    // Hold gate in front of the model; the Autopilot's canonical model URL reaches the model only through it.
-    await dockerRunOwned(runId, n.modelHold, modelHoldRunArgs({ internalNetwork: n.internalNetwork, scriptPath: join(HARNESS, 'model-hold.ts'), modelIp, bunImage: BUN_IMAGE }));
-    modelGateIp = await must(['docker', 'inspect', '-f', `{{(index .NetworkSettings.Networks "${n.internalNetwork}").IPAddress}}`, loadState(runId).containers[n.modelHold]!]);
+    // The model joins only the model network, so the Autopilot cannot reach it except through the gate.
+    await dockerRunOwned(runId, n.model, modelRunArgs({ internalNetwork: n.modelNetwork, weightsPath: modelWeightsPath(runId), keyPath: modelKeyPath(runId) }));
+    modelIp = await must(['docker', 'inspect', '-f', `{{(index .NetworkSettings.Networks "${n.modelNetwork}").IPAddress}}`, loadState(runId).containers[n.model]!]);
+    // Hold gate: model side on the model network, Autopilot side on the Autopilot's internal network.
+    await dockerRunOwned(runId, n.modelHold, modelHoldRunArgs({ internalNetwork: n.modelNetwork, scriptPath: join(HARNESS, 'model-hold.ts'), modelIp, bunImage: BUN_IMAGE }));
+    const gateId = loadState(runId).containers[n.modelHold]!;
+    await must(['docker', 'network', 'connect', n.internalNetwork, gateId]);
+    modelGateIp = await must(['docker', 'inspect', '-f', `{{(index .NetworkSettings.Networks "${n.internalNetwork}").IPAddress}}`, gateId]);
     // Fixed endpoint facts for the runtime-owned Pi provider seam; the key is a read-only file, not env.
     modelEnv.push('-e', `ENC_ISO_MODEL_BASE_URL=http://127.0.0.1:${config.ports.model}/v1`, '-e', `ENC_ISO_MODEL_ID=${LOCAL_MODEL.id}`,
       '-e', 'ENC_ISO_MODEL_KEY_FILE=/run/secrets/enc-iso-model.key', '-v', `${modelKeyPath(runId)}:/run/secrets/enc-iso-model.key:ro`);
@@ -780,7 +784,10 @@ async function egressProbe(runId: string) {
     const base = `http://127.0.0.1:${P.model}`;
     const keyFile = '/run/secrets/enc-iso-model.key';
     specs.push(
-      { name: 'allowed: model /v1/models with run key', kind: 'api', url: `${base}/v1/models`, keyFile, expect: 'status-200' },
+      { name: 'allowed: model /v1/models with run key (via the gate)', kind: 'api', url: `${base}/v1/models`, keyFile, expect: 'status-200' },
+      // The model itself is on a network the Autopilot is not attached to: no direct path around the gate.
+      { name: 'blocked: model direct (bypassing the gate)', kind: 'tcp', host: (ap as { modelIp?: string }).modelIp!, port: LOCAL_MODEL.containerPort, expect: 'blocked' },
+      { name: 'blocked: model direct API with run key (bypassing the gate)', kind: 'api', url: `http://${(ap as { modelIp?: string }).modelIp!}:${LOCAL_MODEL.containerPort}/v1/models`, keyFile, expect: 'blocked' },
       { name: 'refused: model /v1/models without key', kind: 'api', url: `${base}/v1/models`, expect: 'status-401' },
       { name: 'absent: model web UI', kind: 'api', url: `${base}/`, keyFile, expect: 'not-2xx' },
       { name: 'absent: model POST /props', kind: 'api', url: `${base}/props`, method: 'POST', body: '{}', keyFile, expect: 'not-2xx' },

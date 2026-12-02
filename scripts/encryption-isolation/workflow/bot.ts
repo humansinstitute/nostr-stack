@@ -23,9 +23,11 @@ const UUID4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{
 const B64URL = /^[A-Za-z0-9_-]+$/;
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]']);
 
+/** Byte length of canonical unpadded base64url, or -1 (non-canonical encodings of the same bytes are refused). */
 function b64urlBytes(text: string): number {
   if (!B64URL.test(text)) return -1;
-  return Buffer.from(text, 'base64url').length;
+  const bytes = Buffer.from(text, 'base64url');
+  return bytes.toString('base64url') === text ? bytes.length : -1;
 }
 
 function validOrigin(value: string): boolean {
@@ -76,7 +78,33 @@ export const CONTROL_PATHS = {
   acceptInvite: '/api/workspace-encryption/control/accept-invite',
   lock: '/api/workspace-encryption/control/lock',
   restore: '/api/workspace-encryption/control/restore',
+  nstackConnect: '/api/agent-chat/nstack-connect',
 } as const;
+
+/** Public connection fields for AP nstack-connect (the AP then verifies them with a bot-signed GET /descriptor). */
+export type NStackConnection = { name: string; workspaceId: string; workspaceOwnerNpub: string; workspaceServiceNpub: string; directHttpsUrl: string; serviceNpub: string };
+
+export function nstackConnectBody(agentProfileId: string, connection: NStackConnection): string {
+  return JSON.stringify({ agentProfileId, workspaces: [{ name: connection.name, workspaceId: connection.workspaceId, workspaceOwnerNpub: connection.workspaceOwnerNpub,
+    workspaceServiceNpub: connection.workspaceServiceNpub, directHttpsUrl: connection.directHttpsUrl, serviceNpub: connection.serviceNpub }] });
+}
+
+/**
+ * An active AP subscription for exactly (bot, workspace) with an owner, on the run Tower. The owner is the AP's own
+ * isolated bootstrap identity (unknown to the harness); accept-invite itself enforces that owner match.
+ */
+export function activeSubscriptionProblems(list: unknown, expected: { workspaceId: string; botNpub: string; towerOrigin: string }): string[] {
+  const rows = Array.isArray((list as { subscriptions?: unknown })?.subscriptions) ? (list as { subscriptions: Record<string, unknown>[] }).subscriptions : [];
+  const matching = rows.filter((r) => r.workspaceId === expected.workspaceId && r.botNpub === expected.botNpub && ((r.lifecycleStatus as string | undefined) ?? 'active') === 'active');
+  if (matching.length !== 1) return [`expected exactly one active subscription for the bot and workspace, saw ${matching.length}`];
+  const row = matching[0]!;
+  const problems: string[] = [];
+  if (typeof row.managedByNpub !== 'string' || !row.managedByNpub.startsWith('npub1')) problems.push('subscription has no managing owner');
+  let origin = '';
+  try { origin = new URL(String(row.backendBaseUrl ?? '')).origin; } catch { /* invalid */ }
+  if (origin !== new URL(expected.towerOrigin).origin) problems.push('subscription backend is not the run Tower');
+  return problems;
+}
 
 export function acceptInviteBody(botNpub: string, inviteToken: string): string {
   return JSON.stringify({ botNpub, inviteToken });
@@ -89,6 +117,12 @@ export function restoreBody(botNpub: string, workspaceId: string): string {
 }
 
 // ---------- AP daily log parsing (util.format / inspect style) ----------
+// The daily log (data/logs/server-*.log) holds one record per `${ISO} [LEVEL] ${util.format(...)}` write;
+// util.format renders an object inline (`{ a: 1 }`) or, when long, over several lines ending with a
+// column-0 `}`. Only records that START a line with the exact timestamp/level/tag prefix count, and only
+// when their keys are exactly the audit entry's keys, so text logged by anything else (mid-line tags,
+// other console output) cannot forge an audit record. Residual: a raw logged string that itself contains
+// a newline followed by a forged prefix is not distinguishable here; the claim binding (B3) still applies.
 export type ToolAudit = {
   sessionId: string; execution_id: string | null; instruction_uuid: string | null; action: string;
   status: number | null; record_count: number | null; records_digest: string | null;
@@ -96,44 +130,69 @@ export type ToolAudit = {
 export type BrokerAudit = { sessionId: string; operation: string; outcome: string };
 
 const INSPECT_VALUE = /([A-Za-z_][A-Za-z0-9_]*): ('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|null|true|false|-?\d+(?:\.\d+)?)/g;
+const TOOL_KEYS = ['action', 'execution_id', 'instruction_uuid', 'record_count', 'records_digest', 'sessionId', 'status'];
+const BROKER_ALLOWED_KEYS = ['at', 'botNpub', 'capabilityId', 'operation', 'outcome', 'profileId', 'sessionId'];
+const RECORD_START = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z) \[INFO\] \[(workspace-e1-tool|capability-broker)\] \{(.*)$/;
+const MAX_RECORD_LINES = 40;
 
-function inspectObjects(text: string, tag: string): Record<string, string | number | boolean | null>[] {
-  const out: Record<string, string | number | boolean | null>[] = [];
-  let from = 0;
-  for (;;) {
-    const at = text.indexOf(tag, from);
-    if (at < 0) break;
-    const open = text.indexOf('{', at + tag.length);
-    const close = open < 0 ? -1 : text.indexOf('}', open);
-    from = at + tag.length;
-    if (open < 0 || close < 0 || text.slice(at + tag.length, open).trim() !== '') continue;
-    const body = text.slice(open + 1, close);
-    const entry: Record<string, string | number | boolean | null> = {};
-    for (const match of body.matchAll(INSPECT_VALUE)) {
-      const raw = match[2]!;
-      entry[match[1]!] = raw === 'null' ? null : raw === 'true' ? true : raw === 'false' ? false
+type Flat = Record<string, string | number | boolean | null>;
+
+/** Line-anchored records with flat bodies only (any nested object makes the record ineligible). */
+function anchoredRecords(text: string): { tag: string; entry: Flat }[] {
+  const lines = text.split('\n');
+  const out: { tag: string; entry: Flat }[] = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const match = RECORD_START.exec(lines[i]!);
+    if (!match) continue;
+    let body: string | null = null;
+    const rest = match[3]!;
+    if (rest.trimEnd().endsWith('}')) body = rest.trimEnd().slice(0, -1);
+    else {
+      const parts = [rest];
+      for (let j = i + 1; j < lines.length && j <= i + MAX_RECORD_LINES; j += 1) {
+        if (lines[j] === '}') { body = parts.join('\n'); i = j; break; }
+        parts.push(lines[j]!);
+      }
+    }
+    if (body === null || body.includes('{') || body.includes('}')) continue;
+    const entry: Flat = {};
+    for (const m of body.matchAll(INSPECT_VALUE)) {
+      const raw = m[2]!;
+      entry[m[1]!] = raw === 'null' ? null : raw === 'true' ? true : raw === 'false' ? false
         : /^['"]/.test(raw) ? raw.slice(1, -1).replace(/\\(.)/g, '$1') : Number(raw);
     }
-    out.push(entry);
-    from = close + 1;
+    out.push({ tag: match[2]!, entry });
   }
   return out;
 }
 
+const sameKeys = (entry: Flat, keys: string[]) => Object.keys(entry).sort().join(',') === keys.join(',');
+
 export function parseToolAudits(text: string): ToolAudit[] {
-  return inspectObjects(text, '[workspace-e1-tool]')
-    .filter((e) => typeof e.sessionId === 'string' && typeof e.action === 'string')
-    .map((e) => ({
+  return anchoredRecords(text)
+    .filter((r) => r.tag === 'workspace-e1-tool' && sameKeys(r.entry, TOOL_KEYS) && typeof r.entry.sessionId === 'string' && typeof r.entry.action === 'string')
+    .map(({ entry: e }) => ({
       sessionId: e.sessionId as string, execution_id: (e.execution_id as string | null) ?? null, instruction_uuid: (e.instruction_uuid as string | null) ?? null,
       action: e.action as string, status: typeof e.status === 'number' ? e.status : null,
       record_count: typeof e.record_count === 'number' ? e.record_count : null, records_digest: (e.records_digest as string | null) ?? null,
     }));
 }
 
+/** Allowed broker entries (exact key set; denied entries carry reason/rateLimit and are not counted). */
 export function parseBrokerAudits(text: string): BrokerAudit[] {
-  return inspectObjects(text, '[capability-broker]')
-    .filter((e) => typeof e.sessionId === 'string' && typeof e.operation === 'string')
-    .map((e) => ({ sessionId: e.sessionId as string, operation: e.operation as string, outcome: String(e.outcome ?? '') }));
+  return anchoredRecords(text)
+    .filter((r) => r.tag === 'capability-broker' && sameKeys(r.entry, BROKER_ALLOWED_KEYS) && typeof r.entry.sessionId === 'string' && typeof r.entry.operation === 'string')
+    .map(({ entry: e }) => ({ sessionId: e.sessionId as string, operation: e.operation as string, outcome: String(e.outcome ?? '') }));
+}
+
+/** Positional window over daily-log files: only bytes appended after the `before` snapshot (no dedupe). */
+export function windowText(before: ReadonlyMap<string, string>, after: ReadonlyMap<string, string>): string {
+  const parts: string[] = [];
+  for (const [file, text] of [...after.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    const prior = before.get(file) ?? '';
+    parts.push(text.startsWith(prior) ? text.slice(prior.length) : text);
+  }
+  return parts.join('\n');
 }
 
 /** The AP gateway's digest: SHA-256 hex over ASCII-sorted lowercase-hex M ids joined by "\n". */
@@ -167,6 +226,12 @@ export function newOutcomes(before: ApSnapshot, after: ApSnapshot): OutcomeRow[]
   return after.outcomes.filter((o) => prior.get(o.instruction_uuid) !== o.outcome);
 }
 
+/** r2: a gate connection held at or after the gate's own hold time and still unreleased (held for this claim). */
+export function heldSince(events: readonly { status: string; held_at: string | null; released_at: string | null }[], gateHeldAt: string | null): boolean {
+  if (!gateHeldAt) return false;
+  return events.some((e) => e.status === 'held' && e.held_at !== null && e.held_at >= gateHeldAt && e.released_at === null);
+}
+
 // ---------- the M2.2 binding judge ----------
 export type BindingInput = {
   before: ApSnapshot; after: ApSnapshot;
@@ -174,6 +239,8 @@ export type BindingInput = {
   toolAudits: ToolAudit[]; brokerAudits: BrokerAudit[];
   /** Harness recomputation from Tower rows: digest of thread T's M ids visible at release. */
   expectedDigest: string;
+  /** The instruction the harness actually asked (Tower row); the completed claim must be for it. */
+  expectedInstructionUuid: string;
 };
 export type BindingResult = { problems: string[]; executionId: string | null; sessionId: string | null; threadReads: number };
 
@@ -188,12 +255,13 @@ export function judgeThreadReadBinding(input: BindingInput): BindingResult {
   const completed = changedClaims(input.before, input.after).filter((c) => c.state === 'completed');
   if (completed.length !== 1) problems.push(`expected exactly one completed claim in the window, saw ${completed.length}`);
   const claim = completed.length === 1 ? completed[0]! : null;
+  if (claim && claim.instruction_uuid !== input.expectedInstructionUuid) problems.push('the completed claim is not for the asked instruction');
   const execSessions = [...new Set([...input.toolAudits.map((a) => a.sessionId), ...input.brokerAudits.map((b) => b.sessionId)].filter((s) => s.startsWith('e1-exec-')))];
   if (execSessions.length !== 1) problems.push(`expected exactly one executor session in the window, saw ${execSessions.length}`);
   const sessionId = execSessions.length === 1 ? execSessions[0]! : null;
   const audits = input.toolAudits.filter((a) => a.sessionId === sessionId);
   if (claim) {
-    const unbound = audits.filter((a) => a.execution_id !== claim.execution_id || a.instruction_uuid !== claim.instruction_uuid);
+    const unbound = audits.filter((a) => a.execution_id !== claim.execution_id || a.instruction_uuid !== input.expectedInstructionUuid);
     if (unbound.length) problems.push(`${unbound.length} audit line(s) not bound to the completed claim`);
   }
   const reads = audits.filter((a) => a.action === 'thread_read' && a.status === 200 && (a.record_count ?? 0) > 0);

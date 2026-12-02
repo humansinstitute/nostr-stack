@@ -13,7 +13,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { S3Client } from 'bun';
 import { RUN_LABEL, type RunConfig, type RunResources, type RunSecrets } from '../lib';
-import type { CanaryHit, CanaryScanner } from './canaries';
+import { encodedForms, type CanaryHit, type CanaryScanner } from './canaries';
 
 type Exec = { code: number; out: Uint8Array; err: string; timedOut: boolean };
 async function exec(cmd: string[], timeoutMs = 300_000): Promise<Exec> {
@@ -46,7 +46,22 @@ export type ScanReport = {
   transientHits: CanaryHit[];
   /** Required sources that were not read successfully. Non-empty means the scan proves nothing about them. */
   incompleteRequired: string[];
+  /** Plaintext key-bag / recovery markers found server-side (must be empty). */
+  markerHits: { marker: string; source: string }[];
 };
+
+/** Markers of plaintext key material or recovery payloads; none may appear in any server-visible store. */
+export const KEY_MARKERS: readonly string[] = ['nstack-key-bag', 'key_b64url', 'nstack-recovery-v1'];
+
+// Same encodings as the canary scanner: raw/JSON/URL/hex (case-insensitive) and base64/base64url at all
+// three byte alignments, so a marker inside a larger encoded payload (e.g. base64 JSON) is still found.
+const MARKER_FORMS = KEY_MARKERS.map((marker) => ({ marker, forms: encodedForms(marker) }));
+
+export function keyMarkerHits(source: string, content: string | Uint8Array): { marker: string; source: string }[] {
+  const text = typeof content === 'string' ? content : Buffer.from(content).toString('latin1');
+  const lower = text.toLowerCase();
+  return MARKER_FORMS.filter(({ forms }) => forms.some((f) => (f.base64 ? text : lower).includes(f.text))).map(({ marker }) => ({ marker, source }));
+}
 
 /** Pure: required sources that did not end `ok`. */
 export function incompleteRequired(rows: readonly SourceRow[]): string[] {
@@ -70,11 +85,12 @@ export async function scanServerSide(options: ScanOptions): Promise<ScanReport> 
   const { config, secrets, state, scanner, milestone } = options;
   const agreed = options.transientPaths ?? [];
   const n = config.names;
-  const report: ScanReport = { at: new Date().toISOString(), milestone, sources: [], hits: [], transientHits: [], incompleteRequired: [] };
+  const report: ScanReport = { at: new Date().toISOString(), milestone, sources: [], hits: [], transientHits: [], incompleteRequired: [], markerHits: [] };
   const verifiedTmpfs = new Set<string>();
   const ok = (source: string, required: boolean, content: Uint8Array | string, note?: string) => {
     report.sources.push({ source, required, status: 'ok', bytes: typeof content === 'string' ? content.length : content.byteLength, note });
     for (const hit of scanner.scan(source, content)) (isTransientHit(source, milestone, agreed, verifiedTmpfs) ? report.transientHits : report.hits).push(hit);
+    report.markerHits.push(...keyMarkerHits(source, content));
   };
   const mark = (source: string, required: boolean, status: Exclude<SourceStatus, 'ok'>, note: string) => report.sources.push({ source, required, status, bytes: 0, note });
   const execFailure = (result: Exec) => (result.timedOut ? 'timed out (possibly truncated)' : `exit ${result.code}: ${result.err.trim().slice(0, 160)}`);
@@ -104,6 +120,7 @@ export async function scanServerSide(options: ScanOptions): Promise<ScanReport> 
         const body = new Uint8Array(await s3.file(item.key).arrayBuffer());
         bytes += body.byteLength;
         for (const hit of scanner.scan(`s3:${item.key}`, body)) report.hits.push(hit);
+        report.markerHits.push(...keyMarkerHits(`s3:${item.key}`, body));
         objects += 1;
       }
       token = page.isTruncated ? page.nextContinuationToken : undefined;

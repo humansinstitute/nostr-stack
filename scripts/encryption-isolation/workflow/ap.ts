@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { RunConfig, RunResources } from '../lib';
 import { ownedContainerId } from './server-scan';
-import { AP_SNAPSHOT_SCRIPT, parseBrokerAudits, parseToolAudits, recordsDigest, splitEmissionQueries, type ApSnapshot, type BrokerAudit, type EmissionCounts, type ToolAudit } from './bot';
+import { AP_SNAPSHOT_SCRIPT, parseBrokerAudits, parseToolAudits, recordsDigest, splitEmissionQueries, windowText, type ApSnapshot, type BrokerAudit, type EmissionCounts, type ToolAudit } from './bot';
 
 export type RunRef = { config: RunConfig; state: RunResources };
 
@@ -26,9 +26,12 @@ async function apId(run: RunRef): Promise<string> {
   return id;
 }
 
-/** Owner control plane through the isolated owner client; the JSON body goes over stdin only. */
+/** Owner POST routes the harness may use: the E1 control plane and the supported NStack connect route. */
+export const OWNER_POST_PATHS = [/^\/api\/workspace-encryption\/control\/(accept-invite|lock|restore)$/, /^\/api\/agent-chat\/nstack-connect$/];
+
+/** Owner POST through the isolated owner client; the JSON body goes over stdin only. */
 export async function apControl(run: RunRef, path: string, body: string, scrub: (text: string) => string): Promise<{ ok: true; json: Record<string, unknown> } | { ok: false; error: string }> {
-  if (!path.startsWith('/api/workspace-encryption/control/')) throw new Error('control path outside the owner control plane');
+  if (!OWNER_POST_PATHS.some((re) => re.test(path))) throw new Error('owner POST path not allowed for the harness');
   const result = await exec(['docker', 'exec', '-i', await apId(run), 'bun', 'scripts/isolated-test/api.ts', 'POST', path], { stdin: body, timeoutMs: 60_000 });
   if (result.code !== 0) return { ok: false, error: scrub(`${result.err}${result.out}`.trim()).slice(0, 400) };
   try { return { ok: true, json: JSON.parse(result.out.trim().split('\n').at(-1) ?? '{}') }; }
@@ -45,32 +48,42 @@ export async function apGet(run: RunRef, path: string): Promise<unknown> {
 
 export type ApFullSnapshot = ApSnapshot & { pendingInvites: { bot_pubkey: string; anchor_event_id: string; state: string; refusal_code: string | null }[] };
 
+// Unknown is not zero: a missing table or failed read fails the snapshot instead of reading as "no invites".
 const PENDING_SCRIPT = `
-let pending = [];
-try { pending = db.query('SELECT bot_pubkey, anchor_event_id, state, refusal_code FROM e1_pending_invites WHERE workspace_uuid = ?').all(ws); } catch {}
+const pending = db.query('SELECT bot_pubkey, anchor_event_id, state, refusal_code FROM e1_pending_invites WHERE workspace_uuid = ?').all(ws);
 `;
+const SNAPSHOT_PRINT = "console.log(JSON.stringify({ claims, outcomes }));";
 
 /** Opaque durable rows for one workspace (claims, outcomes, pending invite states). */
 export async function apSnapshot(run: RunRef, workspaceId: string): Promise<ApFullSnapshot> {
-  const script = AP_SNAPSHOT_SCRIPT.replace("console.log(JSON.stringify({ claims, outcomes }));", `${PENDING_SCRIPT}\nconsole.log(JSON.stringify({ claims, outcomes, pendingInvites: pending }));`);
+  if (!AP_SNAPSHOT_SCRIPT.includes(SNAPSHOT_PRINT)) throw new Error('AP snapshot script layout changed; pending-invite query not spliced');
+  const script = AP_SNAPSHOT_SCRIPT.replace(SNAPSHOT_PRINT, `${PENDING_SCRIPT}\nconsole.log(JSON.stringify({ claims, outcomes, pendingInvites: pending }));`);
   const id = await apId(run);
   const result = await exec(['docker', 'exec', '-e', `ENC_ISO_WS=${workspaceId}`, id, 'bun', '-e', script], { timeoutMs: 60_000 });
   if (result.code !== 0) throw new Error(`AP snapshot failed: ${result.err.trim().slice(0, 200)}`);
   return JSON.parse(result.out.trim().split('\n').at(-1)!);
 }
 
-/** All AP daily-log lines plus container output; callers diff before/after sets for a window. */
-export async function apLogLines(run: RunRef): Promise<Set<string>> {
+/**
+ * The AP daily log files (data/logs/server-*.log) keyed by file name. Container stdout is deliberately
+ * excluded: every console.* line lands there and in the daily log, and only daily-log records are trusted.
+ */
+export async function apDailyLogs(run: RunRef): Promise<Map<string, string>> {
   const id = await apId(run);
-  const daily = await exec(['docker', 'exec', id, 'sh', '-c', 'cat /app/data/logs/server-*.log 2>/dev/null || true'], { timeoutMs: 60_000 });
-  const container = await exec(['docker', 'logs', id], { timeoutMs: 60_000 });
-  if (container.code !== 0) throw new Error('docker logs failed for the Autopilot');
-  return new Set(`${daily.out}\n${container.out}\n${container.err}`.split('\n').filter(Boolean));
+  const list = await exec(['docker', 'exec', id, 'sh', '-c', 'ls -1 /app/data/logs/ 2>/dev/null | grep -E "^server-[0-9]{4}-[0-9]{2}-[0-9]{2}\\.log$" || true'], { timeoutMs: 30_000 });
+  if (list.code !== 0) throw new Error('could not list AP daily logs');
+  const files = new Map<string, string>();
+  for (const name of list.out.split('\n').filter(Boolean)) {
+    const body = await exec(['docker', 'exec', id, 'cat', `/app/data/logs/${name}`], { timeoutMs: 60_000 });
+    if (body.code !== 0) throw new Error(`could not read AP daily log ${name}`);
+    files.set(name, body.out);
+  }
+  return files;
 }
 
-/** New audit lines between two log snapshots (multi-line inspect entries are kept with their tag line). */
-export function windowAudits(before: Set<string>, after: Set<string>): { tool: ToolAudit[]; broker: BrokerAudit[]; actions: string[] } {
-  const fresh = [...after].filter((line) => !before.has(line)).join('\n');
+/** Audit records appended to the daily logs between two snapshots (positional; no dedupe). */
+export function windowAudits(before: ReadonlyMap<string, string>, after: ReadonlyMap<string, string>): { tool: ToolAudit[]; broker: BrokerAudit[]; actions: string[] } {
+  const fresh = windowText(before, after);
   const tool = parseToolAudits(fresh);
   return { tool, broker: parseBrokerAudits(fresh), actions: [...new Set(tool.map((t) => t.action))] };
 }

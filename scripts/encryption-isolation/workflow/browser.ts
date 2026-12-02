@@ -158,9 +158,12 @@ export async function pageSurface(page: Page): Promise<string> {
   return `${await page.locator('body').innerText().catch(() => '')}\n${await page.content()}`;
 }
 
-/** Key material checks: no synthetic private key (nsec or hex) anywhere the page can reach. */
+/** Plaintext workspace key-bag markers; protected state in the browser must be encrypted, so these never appear. */
+export const BROWSER_KEY_MARKERS: readonly string[] = ['nstack-key-bag', 'key_b64url'];
+
+/** Key material checks: no synthetic private key (nsec or hex) and no plaintext key bag anywhere the page can reach. */
 export function keyMaterialFindings(surface: string, identities: Identity[]): string[] {
-  const findings: string[] = [];
+  const findings: string[] = BROWSER_KEY_MARKERS.filter((marker) => surface.includes(marker)).map((marker) => `plaintext key-bag marker ${marker}`);
   for (const identity of identities) {
     const hex = Buffer.from(secretOf(identity.nsec)).toString('hex');
     if (surface.includes(identity.nsec)) findings.push(`nsec of ${identity.npub.slice(0, 16)}`);

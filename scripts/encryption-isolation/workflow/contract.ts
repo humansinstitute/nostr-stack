@@ -13,6 +13,8 @@ export type SelectorSpec = {
   purpose: string;
   /** Contains an invitation secret, recovery backup or passphrase: always masked, never logged. */
   sensitive?: true;
+  /** The marker must occur exactly once in index.html (otherwise the selector is ambiguous and the step is blocked). */
+  unique?: true;
 };
 
 const testid = (id: string, purpose: string, extra: Partial<SelectorSpec> = {}): SelectorSpec => ({
@@ -41,11 +43,12 @@ export const UI = {
   taskDescriptionEditor: { selector: '[data-testid="task-description-input"] .ProseMirror', marker: 'data-testid="task-description-input"', purpose: 'task description editor' },
   taskSave: testid('task-save', 'commit task edits (no blur/Enter commit)'),
   manageWorkspace: testid('manage-workspace-open', 'open workspace settings (avatar menu or sidebar)'),
+  avatarMenu: { selector: '[aria-controls="profile-avatar-menu"]', marker: 'aria-controls="profile-avatar-menu"', purpose: 'open the profile/workspace avatar menu' },
   navChat: { selector: 'button.sol-nav-button[aria-label="Chat"]', marker: 'aria-label="Chat"', purpose: 'back from Settings to the conversation view' },
   groupsMembersTab: { selector: 'button:text-is("Groups & Members")', marker: 'Groups &amp; Members', purpose: 'Settings tab holding the members list (admins)' },
   membersTab: { selector: '#access-tab-members', marker: 'access-tab-members', purpose: 'members sub-tab' },
   memberRemovePreview: { selector: '[data-testid="workspace-member-admin"] button:text-is("Preview removal")', marker: 'Preview removal', purpose: 'preview affected access before removal' },
-  memberRemoveNpub: { selector: '[data-testid="workspace-member-admin"] input.access-member-npub', marker: 'access-member-npub', purpose: 'type the member full npub to confirm' },
+  memberRemoveNpub: { selector: '[data-testid="workspace-member-admin"] label:has-text("to confirm removal") input.access-member-npub', marker: 'to confirm removal<input class="new-group-input access-member-npub"', purpose: 'type the member full npub to confirm removal (not the agent-manager confirm input)', unique: true },
   memberRemoveConfirm: { selector: '[data-testid="workspace-member-admin"] button.btn-danger', marker: 'confirmPgMemberRemoval', purpose: 'confirm removal' },
   notice: testid('e1-notice', 'Encryption card result text'),
   settingsTabEncryption: testid('settings-tab-encryption', 'Settings > Encryption (key holders incl. non-admins)'),
@@ -75,6 +78,7 @@ export const UI = {
   restoreBackup: testid('e1-restore-backup', 'restore recovery backup'),
   // Requested from the UI owner (S1-S13 in the handoff PATH.md).
   inviteNpub: testid('e1-invite-npub', 'S1 recipient npub input'),
+  inviteKindAgent: testid('e1-invite-kind-agent', 'invite an agent (member kind agent; default is person)'),
   inviteSubmit: testid('e1-invite-submit', 'S1 create invite link'),
   pendingItem: testid('e1-pending-item', 'S2 pending recipient row with data-recipient-npub'),
   shareHistory: testid('e1-share-history', 'S2 share history checkbox'),
@@ -101,7 +105,10 @@ export const SENSITIVE_SELECTORS: readonly string[] = Object.values(UI).filter((
 export function checkSelectors(indexHtml: string): { present: UiKey[]; missing: UiKey[] } {
   const present: UiKey[] = [];
   const missing: UiKey[] = [];
-  for (const [key, spec] of Object.entries(UI) as [UiKey, SelectorSpec][]) (indexHtml.includes(spec.marker) ? present : missing).push(key);
+  for (const [key, spec] of Object.entries(UI) as [UiKey, SelectorSpec][]) {
+    const count = indexHtml.split(spec.marker).length - 1;
+    (count > 0 && (!spec.unique || count === 1) ? present : missing).push(key);
+  }
   return { present, missing };
 }
 
@@ -114,7 +121,7 @@ export const STEPS: readonly StepSpec[] = [
   { id: 'M1.2', after: ['M1.1'], milestone: 1, title: 'A sends message, creates task and doc with private canaries', needs: ['newThread', 'composer', 'newTask', 'taskDescriptionEdit', 'taskDescriptionEditor', 'taskSave', 'newDocument', 'newDocTitle', 'newDocSubmit', 'docModeChip', 'docEditor', 'recordRow'], assertion: 'rendered content equals canaries; verified author A' },
   { id: 'M1.3', after: ['M1.2'], milestone: 1, title: 'A invites B; B opens link and stays locked', needs: ['inviteNpub', 'inviteSubmit', 'inviteLink', 'joinBanner', 'acceptInvite', 'composerLocked'], assertion: 'B composers disabled; no canary in B DOM or storage' },
   { id: 'M1.4', after: ['M1.3'], milestone: 1, title: 'A confirms B with history; B unlocks and reads history', needs: ['refreshPending', 'pendingItem', 'shareHistory', 'confirmAccess', 'checkAccess', 'recordRow'], assertion: 'B renders all earlier canaries with verified author A' },
-  { id: 'M1.5', after: ['M1.4'], milestone: 1, title: 'B edits task and doc; A sees edit by B', needs: ['taskDescriptionEdit', 'taskDescriptionEditor', 'taskSave', 'docModeChip', 'docEditor', 'recordRow'], assertion: 'A renders editByB canary authored by B' },
+  { id: 'M1.5', after: ['M1.4'], milestone: 1, title: 'B edits task description and document body; A sees both edits by B', needs: ['taskDescriptionEdit', 'taskDescriptionEditor', 'taskSave', 'docModeChip', 'docEditor', 'recordRow'], assertion: 'A renders editByB canary authored by B' },
   { id: 'M1.6', after: ['M1.2'], milestone: 1, title: 'Member-without-grant profile C (invited, never confirmed) cannot read, compose, upload or search', needs: ['inviteNpub', 'inviteSubmit', 'inviteLink', 'acceptInvite', 'composerLocked', 'paletteOpen', 'searchInput'], assertion: 'no canary in C DOM, IndexedDB or localStorage; composers disabled' },
   { id: 'M1.7', after: ['M1.4'], milestone: 1, title: 'B locks then switches account; local plaintext purged', needs: ['lock', 'unlock', 'logout', 'loginExtension'], assertion: 'no canary plaintext in B IndexedDB, localStorage or search' },
   { id: 'M1.8', after: ['M1.4'], milestone: 1, title: 'A rotates while B offline; B accepts single missed roll', needs: ['rotate', 'rotationPreview', 'rotateConfirm', 'retrySharing', 'sync', 'notice', 'navChat', 'recordRow'], assertion: 'B (offline during roll) gets the durable roll grant: status "Key held on this device", renders postRollMessage verified; A shows no undelivered roll grants' },
@@ -122,13 +129,14 @@ export const STEPS: readonly StepSpec[] = [
   { id: 'M1.10', after: ['M1.4'], milestone: 1, title: 'A removes B without rotation; B fresh API denied', needs: ['sync', 'groupsMembersTab', 'membersTab', 'memberRemove', 'memberAdmin', 'memberRemovePreview', 'memberRemoveNpub', 'memberRemoveConfirm'], assertion: 'no fresh 2xx naming any protected id; >=1 denial; no streams used (else dedicated probe); no forced roll; afterRevokeByA never renders on B; retained earlier DOM copy accepted' },
   { id: 'M1.11', milestone: 1, title: 'Server-side canary scan, signer audit, live/sibling diff', needs: [], assertion: 'zero server-visible canary hits; no key material in pages' },
   { id: 'M2.0', milestone: 2, title: 'AP boot gate: restricted executor, real Pi + pinned model, private tmpfs, no swap, fresh egress', needs: [], assertion: 'env flag + model env; tmpfs noexec 0700 at executor dir; memory == memory-swap; pi present; not the deterministic executor; model-smoke passed after AP start' },
-  { id: 'M2.1', after: ['M2.0'], milestone: 2, title: 'Bot joins: UI invite (membership), token over stdin to AP accept-invite, holder confirms exact bot npub, AP self-installs', needs: ['loginExtension', 'createEncrypted', 'inviteNpub', 'inviteSubmit', 'inviteLink', 'refreshPending', 'pendingItem', 'shareHistory', 'confirmAccess'], assertion: 'token matches workspace/inviter/Tower; body keys exactly botNpub+inviteToken; pending invite state installed' },
+  { id: 'M2.1', after: ['M2.0'], milestone: 2, title: 'Bot joins: UI invite (membership), token over stdin to AP accept-invite, holder confirms exact bot npub, AP self-installs', needs: ['loginExtension', 'createEncrypted', 'inviteKindAgent', 'inviteNpub', 'inviteSubmit', 'inviteLink', 'refreshPending', 'pendingItem', 'shareHistory', 'confirmAccess'], assertion: 'bot invited as kind agent (actor kind agent); AP subscription via supported nstack-connect observed active before accept-invite; token matches workspace/inviter/Tower; body keys exactly botNpub+inviteToken; pending invite state installed' },
   { id: 'M2.2', after: ['M2.1'], milestone: 2, title: 'Bot answers from the earlier encrypted thread fact via thread_read', needs: ['newThread', 'composer', 'threadComposer', 'mentionResult', 'recordRow'], assertion: 'one verified bot reply carrying the fact suffix; binding judge (single claim/session, audit execution_id, digest, broker count) and emission counts clean; audit actions only thread_read' },
   { id: 'M2.3', after: ['M2.2'], milestone: 2, title: 'Egress re-proved after an owned AP restart with the model active', needs: [], assertion: 'new StartedAt later; fresh egress-probe zero failures incl model and gate namespaces' },
   { id: 'F.1', after: ['M1.1'], milestone: 3, title: 'Tampered ciphertext/author/route/metadata on pulled rows is never rendered as verified', needs: ['recordRow'], assertion: 'tampered record shows unverifiable/verify-failed, its canary never renders, no follow-up write; clean pull restores' },
   { id: 'F.2', after: ['M1.1'], milestone: 3, title: 'Accepted write whose response is lost reconciles without a duplicate', needs: ['composer', 'recordRow'], assertion: 'exactly one revision server-side and one rendered row; reconciliation observed' },
   { id: 'F.3', after: ['M1.1'], milestone: 3, title: 'Browser crash after an accepted rotation POST whose response is lost', needs: ['rotate', 'rotationPreview', 'rotateConfirm', 'pendingChange', 'retry'], assertion: 'reopened profile shows pending change; retry replays identical bytes; policy generation advances exactly once' },
-  { id: 'F.6', after: ['M2.2'], milestone: 3, title: 'Stale instruction after a policy roll is refused; explicit Ask again answers once', needs: ['threadComposer', 'mentionResult', 'rotate', 'rotateConfirm', 'staleInstruction', 'askAgain'], assertion: 'no completed claim for the stale instruction; stale notice visible; exactly one bot reply after resend' },
+  { id: 'F.6a', after: ['M2.2'], milestone: 3, title: 'Instruction composed offline is stale at admission after a roll by the same identity on another device; Ask again answers once', needs: ['threadComposer', 'mentionResult', 'backupPassphrase', 'exportBackup', 'backupText', 'restoreText', 'restoreBackup', 'workspaceRow', 'rotate', 'rotateConfirm', 'staleInstruction', 'askAgain'], assertion: 'Tower marks the instruction stale; no completed claim for it; stale notice visible; exactly one bot reply after Ask again (needs web resend fix)' },
+  { id: 'F.6b', after: ['M2.2'], milestone: 3, title: 'Policy roll after admission while the bot is paused: refused, no claim, no reply', needs: ['threadComposer', 'mentionResult', 'rotate', 'rotateConfirm'], assertion: 'AP refusal outcome for the instruction; no completed claim; no bot reply in the observation window' },
   { id: 'F.4', after: ['M2.2'], milestone: 3, title: 'AP restart mid-claim with the model held; same execution resumes once', needs: ['threadComposer', 'mentionResult'], assertion: 'claim lease 1 observed under hold; after restart same execution_id lease 2 completes; exactly one bot reply; fresh egress after restart' },
   { id: 'F.5', after: ['M2.2'], milestone: 3, title: 'Queued instruction, then bot removal before execution: nothing runs', needs: ['threadComposer', 'mentionResult', 'groupsMembersTab', 'membersTab', 'memberRemove', 'memberRemovePreview', 'memberRemoveNpub', 'memberRemoveConfirm'], assertion: 'instruction admitted and unclaimed while locked; after removal and release: no claim, no model connection, no reply' },
 ];

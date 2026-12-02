@@ -74,6 +74,8 @@ export function runNames(runId: string) {
     modelProbe: `${base}-model-probe`,
     // Harness-owned hold gate in front of the model (failure tests); never reachable from the Autopilot side.
     modelHold: `${base}-model-hold`,
+    // Model-only --internal network: the model and the gate's model side; the Autopilot is not attached.
+    modelNetwork: `${base}-model-int`,
     uidProbe: `${base}-uid-probe`,
     // compose-v0 topology (runs created before egress-v1); kept so their teardown stays exact.
     autopilotProject: `${base}-ap`,
@@ -89,7 +91,7 @@ export function runNames(runId: string) {
 export function ownedDockerNames(runId: string): string[] {
   const n = runNames(runId);
   return [
-    n.network, n.internalNetwork, n.egressNetwork,
+    n.network, n.internalNetwork, n.egressNetwork, n.modelNetwork,
     n.postgres, n.s3, n.relay, n.broker, n.autopilot, n.forwarder, n.netAdminProbe, n.model, n.modelProbe, n.modelHold, n.uidProbe, n.autopilotData,
     n.autopilotContainer, n.autopilotVolume,
   ];
@@ -522,29 +524,32 @@ export function modelHoldRunArgs(input: { internalNetwork: string; scriptPath: s
   ];
 }
 
-export type HoldEvent = { seq: number; received_at: string; released_at: string | null; status: string };
-export type HoldState = { held: boolean; events: HoldEvent[] };
+export type HoldEvent = { seq: number; received_at: string; held_at: string | null; released_at: string | null; status: string };
+/** heldAt is the gate's own clock time of the latest hold (never compare gate times with the host clock). */
+export type HoldState = { held: boolean; heldAt: string | null; events: HoldEvent[] };
 
 /** Parses the gate's JSON log lines into the latest hold state and one record per connection. */
 export function parseHoldLog(text: string): HoldState {
   const events = new Map<number, HoldEvent>();
   let held = false;
+  let heldAt: string | null = null;
   for (const line of text.split('\n')) {
     if (!line.startsWith('{')) continue;
     let entry: Record<string, unknown>;
     try { entry = JSON.parse(line); } catch { continue; }
-    if (entry.type === 'gate') held = entry.held === true;
+    if (entry.type === 'gate') { held = entry.held === true; if (held) heldAt = typeof entry.at === 'string' ? entry.at : null; }
     if (entry.type === 'conn' && typeof entry.seq === 'number') {
       const prior = events.get(entry.seq);
       events.set(entry.seq, {
         seq: entry.seq,
         received_at: String(entry.received_at ?? prior?.received_at ?? ''),
-        released_at: (entry.released_at as string | null | undefined) ?? prior?.released_at ?? null,
+        held_at: (entry.held_at as string | undefined) ?? prior?.held_at ?? null,
+        released_at: 'released_at' in entry ? (entry.released_at as string | null) : prior?.released_at ?? null,
         status: String(entry.status ?? prior?.status ?? 'unknown'),
       });
     }
   }
-  return { held, events: [...events.values()].sort((a, b) => a.seq - b.seq) };
+  return { held, heldAt, events: [...events.values()].sort((a, b) => a.seq - b.seq) };
 }
 
 /**

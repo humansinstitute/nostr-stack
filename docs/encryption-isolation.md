@@ -150,20 +150,31 @@ bun scripts/encryption-isolation/enc-iso.ts model-hold <run> hold|release|status
 
 - **Milestone 2 (real bot).** It needs a `--with-model --e1-executor` run and the `ap` and `model` gates. Steps, in order:
   - **M2.0 boot gate:** checks the restricted-executor flag, the pinned model env, the private executor tmpfs (`noexec`, mode 0700), no swap, `pi` and `node` present, no deterministic executor, and passing model-smoke evidence after the current AP start.
-  - **M2.1 bot join:** a normal UI invite, which also creates the membership. The `wm-e1-invite` v1 token is read from the link fragment, checked against the shared contract and the run, and sent only over stdin to the AP owner control plane (`accept-invite`, body keys exactly `botNpub` and `inviteToken`). The holder confirms the exact bot npub, and the AP poll self-installs the grant.
+  - **M2.1 bot join:**
+    1. A invites the bot as an agent through the normal Encryption invite form (`e1-invite-kind-agent`). This also creates the membership, and the bot must be an `agent` actor (read-only SQL).
+    2. The `wm-e1-invite` v1 token is read from the link fragment and checked against the shared contract and the run.
+    3. The bot's AP subscription is created through the supported `POST /api/agent-chat/nstack-connect`, with the workspace's public fields taken read-only from the run Tower's workspace row. The AP verifies them itself with a bot-signed `GET /descriptor`.
+    4. Exactly one active subscription for the bot and workspace on the run Tower must be observed before `accept-invite` (token and body over stdin only, keys exactly `botNpub` and `inviteToken`).
+    5. The holder confirms the exact bot npub, and the AP poll self-installs the grant.
   - **M2.2 the bot answers from the thread:**
     - **Setup:** the bot is paused with the control-plane `lock`. A starts a thread with a neutral root, posts the private fact as a reply, then asks a fixed question that excludes it, mentioning the bot through the normal picker.
     - **Before release:** the harness recomputes the expected `thread_read` digest from Tower revisions (read-only SQL), then releases the bot with `restore`.
     - **Pass:** exactly one verified bot reply carrying the fact. The binding judge must also pass: exactly one completed claim and one `e1-exec` session in the window, the `[workspace-e1-tool]` audit bound to that claim's `execution_id`/`instruction_uuid`, a digest match, and the broker `identity.read` count equal to the audit count. The audit actions must be `thread_read` only. The vendored ENC-03 read-only emission counts must show no bot instructions or notifications and exactly one reply revision.
   - **M2.3 egress after restart:** an ownership-verified `restart-autopilot`, a later `StartedAt`, and a fresh egress probe.
+- **Evidence reading rules.**
+  - **Audit records:** read only from the AP daily log files, windowed by byte position (no dedupe). A record counts only when it starts a line as `<ISO>Z [INFO] [workspace-e1-tool] {` (or `[capability-broker]`), ends at its own closing brace, and has exactly the audit entry's keys.
+  - **Claim binding:** the completed claim must be for the instruction the harness asked.
+  - **Clocks:** `t0` for Tower row windows comes from the run Postgres clock. Gate hold times come from the gate's own clock.
 - **Failure scenarios (bot):** these use the `lock`/`restore` pause and the model hold gate. There are no sleep races: waits use bounded polling on Tower instruction rows, AP claim and outcome rows and rendered rows, and duplicate checks keep a fixed observation window.
-  - **F.6:** a policy roll while the instruction is queued; it must be refused, then the explicit "Ask again" gets exactly one reply.
+  - **F.6b:** a policy roll after admission while the bot is paused; it must be refused, with no claim and no reply.
+  - **F.6a:** a question composed offline becomes stale at admission after a roll by the same identity on a second device (restored from backup, so the bot keeps its grant). The stale notice must appear, and "Ask again" must get exactly one reply. This depends on the web resend fix.
   - **F.4:** the claim is observed under hold, then the AP restarts (fresh egress); the same `execution_id` must complete once at a higher lease.
   - **F.5:** the instruction is observed queued, then the bot is removed; there must be no claim, no model connection and no reply.
 - **Failure scenarios (UI):** F.1 tampers pulled rows (ciphertext, author, route, metadata). F.2 loses the response to an accepted write; reconciliation must leave exactly one revision and one row. F.3 closes the browser after an accepted rotation POST whose response was withheld; the retry must replay identical bytes, and the generation must advance exactly once. All injections are made at the HTTP layer by the harness and are labelled as such.
-- **Model hold gate.** `enc-iso-<run>-model-hold` (`model-hold.ts`) is a fixed-target forwarder on the internal network in front of llama.cpp. The sidecar maps the canonical model port to it.
+- **Model hold gate.** `enc-iso-<run>-model-hold` (`model-hold.ts`) is a fixed-target forwarder in front of llama.cpp. The sidecar maps the canonical model port to it.
+  - **Networks:** the model joins only a model-only `--internal` network (`enc-iso-<run>-model-int`). The gate joins that network and the Autopilot's internal network. The egress probe proves the model's direct address is blocked from the Autopilot, with and without the key.
   - **Control:** only container signals on the exact owned container (`USR1` hold, `USR2` release); `model-hold` waits for the gate to confirm the new state.
-  - **Logging:** only `{seq, received_at, released_at, status}` per connection. No bodies, lengths or digests.
+  - **Logging:** only `{seq, received_at, held_at, released_at, status}` per connection. No bodies, lengths or digests.
   - **Scope:** it is a test control, not a security boundary. The egress probe also proves that the gate's namespace has no egress.
 - **Restricted executor launch.** `--e1-executor` adds a private `noexec,nosuid,nodev` 16 MiB tmpfs (mode 0700, owned by the image runtime user) at `/app/data/workspace-e1-executor`, and sets `--memory` equal to `--memory-swap` (no swap). No content exemption exists anywhere in the scan.
 
@@ -199,6 +210,7 @@ bun scripts/encryption-isolation/enc-iso.ts model-hold <run> hold|release|status
     - the Autopilot, broker, sidecar and model logs;
     - the model filesystem. It is verified read-only (no persistent prompt or slot cache), otherwise recorded `not_scanned` and failed.
   - **Transient exemption.** No hit is exempt in milestone 1. In milestone 2 only an agreed executor path that `docker inspect` reports as tmpfs is reported instead of failed; none is agreed yet.
+- **Key markers.** Plaintext key-bag and recovery markers (`nstack-key-bag`, `key_b64url`, `nstack-recovery-v1`) must be absent from every server-side source, raw or base64. The first two must also be absent from browser storage and the DOM.
 - **Local and browser checks.**
   - Locked and no-grant profiles are checked through the DOM, localStorage, sessionStorage, IndexedDB, CacheStorage, OPFS and cookies.
   - Request bodies are captured as bytes, together with sent WebSocket frames and every non-GET request.
