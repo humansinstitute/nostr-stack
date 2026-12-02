@@ -1,3 +1,4 @@
+import { isE1EncryptedWorkspace } from './workspace-e1-presence';
 import { createHash, randomUUID } from 'node:crypto';
 import { getDb } from '../db';
 import { getInsufficientCreditsBlock } from './billing';
@@ -36,6 +37,10 @@ async function authorized<T>(owner: string, app: string, signer: string, run: (t
     const workspaces = await tx`SELECT id FROM flightdeck_pg_workspaces WHERE workspace_owner_npub=${owner} FOR SHARE`;
     if (!canonical && !workspaces.length) fail('workspace_not_found', 404);
     if (!canonical && workspaces.length !== 1) fail('workspace_binding_ambiguous', 409);
+    // A binding to an E1 encrypted workspace accepts no plaintext app storage (fail closed).
+    if (!canonical) {
+      if (await isE1EncryptedWorkspace(workspaces[0].id, tx as any)) fail('unsupported_crypto_capability', 409);
+    }
     if (write) {
       const block = await getInsufficientCreditsBlock(owner, tx);
       if (block) fail(block.code || 'insufficient_credits', 402);

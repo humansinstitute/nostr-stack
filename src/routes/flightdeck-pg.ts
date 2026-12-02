@@ -52,12 +52,30 @@ import { Hono } from 'hono';
 import type { Context } from 'hono';
 import { createHash } from 'crypto';
 import { nip19 } from 'nostr-tools';
-import { getEffectiveRequestUrl, requireNip98AuthResolved, resolveNip98AuthHeader } from '../auth';
+import { getEffectiveRequestUrl, isResolvedAuthCurrent, requireNip98AuthResolved, resolveNip98AuthHeader } from '../auth';
 import { getTowerBuildInfo } from '../build-info';
 import { config } from '../config';
 import { getDb } from '../db';
 import { getTowerProfile } from '../services/tower-profile';
 import { createHostedSignup, HostedSignupError } from '../services/flightdeck-pg-hosted-signup';
+import {
+  E1_CAPABILITY_TOKEN,
+  E1HttpError,
+  E1_PLACEHOLDER,
+  checkE1WriteState,
+  e1StorageObjectAllowed,
+  isUuid as isE1Uuid,
+  npubToHex,
+  parseExpectedIntField,
+  persistE1Write,
+  rejectE1PlaintextFields,
+  resolveE1DocRevisionStorageObject,
+  resolveWorkspaceE1State,
+  serializeWorkspaceE1Summary,
+  validateE1NeutralChannelName,
+  validateE1NeutralScopeName,
+  verifyE1ContentAdmission,
+} from '../services/workspace-e1-store';
 import { evaluateWappManagement, WappManagementError } from '../services/wapp-management';
 import {
   getStorageDownloadUrl,
@@ -1808,6 +1826,19 @@ async function flightDeckPgGroupExists(
   return Boolean(group);
 }
 
+function e1JsonError(c: Context, error: unknown, identity: FlightDeckPgIdentity): Response {
+  if (error instanceof E1HttpError) {
+    return c.json({
+      error: error.message,
+      code: error.code,
+      status: error.status,
+      identity,
+      ...error.extra,
+    }, error.status);
+  }
+  throw error;
+}
+
 flightDeckPgRouter.get('/service', async (c) => {
   const auth = await requireNip98AuthResolved(c);
   if (auth instanceof Response) return auth;
@@ -1824,7 +1855,12 @@ flightDeckPgRouter.get('/service', async (c) => {
       version: getTowerBuildInfo().version,
       schema_version: 1,
     },
-    capabilities: [...flightDeckPgCapabilities, ...(inboxApiEnabled() ? ['notifications_inbox_v1'] : []), ...(agentNotificationApiEnabled() ? ['agent_notifications_v1'] : [])],
+    capabilities: [
+      ...flightDeckPgCapabilities,
+      E1_CAPABILITY_TOKEN,
+      ...(inboxApiEnabled() ? ['notifications_inbox_v1'] : []),
+      ...(agentNotificationApiEnabled() ? ['agent_notifications_v1'] : []),
+    ],
     record_sync: {...recordSyncDiscovery,...prioritySyncDiscovery,cache_adoption:recordAdoptionDiscovery},
     links: {
       workspace_descriptor_template: '/api/v4/flightdeck-pg/workspaces/{workspaceId}/descriptor',
@@ -1848,10 +1884,24 @@ flightDeckPgRouter.get('/workspaces', async (c) => {
     appNpub,
     limit: parseLimit(c),
   });
+  const summaries = await Promise.all(workspaces.map(async (workspace) => {
+    const base = serializeFlightDeckPgWorkspaceSummary(workspace, { towerBaseUrl });
+    const e1State = await resolveWorkspaceE1State(workspace.workspace.id);
+    const e1Summary = serializeWorkspaceE1Summary(e1State);
+    const caps = base.capabilities.includes(E1_CAPABILITY_TOKEN)
+      ? base.capabilities
+      : [...base.capabilities, E1_CAPABILITY_TOKEN];
+    return {
+      ...base,
+      capabilities: caps,
+      e1: e1Summary,
+      encryption: e1Summary,
+    };
+  }));
 
   return c.json({
     identity: buildFlightDeckPgIdentity(null, appNpub ?? appNpubFromRequest(c)),
-    workspaces: workspaces.map((workspace) => serializeFlightDeckPgWorkspaceSummary(workspace, { towerBaseUrl })),
+    workspaces: summaries,
     next_cursor: null,
   });
 });
@@ -2120,9 +2170,24 @@ flightDeckPgRouter.get('/workspaces/:workspaceId/descriptor', async (c) => {
   });
   if (!decision.allowed) return authorizationError(c, decision, identity, 'workspace.read');
 
-  return c.json(serializeFlightDeckPgWorkspaceDescriptor(context.workspace, {
+  const e1State = await resolveWorkspaceE1State(context.workspace.id);
+  const e1Summary = serializeWorkspaceE1Summary(e1State);
+  const descriptor = serializeFlightDeckPgWorkspaceDescriptor(context.workspace, {
     towerBaseUrl: getEffectiveRequestUrl(c.req.raw).origin,
-  }));
+  });
+  const caps = descriptor.capabilities.includes(E1_CAPABILITY_TOKEN)
+    ? descriptor.capabilities
+    : [...descriptor.capabilities, E1_CAPABILITY_TOKEN];
+  return c.json({
+    ...descriptor,
+    capabilities: caps,
+    e1: e1Summary,
+    encryption: e1Summary,
+    links: {
+      ...descriptor.links,
+      encryption_state: `/api/v4/flightdeck-pg/workspaces/${encodeURIComponent(context.workspace.id)}/encryption/state`,
+    },
+  });
 });
 
 flightDeckPgRouter.get('/workspaces/:workspaceId/connection-envelope', async (c) => {
@@ -2670,6 +2735,15 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/storage/prepare', async (c) =>
 
   const body = await readJsonBody(c) as PrepareStorageInput | null;
   if (!body) return validationError(c, identity, [{ path: 'body', code: 'invalid_json', message: 'body must be valid JSON' }]);
+  const e1State = await resolveWorkspaceE1State(context.workspace.id);
+  if (e1State && !e1StorageObjectAllowed(body as unknown as Record<string, unknown>)) {
+    return c.json({
+      error: 'encrypted workspaces require private storage objects with file_name=nstack-e1.bin, content_type=application/octet-stream, and empty metadata',
+      code: 'plaintext_write_rejected',
+      status: 422,
+      identity,
+    }, 422);
+  }
   if (!body?.content_type) return validationError(c, identity, [{ path: 'content_type', code: 'required', message: 'content_type required' }]);
   const metadata = optionalObject(body.metadata);
   if (metadata === null) return validationError(c, identity, [{ path: 'metadata', code: 'invalid', message: 'metadata must be an object when provided' }]);
@@ -4049,6 +4123,13 @@ flightDeckPgRouter.get('/workspaces/:workspaceId/events/stream', async (c) => {
         if (closed || inFlight) return;
         inFlight = true;
         try {
+          // The transport key itself must still act for this user (ws_key revocation/rotation).
+          if (!await isResolvedAuthCurrent(auth)) {
+            controller.enqueue(encodeSseFrame({ event: 'flightdeck_pg.error', data: { error: 'workspace_access_revoked' } }));
+            close();
+            controller.close();
+            return;
+          }
           // A connection is not an authority snapshot. Group edges, membership
           // and login grants can change while this stream remains open.
           const currentContext = await resolveFlightDeckPgRequestContext({
@@ -4094,7 +4175,7 @@ flightDeckPgRouter.get('/workspaces/:workspaceId/events/stream', async (c) => {
           const afterLoadContext = await resolveFlightDeckPgRequestContext({
             workspaceId: context.workspace.id, actorNpub: auth.userNpub,
           });
-          if (!afterLoadContext.membership) {
+          if (!afterLoadContext.membership || !await isResolvedAuthCurrent(auth)) {
             controller.enqueue(encodeSseFrame({ event: 'flightdeck_pg.error', data: { error: 'workspace_access_revoked' } }));
             close();
             controller.close();
@@ -4851,6 +4932,23 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/scopes', async (c) => {
   });
   if (!decision.allowed) return authorizationError(c, decision, identity, 'scope.create');
 
+  const e1State = await resolveWorkspaceE1State(context.workspace.id);
+  if (e1State) {
+    if (body.description !== undefined && body.description !== null && String(body.description).trim() !== '') {
+      return c.json({
+        error: 'encrypted workspaces forbid clear scope descriptions (must be null or omitted)',
+        code: 'plaintext_write_rejected',
+        status: 422,
+        identity,
+      }, 422);
+    }
+    try {
+      validateE1NeutralScopeName(name);
+    } catch (error) {
+      return e1JsonError(c, error, identity);
+    }
+  }
+
   try {
     const payload = await getDb().begin(async (tx) => {
       const sql = asDbClient(tx);
@@ -5128,6 +5226,31 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/scopes/:scopeId/channels', asy
       resource: { type: 'scope', scopeId },
     });
     if (!decision.allowed) return authorizationError(c, decision, identity, 'channel.create');
+  }
+
+  const e1State = await resolveWorkspaceE1State(context.workspace.id);
+  if (e1State) {
+    if (body.description !== undefined && body.description !== null && String(body.description).trim() !== '') {
+      return c.json({
+        error: 'encrypted workspaces forbid clear channel descriptions (must be null or omitted)',
+        code: 'plaintext_write_rejected',
+        status: 422,
+        identity,
+      }, 422);
+    }
+    if (Object.keys(metadata).length > 0) {
+      return c.json({
+        error: 'encrypted workspaces forbid clear channel metadata on channel creation',
+        code: 'plaintext_write_rejected',
+        status: 422,
+        identity,
+      }, 422);
+    }
+    try {
+      validateE1NeutralChannelName(name);
+    } catch (error) {
+      return e1JsonError(c, error, identity);
+    }
   }
 
   try {
@@ -6357,6 +6480,284 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/channels/:channelId/messages',
   const body = await readJsonBody(c);
   if (!body) return validationError(c, identity, [{ path: 'body', code: 'invalid_json', message: 'body must be valid JSON' }]);
 
+  const e1State = await resolveWorkspaceE1State(context.workspace.id);
+  if (!e1State && body.e1 !== undefined) {
+    return jsonError(c, 409, 'unsupported_crypto_capability', 'workspace is not encrypted; E1 writes require a greenfield encrypted workspace', identity);
+  }
+  if (e1State) {
+    const decision = await authorizeFlightDeckPgOperation({
+      actorNpub: auth.userNpub,
+      appNpub: context.workspace.app_npub,
+      workspaceId: context.workspace.id,
+      permission: 'channel.write',
+      resource: { type: 'channel', channelId },
+    });
+    if (!decision.allowed) return authorizationError(c, decision, identity, 'channel.write');
+
+    const channel = await resolveFlightDeckPgChannel(context.workspace.id, channelId);
+    if (!channel) return jsonError(c, 404, 'channel_not_found', 'Flight Deck PG channel not found', identity);
+
+    try {
+      rejectE1PlaintextFields(body, ['e1', 'expected_policy_generation', 'expected_membership_revision', 'thread_id', 'create_thread']);
+      if (!body.e1 || typeof body.e1 !== 'object' || Array.isArray(body.e1)) {
+        throw new E1HttpError(422, 'plaintext_write_rejected', 'encrypted workspaces require e1 object');
+      }
+      const expectedPolicyGeneration = parseExpectedIntField(body.expected_policy_generation, 'expected_policy_generation', true)!;
+      const expectedMembershipRevision = parseExpectedIntField(body.expected_membership_revision, 'expected_membership_revision', false);
+      const requestedThreadId = typeof body.thread_id === 'string' && body.thread_id.trim() ? body.thread_id.trim() : null;
+      const createThread = body.create_thread === true;
+      if (body.create_thread !== undefined && typeof body.create_thread !== 'boolean') {
+        return validationError(c, identity, [{ path: 'create_thread', code: 'invalid', message: 'create_thread must be a boolean' }]);
+      }
+      if (createThread && requestedThreadId) {
+        return validationError(c, identity, [{ path: 'thread_id', code: 'conflict', message: 'thread_id cannot be combined with create_thread' }]);
+      }
+      if (requestedThreadId) {
+        const existingThread = await resolveFlightDeckPgThread(context.workspace.id, requestedThreadId);
+        if (!existingThread || existingThread.channel_id !== channel.id) {
+          return jsonError(c, 404, 'thread_not_found', 'Flight Deck PG thread not found in this channel', identity);
+        }
+      }
+      const threadMode: 'none' | 'root' | 'reply' = createThread ? 'root' : requestedThreadId ? 'reply' : 'none';
+      const admission = await verifyE1ContentAdmission({
+        e1: body.e1 as Record<string, unknown>,
+        route: {
+          workspaceId: context.workspace.id,
+          family: 'message',
+          channelId: channel.id,
+          scopeId: channel.scope_id,
+          operation: 'create',
+          threadMode,
+          threadId: requestedThreadId,
+        },
+        actorPubkey: npubToHex(auth.userNpub),
+        state: e1State,
+        nowSeconds: Math.floor(Date.now() / 1000),
+      });
+
+      const e1Payload = await getDb().begin(async (tx) => {
+        const sql = asDbClient(tx);
+        const txDecision = await authorizeFlightDeckPgOperation({
+          actorNpub: auth.userNpub,
+          appNpub: context.workspace.app_npub,
+          workspaceId: context.workspace.id,
+          permission: 'channel.write',
+          resource: { type: 'channel', channelId: channel.id },
+        }, sql);
+        if (!txDecision.allowed) {
+          throw new E1HttpError(403, 'permission_denied', 'Actor does not have channel.write permission', {
+            required_permission: 'channel.write',
+            reason: txDecision.reason,
+          });
+        }
+        const writeState = await checkE1WriteState({
+          workspaceId: context.workspace.id,
+          appNpub: context.workspace.app_npub,
+          channelId: channel.id,
+          admission,
+          expectedPolicyGeneration,
+          expectedMembershipRevision,
+          recordTable: 'flightdeck_pg_messages',
+          threadMustBeNew: createThread,
+        }, sql);
+        if (writeState.kind === 'replay') {
+          const existingMessage = await resolveFlightDeckPgMessage(context.workspace.id, writeState.recordId, sql);
+          const existingThread = existingMessage?.thread_id
+            ? await resolveFlightDeckPgThread(context.workspace.id, existingMessage.thread_id, sql)
+            : null;
+          return {
+            replayed: true as const,
+            message: existingMessage!,
+            thread: existingThread,
+            receipts: { content: writeState.contentReceipt, instruction: writeState.instructionReceipt },
+          };
+        }
+
+        const createdThread = createThread
+          ? await createFlightDeckPgThread({
+              id: admission.header.thread_uuid,
+              workspaceId: context.workspace.id,
+              channel,
+              title: E1_PLACEHOLDER,
+              latest: E1_PLACEHOLDER,
+              metadata: { e1: { v: 1, encrypted: true, source_message_id: admission.header.record_uuid } },
+              actorId: context.actor.id,
+            }, sql)
+          : null;
+        const message = await createFlightDeckPgMessage({
+          id: admission.header.record_uuid,
+          workspaceId: context.workspace.id,
+          channel,
+          body: E1_PLACEHOLDER,
+          threadId: createdThread?.id ?? requestedThreadId,
+          metadata: { e1: admission.metadataE1 },
+          actorId: context.actor.id,
+          clientRequestId: null,
+          clientRequestHash: null,
+        }, sql);
+        Object.assign(message, {
+          created_by_actor_npub: auth.userNpub,
+          created_by_actor_label: context.actor.display_name,
+        });
+        const thread = createdThread
+          ? await attachFlightDeckPgThreadSourceMessage({
+              workspaceId: context.workspace.id,
+              threadId: createdThread.id,
+              sourceMessageId: message.id,
+              latest: E1_PLACEHOLDER,
+              actorId: context.actor.id,
+            }, sql)
+          : requestedThreadId
+            ? await touchFlightDeckPgThreadAfterMessage({
+                workspaceId: context.workspace.id,
+                threadId: requestedThreadId,
+                latest: E1_PLACEHOLDER,
+                actorId: context.actor.id,
+              }, sql)
+            : null;
+        const activity = thread
+          ? await advanceFlightDeckPgResourceActivity({ workspaceId: context.workspace.id, actorId: context.actor.id, resourceType: 'thread', resourceId: thread.id }, sql)
+          : null;
+        if (activity && thread) thread.activity_version = activity.resource.activity_version;
+        const viewStateOutbox = activity
+          ? await createFlightDeckPgResourceViewStateOutboxEvent({ workspaceId: context.workspace.id, actorId: context.actor.id, state: activity.state, activityVersion: Number(activity.resource.activity_version) }, sql)
+          : null;
+
+        const receipts = await persistE1Write({
+          workspaceId: context.workspace.id,
+          family: 'message',
+          channelId: channel.id,
+          scopeId: channel.scope_id,
+          threadId: message.thread_id,
+          admission,
+          recordRowVersion: message.row_version,
+          actorId: context.actor.id,
+          dispatchedRecipients: writeState.dispatchedRecipients,
+        }, sql);
+
+        const messageAuditId = await writeFlightDeckPgAudit({
+          workspaceId: context.workspace.id,
+          actorId: context.actor.id,
+          action: 'message.create',
+          resourceType: 'message',
+          resourceId: message.id,
+          metadata: { channel_id: channel.id, scope_id: channel.scope_id, thread_id: message.thread_id, e1_encrypted: true },
+        }, sql);
+        const messageOutbox = await createFlightDeckPgChatOutboxEvent({
+          workspaceId: context.workspace.id,
+          scopeId: message.scope_id,
+          channelId: message.channel_id,
+          actorId: context.actor.id,
+          eventType: 'flightdeck_pg.message.created',
+          entityType: 'message',
+          entityId: message.id,
+          operation: 'created',
+          entityRowVersion: message.row_version,
+          payload: {
+            event_type: 'message.created',
+            e1_encrypted: true,
+            workspace_id: message.workspace_id,
+            scope_id: message.scope_id,
+            channel_id: message.channel_id,
+            thread_id: message.thread_id,
+            entity_type: 'message',
+            entity_id: message.id,
+            actor_id: context.actor.id,
+            actor_npub: auth.userNpub,
+            created_at: message.created_at,
+            e1: {
+              v: 1,
+              epoch: admission.header.epoch,
+              key_id: admission.header.key_id,
+              policy_generation: admission.header.policy_generation,
+              revision_write_uuid: admission.header.revision_write_uuid,
+              content_digest: admission.manifest.content_digest,
+              m_event_id: admission.mEvent.id,
+              ...(receipts.instructionReceipt
+                ? {
+                    instruction_uuid: receipts.instructionReceipt.instruction_uuid,
+                    instruction_status: receipts.instructionReceipt.status,
+                  }
+                : {}),
+            },
+            e1_notify_pubkeys: admission.manifest.notify_pubkeys,
+          },
+        }, sql);
+
+        let threadOutbox = null;
+        let threadOperation: 'thread.create' | 'thread.update' | null = null;
+        if (thread) {
+          threadOperation = createdThread ? 'thread.create' : 'thread.update';
+          await writeFlightDeckPgAudit({
+            workspaceId: context.workspace.id,
+            actorId: context.actor.id,
+            action: threadOperation,
+            resourceType: 'thread',
+            resourceId: thread.id,
+            metadata: { channel_id: channel.id, scope_id: channel.scope_id, source_message_id: thread.source_message_id, message_id: message.id, e1_encrypted: true },
+          }, sql);
+          threadOutbox = await createFlightDeckPgChatOutboxEvent({
+            workspaceId: context.workspace.id,
+            scopeId: thread.scope_id,
+            channelId: thread.channel_id,
+            actorId: context.actor.id,
+            eventType: createdThread ? 'flightdeck_pg.thread.created' : 'flightdeck_pg.thread.updated',
+            entityType: 'thread',
+            entityId: thread.id,
+            operation: createdThread ? 'created' : 'updated',
+            entityRowVersion: thread.row_version,
+            payload: {
+              e1_encrypted: true,
+              thread_id: thread.id,
+              source_message_id: thread.source_message_id,
+              activity_version: Number(thread.activity_version),
+            },
+          }, sql);
+        }
+        return {
+          replayed: false as const,
+          message,
+          thread,
+          receipts: { content: receipts.contentReceipt, instruction: receipts.instructionReceipt },
+          auditId: messageAuditId,
+          outbox: messageOutbox,
+          threadOutbox,
+          viewStateOutbox,
+          threadOperation,
+        };
+      });
+
+      if (e1Payload.replayed) {
+        return c.json({
+          identity,
+          message: serializeFlightDeckPgMessage(e1Payload.message),
+          ...(e1Payload.thread ? { thread: serializeFlightDeckPgThread(e1Payload.thread) } : {}),
+          e1_receipts: e1Payload.receipts,
+          created: false,
+          replayed: true,
+        }, 200);
+      }
+
+      await evaluateFlightDeckPgNotificationOutboxEvent(e1Payload.outbox.id).catch(() => undefined);
+      return c.json({
+        identity,
+        message: serializeFlightDeckPgMessage(e1Payload.message),
+        ...(e1Payload.thread ? { thread: serializeFlightDeckPgThread(e1Payload.thread) } : {}),
+        e1_receipts: e1Payload.receipts,
+        audit: { event_id: e1Payload.auditId, operation: 'message.create', actor_npub: auth.userNpub },
+        outbox: e1Payload.outbox,
+        ...(e1Payload.threadOutbox ? { thread_outbox: e1Payload.threadOutbox } : {}),
+        ...(e1Payload.viewStateOutbox ? { view_state_outbox: e1Payload.viewStateOutbox } : {}),
+        ...(e1Payload.threadOperation ? { thread_operation: e1Payload.threadOperation } : {}),
+        attachment_links: [],
+        created: true,
+        replayed: false,
+      }, 201);
+    } catch (error) {
+      return e1JsonError(c, error, identity);
+    }
+  }
+
   const messageBody = String(body.body || '').trim();
   const requestedThreadId = typeof body.thread_id === 'string' && body.thread_id.trim() ? body.thread_id.trim() : null;
   const createThread = body.create_thread === true;
@@ -6690,6 +7091,200 @@ flightDeckPgRouter.patch('/workspaces/:workspaceId/messages/:messageId', async (
   if (!message) return jsonError(c, 404, 'message_not_found', 'Flight Deck PG message not found', identity);
   if (message.created_by_actor_id !== context.actor.id) {
     return jsonError(c, 403, 'message_author_required', 'Only the message author may edit this message', identity);
+  }
+
+  const e1State = await resolveWorkspaceE1State(context.workspace.id);
+  if (!e1State && body.e1 !== undefined) {
+    return jsonError(c, 409, 'unsupported_crypto_capability', 'workspace is not encrypted; E1 writes require a greenfield encrypted workspace', identity);
+  }
+  if (e1State) {
+    const decision = await authorizeFlightDeckPgOperation({
+      actorNpub: auth.userNpub,
+      appNpub: context.workspace.app_npub,
+      workspaceId: context.workspace.id,
+      permission: 'channel.write',
+      resource: { type: 'channel', channelId: message.channel_id },
+    });
+    if (!decision.allowed) return authorizationError(c, decision, identity, 'channel.write');
+
+    try {
+      rejectE1PlaintextFields(body, ['e1', 'expected_policy_generation', 'expected_membership_revision']);
+      if (!body.e1 || typeof body.e1 !== 'object' || Array.isArray(body.e1)) {
+        throw new E1HttpError(422, 'plaintext_write_rejected', 'encrypted workspaces require e1 object');
+      }
+      const expectedPolicyGeneration = parseExpectedIntField(body.expected_policy_generation, 'expected_policy_generation', true)!;
+      const expectedMembershipRevision = parseExpectedIntField(body.expected_membership_revision, 'expected_membership_revision', false);
+      const existingThread = message.thread_id
+        ? await resolveFlightDeckPgThread(context.workspace.id, message.thread_id)
+        : null;
+      const threadMode: 'none' | 'root' | 'reply' = message.thread_id
+        ? (existingThread?.source_message_id === message.id ? 'root' : 'reply')
+        : 'none';
+
+      const admission = await verifyE1ContentAdmission({
+        e1: body.e1 as Record<string, unknown>,
+        route: {
+          workspaceId: context.workspace.id,
+          family: 'message',
+          channelId: message.channel_id,
+          scopeId: message.scope_id,
+          operation: 'update',
+          recordId: message.id,
+          threadMode,
+          threadId: message.thread_id,
+        },
+        actorPubkey: npubToHex(auth.userNpub),
+        state: e1State,
+        nowSeconds: Math.floor(Date.now() / 1000),
+      });
+
+      const e1Payload = await getDb().begin(async (tx) => {
+        const sql = asDbClient(tx);
+        const txDecision = await authorizeFlightDeckPgOperation({
+          actorNpub: auth.userNpub,
+          appNpub: context.workspace.app_npub,
+          workspaceId: context.workspace.id,
+          permission: 'channel.write',
+          resource: { type: 'channel', channelId: message.channel_id },
+        }, sql);
+        if (!txDecision.allowed) {
+          throw new E1HttpError(403, 'permission_denied', 'Actor does not have channel.write permission', {
+            required_permission: 'channel.write',
+            reason: txDecision.reason,
+          });
+        }
+        const [locked] = await sql<FlightDeckPgMessageRow[]>`
+          SELECT * FROM flightdeck_pg_messages
+          WHERE workspace_id = ${context.workspace.id} AND id = ${messageId} AND deleted_at IS NULL
+          FOR UPDATE
+        `;
+        if (!locked) throw new E1HttpError(404, 'message_not_found', 'Flight Deck PG message not found');
+
+        const writeState = await checkE1WriteState({
+          workspaceId: context.workspace.id,
+          appNpub: context.workspace.app_npub,
+          channelId: locked.channel_id,
+          admission,
+          expectedPolicyGeneration,
+          expectedMembershipRevision,
+          currentRowVersion: Number(locked.row_version),
+          recordTable: 'flightdeck_pg_messages',
+        }, sql);
+        if (writeState.kind === 'replay') {
+          Object.assign(locked, { created_by_actor_npub: auth.userNpub, created_by_actor_label: context.actor.display_name });
+          return {
+            replayed: true as const,
+            message: locked,
+            receipts: { content: writeState.contentReceipt, instruction: writeState.instructionReceipt },
+          };
+        }
+
+        const updated = await updateFlightDeckPgMessage({
+          workspaceId: context.workspace.id,
+          messageId,
+          body: E1_PLACEHOLDER,
+          metadata: { e1: admission.metadataE1 },
+          actorId: context.actor.id,
+          rowVersion: Number(locked.row_version),
+        }, sql);
+        if (!updated) throw new E1HttpError(409, 'stale_row_version', 'Message row_version is stale');
+        Object.assign(updated, { created_by_actor_npub: auth.userNpub, created_by_actor_label: context.actor.display_name });
+
+        const receipts = await persistE1Write({
+          workspaceId: context.workspace.id,
+          family: 'message',
+          channelId: updated.channel_id,
+          scopeId: updated.scope_id,
+          threadId: updated.thread_id,
+          admission,
+          recordRowVersion: updated.row_version,
+          actorId: context.actor.id,
+          dispatchedRecipients: writeState.dispatchedRecipients,
+        }, sql);
+
+        const auditId = await writeFlightDeckPgAudit({
+          workspaceId: context.workspace.id,
+          actorId: context.actor.id,
+          action: 'message.revise',
+          resourceType: 'message',
+          resourceId: updated.id,
+          metadata: { channel_id: updated.channel_id, scope_id: updated.scope_id, thread_id: updated.thread_id, row_version: updated.row_version, e1_encrypted: true },
+        }, sql);
+        const outbox = await createFlightDeckPgChatOutboxEvent({
+          workspaceId: context.workspace.id,
+          scopeId: updated.scope_id,
+          channelId: updated.channel_id,
+          actorId: context.actor.id,
+          eventType: 'flightdeck_pg.message.revised',
+          entityType: 'message',
+          entityId: updated.id,
+          operation: 'updated',
+          entityRowVersion: updated.row_version,
+          payload: {
+            event_type: 'message.revised',
+            e1_encrypted: true,
+            workspace_id: updated.workspace_id,
+            scope_id: updated.scope_id,
+            channel_id: updated.channel_id,
+            thread_id: updated.thread_id,
+            entity_type: 'message',
+            entity_id: updated.id,
+            message_id: updated.id,
+            revision: updated.row_version,
+            actor_id: context.actor.id,
+            actor_npub: auth.userNpub,
+            updated_at: updated.updated_at,
+            e1: {
+              v: 1,
+              epoch: admission.header.epoch,
+              key_id: admission.header.key_id,
+              policy_generation: admission.header.policy_generation,
+              revision_write_uuid: admission.header.revision_write_uuid,
+              content_digest: admission.manifest.content_digest,
+              m_event_id: admission.mEvent.id,
+              ...(receipts.instructionReceipt
+                ? {
+                    instruction_uuid: receipts.instructionReceipt.instruction_uuid,
+                    instruction_status: receipts.instructionReceipt.status,
+                  }
+                : {}),
+            },
+            e1_notify_pubkeys: admission.manifest.notify_pubkeys,
+          },
+        }, sql);
+        return {
+          replayed: false as const,
+          message: updated,
+          receipts: { content: receipts.contentReceipt, instruction: receipts.instructionReceipt },
+          auditId,
+          outbox,
+        };
+      });
+
+      if (e1Payload.replayed) {
+        return c.json({
+          identity,
+          message: serializeFlightDeckPgMessage(e1Payload.message),
+          revision: e1Payload.message.row_version,
+          e1_receipts: e1Payload.receipts,
+          replayed: true,
+        }, 200);
+      }
+
+      await evaluateFlightDeckPgNotificationOutboxEvent(e1Payload.outbox.id).catch(() => undefined);
+      return c.json({
+        identity,
+        message: serializeFlightDeckPgMessage(e1Payload.message),
+        revision: e1Payload.message.row_version,
+        e1_receipts: e1Payload.receipts,
+        audit: { event_id: e1Payload.auditId, operation: 'message.revise', actor_npub: auth.userNpub },
+        outbox: e1Payload.outbox,
+        attachment_links: [],
+        replayed: false,
+      }, 200);
+    } catch (error) {
+      return e1JsonError(c, error, identity);
+    }
   }
 
   const rowVersion = optionalRowVersion({ row_version: body.row_version });
@@ -7063,6 +7658,190 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/channels/:channelId/docs', asy
 
   const body = await readJsonBody(c);
   if (!body) return validationError(c, identity, [{ path: 'body', code: 'invalid_json', message: 'body must be valid JSON' }]);
+
+  const e1State = await resolveWorkspaceE1State(context.workspace.id);
+  if (!e1State && body.e1 !== undefined) {
+    return jsonError(c, 409, 'unsupported_crypto_capability', 'workspace is not encrypted; E1 writes require a greenfield encrypted workspace', identity);
+  }
+  if (e1State) {
+    const access = await authorizeFlightDeckPgStorageAttach({
+      actorNpub: auth.userNpub,
+      appNpub: context.workspace.app_npub,
+      workspaceId: context.workspace.id,
+      entityType: 'doc',
+      channelId,
+    });
+    if (!access.allowed) return storageAuthorizationError(c, access, identity, 'doc.write or channel.write');
+
+    const channel = await resolveFlightDeckPgChannel(context.workspace.id, channelId);
+    if (!channel) return jsonError(c, 404, 'channel_not_found', 'Flight Deck PG channel not found', identity);
+
+    try {
+      rejectE1PlaintextFields(body, ['e1', 'expected_policy_generation', 'expected_membership_revision']);
+      if (!body.e1 || typeof body.e1 !== 'object' || Array.isArray(body.e1)) {
+        throw new E1HttpError(422, 'plaintext_write_rejected', 'encrypted workspaces require e1 object');
+      }
+      const expectedPolicyGeneration = parseExpectedIntField(body.expected_policy_generation, 'expected_policy_generation', true)!;
+      const expectedMembershipRevision = parseExpectedIntField(body.expected_membership_revision, 'expected_membership_revision', false);
+
+      const admission = await verifyE1ContentAdmission({
+        e1: body.e1 as Record<string, unknown>,
+        route: {
+          workspaceId: context.workspace.id,
+          family: 'document',
+          channelId: channel.id,
+          scopeId: channel.scope_id,
+          operation: 'create',
+          threadMode: 'none',
+        },
+        actorPubkey: npubToHex(auth.userNpub),
+        state: e1State,
+        nowSeconds: Math.floor(Date.now() / 1000),
+      });
+
+      const e1Payload = await getDb().begin(async (tx) => {
+        const sql = asDbClient(tx);
+        const txAccess = await authorizeFlightDeckPgStorageAttach({
+          actorNpub: auth.userNpub,
+          appNpub: context.workspace.app_npub,
+          workspaceId: context.workspace.id,
+          entityType: 'doc',
+          channelId: channel.id,
+        }, sql);
+        if (!txAccess.allowed) {
+          throw new E1HttpError(403, 'permission_denied', 'Actor lacks doc.write or channel.write permission', {
+            required_permission: 'doc.write or channel.write',
+            reason: txAccess.decision.reason,
+          });
+        }
+        const writeState = await checkE1WriteState({
+          workspaceId: context.workspace.id,
+          appNpub: context.workspace.app_npub,
+          channelId: channel.id,
+          admission,
+          expectedPolicyGeneration,
+          expectedMembershipRevision,
+          recordTable: 'flightdeck_pg_docs',
+        }, sql);
+        if (writeState.kind === 'replay') {
+          const existingDoc = await resolveFlightDeckPgDoc(context.workspace.id, writeState.recordId, sql);
+          return {
+            replayed: true as const,
+            doc: existingDoc!,
+            receipts: { content: writeState.contentReceipt, instruction: writeState.instructionReceipt },
+          };
+        }
+
+        const doc = await createFlightDeckPgDoc({
+          id: admission.header.record_uuid,
+          workspaceId: context.workspace.id,
+          channel,
+          storageObjectId: admission.storageObjectId!,
+          title: E1_PLACEHOLDER,
+          summary: null,
+          metadata: { e1: admission.metadataE1 },
+          actorId: context.actor.id,
+        }, sql);
+        await snapshotFlightDeckPgDocVersion({ doc, actorId: context.actor.id, operation: 'created' }, sql);
+        const link = await createFlightDeckPgStorageLink({
+          workspaceId: context.workspace.id,
+          channelId: channel.id,
+          entityType: 'doc',
+          entityId: doc.id,
+          storageObjectId: admission.storageObjectId!,
+          metadata: { doc_id: doc.id, e1_encrypted: true },
+          createdByActorId: context.actor.id,
+        }, sql);
+
+        const receipts = await persistE1Write({
+          workspaceId: context.workspace.id,
+          family: 'document',
+          channelId: channel.id,
+          scopeId: channel.scope_id,
+          threadId: null,
+          admission,
+          recordRowVersion: doc.row_version,
+          actorId: context.actor.id,
+          dispatchedRecipients: writeState.dispatchedRecipients,
+        }, sql);
+
+        const auditId = await writeFlightDeckPgAudit({
+          workspaceId: context.workspace.id,
+          actorId: context.actor.id,
+          action: 'doc.create',
+          resourceType: 'doc',
+          resourceId: doc.id,
+          metadata: { channel_id: channel.id, scope_id: channel.scope_id, storage_object_id: admission.storageObjectId, storage_link_id: link.id, e1_encrypted: true },
+        }, sql);
+        const outbox = await createFlightDeckPgDocOutboxEvent({
+          workspaceId: context.workspace.id,
+          scopeId: doc.scope_id,
+          channelId: doc.channel_id,
+          actorId: context.actor.id,
+          eventType: 'flightdeck_pg.doc.created',
+          entityId: doc.id,
+          operation: 'created',
+          entityRowVersion: doc.row_version,
+          payload: {
+            e1_encrypted: true,
+            doc_id: doc.id,
+            storage_object_id: admission.storageObjectId,
+            e1: {
+              v: 1,
+              epoch: admission.header.epoch,
+              key_id: admission.header.key_id,
+              policy_generation: admission.header.policy_generation,
+              revision_write_uuid: admission.header.revision_write_uuid,
+              content_digest: admission.manifest.content_digest,
+              m_event_id: admission.mEvent.id,
+              ...(receipts.instructionReceipt
+                ? {
+                    instruction_uuid: receipts.instructionReceipt.instruction_uuid,
+                    instruction_status: receipts.instructionReceipt.status,
+                  }
+                : {}),
+            },
+            e1_notify_pubkeys: admission.manifest.notify_pubkeys,
+          },
+        }, sql);
+        return {
+          replayed: false as const,
+          doc,
+          link,
+          receipts: { content: receipts.contentReceipt, instruction: receipts.instructionReceipt },
+          auditId,
+          outbox,
+        };
+      });
+
+      if (e1Payload.replayed) {
+        return c.json({
+          identity,
+          doc: serializeFlightDeckPgDoc(e1Payload.doc),
+          e1_receipts: e1Payload.receipts,
+          created: false,
+          replayed: true,
+        }, 200);
+      }
+
+      return c.json({
+        identity,
+        doc: serializeFlightDeckPgDoc(e1Payload.doc),
+        storage_link: { id: e1Payload.link.id, storage_object_id: e1Payload.link.storage_object_id },
+        e1_receipts: e1Payload.receipts,
+        audit: { event_id: e1Payload.auditId, operation: 'doc.create', actor_npub: auth.userNpub },
+        outbox: e1Payload.outbox,
+        created: true,
+        replayed: false,
+      }, 201);
+    } catch (error) {
+      const sqlCode = (error as { code?: string }).code;
+      if (sqlCode === '23505') {
+        return jsonError(c, 409, 'doc_storage_object_conflict', 'Storage object is already attached to an active Flight Deck PG doc', identity);
+      }
+      return e1JsonError(c, error, identity);
+    }
+  }
 
   const title = String(body.title || '').trim();
   const storageObjectId = String(body.storage_object_id || '').trim();
@@ -7654,6 +8433,206 @@ flightDeckPgRouter.patch('/workspaces/:workspaceId/docs/:docId', async (c) => {
 
   const body = await readJsonBody(c);
   if (!body) return validationError(c, identity, [{ path: 'body', code: 'invalid_json', message: 'body must be valid JSON' }]);
+
+  const e1State = await resolveWorkspaceE1State(context.workspace.id);
+  if (!e1State && body.e1 !== undefined) {
+    return jsonError(c, 409, 'unsupported_crypto_capability', 'workspace is not encrypted; E1 writes require a greenfield encrypted workspace', identity);
+  }
+  if (e1State) {
+    const access = await authorizeFlightDeckPgStorageAttach({
+      actorNpub: auth.userNpub,
+      appNpub: context.workspace.app_npub,
+      workspaceId: context.workspace.id,
+      entityType: 'doc',
+      channelId: existing.channel_id,
+    });
+    if (!access.allowed) return storageAuthorizationError(c, access, identity, 'doc.write or channel.write');
+
+    try {
+      rejectE1PlaintextFields(body, ['e1', 'expected_policy_generation', 'expected_membership_revision', 'lease_token']);
+      if (!body.e1 || typeof body.e1 !== 'object' || Array.isArray(body.e1)) {
+        throw new E1HttpError(422, 'plaintext_write_rejected', 'encrypted workspaces require e1 object');
+      }
+      const expectedPolicyGeneration = parseExpectedIntField(body.expected_policy_generation, 'expected_policy_generation', true)!;
+      const expectedMembershipRevision = parseExpectedIntField(body.expected_membership_revision, 'expected_membership_revision', false);
+      const leaseToken = requiredLeaseToken(body);
+
+      const admission = await verifyE1ContentAdmission({
+        e1: body.e1 as Record<string, unknown>,
+        route: {
+          workspaceId: context.workspace.id,
+          family: 'document',
+          channelId: existing.channel_id,
+          scopeId: existing.scope_id,
+          operation: 'update',
+          recordId: existing.id,
+          threadMode: 'none',
+        },
+        actorPubkey: npubToHex(auth.userNpub),
+        state: e1State,
+        nowSeconds: Math.floor(Date.now() / 1000),
+      });
+
+      const e1Payload = await getDb().begin(async (tx) => {
+        const sql = asDbClient(tx);
+        if (!await lockDocumentEditAuthority(context.workspace.id, docId, sql)) {
+          throw new E1HttpError(404, 'doc_not_found', 'Flight Deck PG doc not found');
+        }
+        const txAccess = await authorizeFlightDeckPgStorageAttach({
+          actorNpub: auth.userNpub,
+          appNpub: context.workspace.app_npub,
+          workspaceId: context.workspace.id,
+          entityType: 'doc',
+          channelId: existing.channel_id,
+        }, sql);
+        if (!txAccess.allowed) {
+          throw new E1HttpError(403, 'permission_denied', 'Actor lacks doc.write or channel.write permission', {
+            required_permission: 'doc.write or channel.write',
+            reason: txAccess.decision.reason,
+          });
+        }
+        const [locked] = await sql<FlightDeckPgDocRow[]>`
+          SELECT * FROM flightdeck_pg_docs WHERE workspace_id = ${context.workspace.id} AND id = ${docId} AND deleted_at IS NULL
+        `;
+        if (!locked) throw new E1HttpError(404, 'doc_not_found', 'Flight Deck PG doc not found');
+
+        const writeState = await checkE1WriteState({
+          workspaceId: context.workspace.id,
+          appNpub: context.workspace.app_npub,
+          channelId: locked.channel_id,
+          admission,
+          expectedPolicyGeneration,
+          expectedMembershipRevision,
+          currentRowVersion: Number(locked.row_version),
+          recordTable: 'flightdeck_pg_docs',
+        }, sql);
+        if (writeState.kind === 'replay') {
+          return {
+            replayed: true as const,
+            doc: locked,
+            receipts: { content: writeState.contentReceipt, instruction: writeState.instructionReceipt },
+          };
+        }
+
+        const lease = await validateFlightDeckPgEditLease({
+          workspaceId: context.workspace.id,
+          entityType: 'document',
+          entityId: docId,
+          actorId: context.actor.id,
+          leaseToken,
+        }, sql);
+        if (!lease.ok) {
+          throw new E1HttpError(409, lease.reason, 'A valid PG edit lease is required to advance the canonical document');
+        }
+
+        const doc = await updateFlightDeckPgDoc({
+          workspaceId: context.workspace.id,
+          docId,
+          actorId: context.actor.id,
+          rowVersion: Number(locked.row_version),
+          patch: {
+            title: E1_PLACEHOLDER,
+            summary: null,
+            storageObjectId: admission.storageObjectId!,
+            metadata: { e1: admission.metadataE1 },
+          },
+        }, sql);
+        if (!doc) throw new E1HttpError(409, 'stale_row_version', 'Doc row_version is stale');
+
+        await snapshotFlightDeckPgDocVersion({ doc, actorId: context.actor.id, operation: 'updated' }, sql);
+        const link = (await ensureFlightDeckPgDocStorageLink({
+          workspaceId: context.workspace.id,
+          channelId: doc.channel_id,
+          docId: doc.id,
+          storageObjectId: admission.storageObjectId!,
+          metadata: { doc_id: doc.id, e1_encrypted: true },
+          actorId: context.actor.id,
+        }, sql)).link;
+
+        const receipts = await persistE1Write({
+          workspaceId: context.workspace.id,
+          family: 'document',
+          channelId: doc.channel_id,
+          scopeId: doc.scope_id,
+          threadId: null,
+          admission,
+          recordRowVersion: doc.row_version,
+          actorId: context.actor.id,
+          dispatchedRecipients: writeState.dispatchedRecipients,
+        }, sql);
+
+        const auditId = await writeFlightDeckPgAudit({
+          workspaceId: context.workspace.id,
+          actorId: context.actor.id,
+          action: 'doc.update',
+          resourceType: 'doc',
+          resourceId: doc.id,
+          metadata: { channel_id: doc.channel_id, scope_id: doc.scope_id, row_version: doc.row_version, e1_encrypted: true },
+        }, sql);
+        const outbox = await createFlightDeckPgDocOutboxEvent({
+          workspaceId: context.workspace.id,
+          scopeId: doc.scope_id,
+          channelId: doc.channel_id,
+          actorId: context.actor.id,
+          eventType: 'flightdeck_pg.doc.updated',
+          entityId: doc.id,
+          operation: 'updated',
+          entityRowVersion: doc.row_version,
+          payload: {
+            e1_encrypted: true,
+            doc_id: doc.id,
+            storage_object_id: doc.storage_object_id,
+            e1: {
+              v: 1,
+              epoch: admission.header.epoch,
+              key_id: admission.header.key_id,
+              policy_generation: admission.header.policy_generation,
+              revision_write_uuid: admission.header.revision_write_uuid,
+              content_digest: admission.manifest.content_digest,
+              m_event_id: admission.mEvent.id,
+              ...(receipts.instructionReceipt
+                ? {
+                    instruction_uuid: receipts.instructionReceipt.instruction_uuid,
+                    instruction_status: receipts.instructionReceipt.status,
+                  }
+                : {}),
+            },
+            e1_notify_pubkeys: admission.manifest.notify_pubkeys,
+          },
+        }, sql);
+        return {
+          replayed: false as const,
+          doc,
+          link,
+          receipts: { content: receipts.contentReceipt, instruction: receipts.instructionReceipt },
+          auditId,
+          outbox,
+        };
+      });
+
+      if (e1Payload.replayed) {
+        return c.json({
+          identity,
+          doc: serializeFlightDeckPgDoc(e1Payload.doc),
+          e1_receipts: e1Payload.receipts,
+          replayed: true,
+        }, 200);
+      }
+
+      return c.json({
+        identity,
+        doc: serializeFlightDeckPgDoc(e1Payload.doc),
+        storage_link: { id: e1Payload.link.id, storage_object_id: e1Payload.link.storage_object_id },
+        e1_receipts: e1Payload.receipts,
+        audit: { event_id: e1Payload.auditId, operation: 'doc.update', actor_npub: auth.userNpub },
+        outbox: e1Payload.outbox,
+        replayed: false,
+      }, 200);
+    } catch (error) {
+      return e1JsonError(c, error, identity);
+    }
+  }
+
   const rowVersion = optionalRowVersion(body);
   const leaseToken = requiredLeaseToken(body);
   const title = body.title === undefined ? undefined : String(body.title || '').trim();
@@ -8089,11 +9068,25 @@ flightDeckPgRouter.get('/workspaces/:workspaceId/docs/:docId/body', async (c) =>
   const doc = await resolveFlightDeckPgDoc(context.workspace.id, c.req.param('docId'));
   if (!doc) return jsonError(c, 404, 'doc_not_found', 'Flight Deck PG doc not found', identity);
 
+  const requestedRevisionWriteUuid = c.req.query('revision_write_uuid')?.trim() || null;
+  let targetStorageObjectId = doc.storage_object_id;
+  let historicalRevision: Awaited<ReturnType<typeof resolveE1DocRevisionStorageObject>> = null;
+  if (requestedRevisionWriteUuid) {
+    if (!isE1Uuid(requestedRevisionWriteUuid)) {
+      return validationError(c, identity, [{ path: 'revision_write_uuid', code: 'invalid', message: 'revision_write_uuid must be a UUID' }]);
+    }
+    historicalRevision = await resolveE1DocRevisionStorageObject(context.workspace.id, doc.id, requestedRevisionWriteUuid);
+    if (!historicalRevision || !historicalRevision.storage_object_id) {
+      return jsonError(c, 404, 'doc_revision_not_found', 'Flight Deck PG doc revision not found', identity);
+    }
+    targetStorageObjectId = historicalRevision.storage_object_id;
+  }
+
   const readable = await resolveReadableFlightDeckPgStorageObject({
     actorNpub: auth.userNpub,
     appNpub: context.workspace.app_npub,
     workspaceId: context.workspace.id,
-    storageObjectId: doc.storage_object_id,
+    storageObjectId: targetStorageObjectId,
   });
   if (!readable.ok) {
     if (readable.reason === 'permission-denied' && readable.access) {
@@ -8114,7 +9107,7 @@ flightDeckPgRouter.get('/workspaces/:workspaceId/docs/:docId/body', async (c) =>
     });
   }
 
-  const content = await getStorageObjectContent(doc.storage_object_id);
+  const content = await getStorageObjectContent(targetStorageObjectId);
   if (!content) return jsonError(c, 404, 'doc_body_content_missing', 'Flight Deck PG doc body content is missing', identity);
 
   return c.json({
@@ -8122,10 +9115,23 @@ flightDeckPgRouter.get('/workspaces/:workspaceId/docs/:docId/body', async (c) =>
     doc: receiptView(c, 'doc', doc.id, serializeFlightDeckPgDoc(doc, {
       storageObject: serializeFlightDeckPgStorageObjectMetadata(readable.storageObject),
     })),
+    ...(historicalRevision
+      ? {
+          e1_revision: {
+            revision_write_uuid: historicalRevision.revision_write_uuid,
+            record_row_version: Number(historicalRevision.record_row_version),
+            content_digest: historicalRevision.content_digest,
+            epoch: String(historicalRevision.epoch),
+            key_id: historicalRevision.key_id,
+            policy_generation: String(historicalRevision.policy_generation),
+            m_event: historicalRevision.m_event,
+          },
+        }
+      : {}),
     canonical_version: serializeFlightDeckPgDocVersionIdentity({
-      version_id: flightDeckPgCanonicalDocVersionId(doc.id, doc.row_version),
-      row_version: doc.row_version,
-      storage_object_id: doc.storage_object_id,
+      version_id: flightDeckPgCanonicalDocVersionId(doc.id, historicalRevision ? Number(historicalRevision.record_row_version) : doc.row_version),
+      row_version: historicalRevision ? Number(historicalRevision.record_row_version) : doc.row_version,
+      storage_object_id: targetStorageObjectId,
       body_sha256_hex: readable.storageObject.sha256_hex,
       size_bytes: Number(readable.storageObject.size_bytes),
     }),
@@ -13314,6 +14320,185 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/channels/:channelId/tasks', as
   const body = await readJsonBody(c);
   if (!body) return validationError(c, identity, [{ path: 'body', code: 'invalid_json', message: 'body must be valid JSON' }]);
 
+  const e1State = await resolveWorkspaceE1State(context.workspace.id);
+  if (!e1State && body.e1 !== undefined) {
+    return jsonError(c, 409, 'unsupported_crypto_capability', 'workspace is not encrypted; E1 writes require a greenfield encrypted workspace', identity);
+  }
+  if (e1State) {
+    const decision = await authorizeFlightDeckPgOperation({
+      actorNpub: auth.userNpub,
+      appNpub: context.workspace.app_npub,
+      workspaceId: context.workspace.id,
+      permission: 'task.create',
+      resource: { type: 'channel', channelId },
+    });
+    if (!decision.allowed) return authorizationError(c, decision, identity, 'task.create');
+
+    const channel = await resolveFlightDeckPgChannel(context.workspace.id, channelId);
+    if (!channel) return jsonError(c, 404, 'channel_not_found', 'Flight Deck PG channel not found', identity);
+
+    try {
+      rejectE1PlaintextFields(body, ['e1', 'expected_policy_generation', 'expected_membership_revision', 'state']);
+      if (!body.e1 || typeof body.e1 !== 'object' || Array.isArray(body.e1)) {
+        throw new E1HttpError(422, 'plaintext_write_rejected', 'encrypted workspaces require e1 object');
+      }
+      const expectedPolicyGeneration = parseExpectedIntField(body.expected_policy_generation, 'expected_policy_generation', true)!;
+      const expectedMembershipRevision = parseExpectedIntField(body.expected_membership_revision, 'expected_membership_revision', false);
+      const state = String(body.state || 'new').trim() as FlightDeckPgTaskState;
+      if (!taskStates.has(state)) {
+        return validationError(c, identity, [{ path: 'state', code: 'invalid', message: 'state is not a valid task state' }]);
+      }
+
+      const admission = await verifyE1ContentAdmission({
+        e1: body.e1 as Record<string, unknown>,
+        route: {
+          workspaceId: context.workspace.id,
+          family: 'task',
+          channelId: channel.id,
+          scopeId: channel.scope_id,
+          operation: 'create',
+          threadMode: 'none',
+        },
+        actorPubkey: npubToHex(auth.userNpub),
+        state: e1State,
+        nowSeconds: Math.floor(Date.now() / 1000),
+      });
+
+      const e1Payload = await getDb().begin(async (tx) => {
+        const sql = asDbClient(tx);
+        const txDecision = await authorizeFlightDeckPgOperation({
+          actorNpub: auth.userNpub,
+          appNpub: context.workspace.app_npub,
+          workspaceId: context.workspace.id,
+          permission: 'task.create',
+          resource: { type: 'channel', channelId: channel.id },
+        }, sql);
+        if (!txDecision.allowed) {
+          throw new E1HttpError(403, 'permission_denied', 'Actor does not have task.create permission', {
+            required_permission: 'task.create',
+            reason: txDecision.reason,
+          });
+        }
+        const writeState = await checkE1WriteState({
+          workspaceId: context.workspace.id,
+          appNpub: context.workspace.app_npub,
+          channelId: channel.id,
+          admission,
+          expectedPolicyGeneration,
+          expectedMembershipRevision,
+          recordTable: 'flightdeck_pg_tasks',
+        }, sql);
+        if (writeState.kind === 'replay') {
+          const existingTask = await resolveFlightDeckPgTask(context.workspace.id, writeState.recordId, sql);
+          const [withAssign] = await withFlightDeckPgTaskAssignments(context.workspace.id, [existingTask!], sql);
+          return {
+            replayed: true as const,
+            task: withAssign,
+            receipts: { content: writeState.contentReceipt, instruction: writeState.instructionReceipt },
+          };
+        }
+
+        const task = await createFlightDeckPgTask({
+          taskId: admission.header.record_uuid,
+          workspaceId: context.workspace.id,
+          channel,
+          title: E1_PLACEHOLDER,
+          description: null,
+          state,
+          priority: 'sand',
+          threadId: null,
+          metadata: { e1: admission.metadataE1 },
+          actorId: context.actor.id,
+        }, sql);
+        Object.assign(task, (await withFlightDeckPgTaskAssignments(context.workspace.id, [task], sql))[0]);
+
+        const receipts = await persistE1Write({
+          workspaceId: context.workspace.id,
+          family: 'task',
+          channelId: channel.id,
+          scopeId: channel.scope_id,
+          threadId: null,
+          admission,
+          recordRowVersion: task.row_version,
+          actorId: context.actor.id,
+          dispatchedRecipients: writeState.dispatchedRecipients,
+        }, sql);
+
+        const auditId = await writeFlightDeckPgAudit({
+          workspaceId: context.workspace.id,
+          actorId: context.actor.id,
+          action: 'task.create',
+          resourceType: 'task',
+          resourceId: task.id,
+          metadata: { channel_id: channel.id, scope_id: channel.scope_id, state: task.state, e1_encrypted: true },
+        }, sql);
+        const outbox = await createFlightDeckPgTaskOutboxEvent({
+          workspaceId: context.workspace.id,
+          scopeId: task.scope_id,
+          channelId: task.channel_id,
+          actorId: context.actor.id,
+          eventType: 'flightdeck_pg.task.created',
+          entityType: 'task',
+          entityId: task.id,
+          operation: 'created',
+          entityRowVersion: task.row_version,
+          payload: {
+            e1_encrypted: true,
+            task_id: task.id,
+            state: task.state,
+            actor_id: context.actor.id,
+            actor_npub: auth.userNpub,
+            e1: {
+              v: 1,
+              epoch: admission.header.epoch,
+              key_id: admission.header.key_id,
+              policy_generation: admission.header.policy_generation,
+              revision_write_uuid: admission.header.revision_write_uuid,
+              content_digest: admission.manifest.content_digest,
+              m_event_id: admission.mEvent.id,
+              ...(receipts.instructionReceipt
+                ? {
+                    instruction_uuid: receipts.instructionReceipt.instruction_uuid,
+                    instruction_status: receipts.instructionReceipt.status,
+                  }
+                : {}),
+            },
+            e1_notify_pubkeys: admission.manifest.notify_pubkeys,
+          },
+        }, sql);
+        return {
+          replayed: false as const,
+          task,
+          receipts: { content: receipts.contentReceipt, instruction: receipts.instructionReceipt },
+          auditId,
+          outbox,
+        };
+      });
+
+      if (e1Payload.replayed) {
+        return c.json({
+          identity,
+          task: serializeFlightDeckPgTask(e1Payload.task),
+          e1_receipts: e1Payload.receipts,
+          created: false,
+          replayed: true,
+        }, 200);
+      }
+
+      return c.json({
+        identity,
+        task: serializeFlightDeckPgTask(e1Payload.task),
+        e1_receipts: e1Payload.receipts,
+        audit: { event_id: e1Payload.auditId, operation: 'task.create', actor_npub: auth.userNpub },
+        outbox: e1Payload.outbox,
+        created: true,
+        replayed: false,
+      }, 201);
+    } catch (error) {
+      return e1JsonError(c, error, identity);
+    }
+  }
+
   const requestId = body.client_request_id === undefined ? '' : String(body.client_request_id).trim();
   const creationId = requestId ? taskRequestIdentity(context.workspace.id, context.actor.id, requestId) : crypto.randomUUID();
   const requestHash = taskRequestHash({channel_id:channelId,body});
@@ -13527,6 +14712,188 @@ flightDeckPgRouter.patch('/workspaces/:workspaceId/tasks/:taskId', async (c) => 
 
   const body = await readJsonBody(c);
   if (!body) return validationError(c, identity, [{ path: 'body', code: 'invalid_json', message: 'body must be valid JSON' }]);
+
+  const e1State = await resolveWorkspaceE1State(context.workspace.id);
+  if (!e1State && body.e1 !== undefined) {
+    return jsonError(c, 409, 'unsupported_crypto_capability', 'workspace is not encrypted; E1 writes require a greenfield encrypted workspace', identity);
+  }
+  if (e1State) {
+    const decision = await authorizeFlightDeckPgOperation({
+      actorNpub: auth.userNpub,
+      appNpub: context.workspace.app_npub,
+      workspaceId: context.workspace.id,
+      permission: 'task.update',
+      resource: { type: 'channel', channelId: existing.channel_id },
+    });
+    if (!decision.allowed) return authorizationError(c, decision, identity, 'task.update');
+
+    try {
+      rejectE1PlaintextFields(body, ['e1', 'expected_policy_generation', 'expected_membership_revision', 'state']);
+      if (!body.e1 || typeof body.e1 !== 'object' || Array.isArray(body.e1)) {
+        throw new E1HttpError(422, 'plaintext_write_rejected', 'encrypted workspaces require e1 object');
+      }
+      const expectedPolicyGeneration = parseExpectedIntField(body.expected_policy_generation, 'expected_policy_generation', true)!;
+      const expectedMembershipRevision = parseExpectedIntField(body.expected_membership_revision, 'expected_membership_revision', false);
+      const nextState = body.state === undefined ? undefined : (String(body.state).trim() as FlightDeckPgTaskState);
+      if (nextState !== undefined && !taskStates.has(nextState)) {
+        return validationError(c, identity, [{ path: 'state', code: 'invalid', message: 'state is not a valid task state' }]);
+      }
+
+      const admission = await verifyE1ContentAdmission({
+        e1: body.e1 as Record<string, unknown>,
+        route: {
+          workspaceId: context.workspace.id,
+          family: 'task',
+          channelId: existing.channel_id,
+          scopeId: existing.scope_id,
+          operation: 'update',
+          recordId: existing.id,
+          threadMode: 'none',
+        },
+        actorPubkey: npubToHex(auth.userNpub),
+        state: e1State,
+        nowSeconds: Math.floor(Date.now() / 1000),
+      });
+
+      const e1Payload = await getDb().begin(async (tx) => {
+        const sql = asDbClient(tx);
+        const txDecision = await authorizeFlightDeckPgOperation({
+          actorNpub: auth.userNpub,
+          appNpub: context.workspace.app_npub,
+          workspaceId: context.workspace.id,
+          permission: 'task.update',
+          resource: { type: 'channel', channelId: existing.channel_id },
+        }, sql);
+        if (!txDecision.allowed) {
+          throw new E1HttpError(403, 'permission_denied', 'Actor does not have task.update permission', {
+            required_permission: 'task.update',
+            reason: txDecision.reason,
+          });
+        }
+        const [locked] = await sql<FlightDeckPgTask[]>`
+          SELECT * FROM flightdeck_pg_tasks WHERE workspace_id = ${context.workspace.id} AND id = ${taskId} AND deleted_at IS NULL FOR UPDATE
+        `;
+        if (!locked) throw new E1HttpError(404, 'task_not_found', 'Flight Deck PG task not found');
+
+        const writeState = await checkE1WriteState({
+          workspaceId: context.workspace.id,
+          appNpub: context.workspace.app_npub,
+          channelId: locked.channel_id,
+          admission,
+          expectedPolicyGeneration,
+          expectedMembershipRevision,
+          currentRowVersion: Number(locked.row_version),
+          recordTable: 'flightdeck_pg_tasks',
+        }, sql);
+        if (writeState.kind === 'replay') {
+          const [withAssign] = await withFlightDeckPgTaskAssignments(context.workspace.id, [locked], sql);
+          return {
+            replayed: true as const,
+            task: withAssign,
+            receipts: { content: writeState.contentReceipt, instruction: writeState.instructionReceipt },
+          };
+        }
+
+        const [updated] = await sql<FlightDeckPgTask[]>`
+          UPDATE flightdeck_pg_tasks
+          SET title = ${E1_PLACEHOLDER},
+              description = NULL,
+              state = ${nextState ?? locked.state},
+              metadata = ${sql.json({ e1: admission.metadataE1 } as any)},
+              row_version = row_version + 1,
+              updated_by_actor_id = ${context.actor.id},
+              updated_at = NOW()
+          WHERE workspace_id = ${context.workspace.id} AND id = ${taskId}
+            AND row_version = ${Number(locked.row_version)} AND deleted_at IS NULL
+          RETURNING *
+        `;
+        if (!updated) throw new E1HttpError(409, 'stale_row_version', 'Task row_version is stale');
+        const [task] = await withFlightDeckPgTaskAssignments(context.workspace.id, [updated], sql);
+
+        const receipts = await persistE1Write({
+          workspaceId: context.workspace.id,
+          family: 'task',
+          channelId: task.channel_id,
+          scopeId: task.scope_id,
+          threadId: null,
+          admission,
+          recordRowVersion: task.row_version,
+          actorId: context.actor.id,
+          dispatchedRecipients: writeState.dispatchedRecipients,
+        }, sql);
+
+        const auditId = await writeFlightDeckPgAudit({
+          workspaceId: context.workspace.id,
+          actorId: context.actor.id,
+          action: 'task.update',
+          resourceType: 'task',
+          resourceId: task.id,
+          metadata: { row_version: task.row_version, state: task.state, e1_encrypted: true },
+        }, sql);
+        const outbox = await createFlightDeckPgTaskOutboxEvent({
+          workspaceId: context.workspace.id,
+          scopeId: task.scope_id,
+          channelId: task.channel_id,
+          actorId: context.actor.id,
+          eventType: 'flightdeck_pg.task.updated',
+          entityType: 'task',
+          entityId: task.id,
+          operation: 'updated',
+          entityRowVersion: task.row_version,
+          payload: {
+            e1_encrypted: true,
+            task_id: task.id,
+            state: task.state,
+            actor_id: context.actor.id,
+            actor_npub: auth.userNpub,
+            e1: {
+              v: 1,
+              epoch: admission.header.epoch,
+              key_id: admission.header.key_id,
+              policy_generation: admission.header.policy_generation,
+              revision_write_uuid: admission.header.revision_write_uuid,
+              content_digest: admission.manifest.content_digest,
+              m_event_id: admission.mEvent.id,
+              ...(receipts.instructionReceipt
+                ? {
+                    instruction_uuid: receipts.instructionReceipt.instruction_uuid,
+                    instruction_status: receipts.instructionReceipt.status,
+                  }
+                : {}),
+            },
+            e1_notify_pubkeys: admission.manifest.notify_pubkeys,
+          },
+        }, sql);
+        return {
+          replayed: false as const,
+          task,
+          receipts: { content: receipts.contentReceipt, instruction: receipts.instructionReceipt },
+          auditId,
+          outbox,
+        };
+      });
+
+      if (e1Payload.replayed) {
+        return c.json({
+          identity,
+          task: serializeFlightDeckPgTask(e1Payload.task),
+          e1_receipts: e1Payload.receipts,
+          replayed: true,
+        }, 200);
+      }
+
+      return c.json({
+        identity,
+        task: serializeFlightDeckPgTask(e1Payload.task),
+        e1_receipts: e1Payload.receipts,
+        audit: { event_id: e1Payload.auditId, operation: 'task.update', actor_npub: auth.userNpub },
+        outbox: e1Payload.outbox,
+        replayed: false,
+      }, 200);
+    } catch (error) {
+      return e1JsonError(c, error, identity);
+    }
+  }
 
   const rowVersion = optionalRowVersion(body);
   const priority = body.priority === undefined ? undefined : String(body.priority).trim() as FlightDeckPgTaskPriority;

@@ -4923,6 +4923,151 @@ export function buildOpenApiDocument(origin: string) {
           },
         },
       },
+      '/api/v4/flightdeck-pg/workspaces/encrypted': {
+        post: {
+          tags: ['Flight Deck PG'],
+          security: [{ nip98: [] }],
+          summary: 'Atomically initialize a greenfield E1 encrypted Flight Deck PG workspace',
+          description: 'Creates a fresh encrypted workspace with a client-allocated UUIDv4 and signed pinned genesis events E(1) and P(1). Never converts an existing standard workspace and never stores workspace keys. The workspace service identity and app npub are derived by the server; requests naming workspace_service_npub or app_npub are rejected, and any other unknown field is refused as possible plaintext.',
+          responses: {
+            '201': { description: 'Encrypted workspace initialized' },
+            '200': { description: 'Idempotent replay of the exact genesis (same E(1)/P(1) events, author and neutral names), also after later policy generations' },
+            '400': { description: 'validation_error: workspace_service_npub or app_npub supplied' },
+            '409': { description: 'record_id_conflict (id or derived identity already exists, or non-exact replay) or unsupported_crypto_capability' },
+            '422': { description: 'invalid_e1_envelope or plaintext_write_rejected (non-neutral name, description or unknown field)' },
+          },
+        },
+      },
+      '/api/v4/flightdeck-pg/workspaces/{workspaceId}/encryption/state': {
+        get: {
+          tags: ['Flight Deck PG'],
+          security: [{ nip98: [] }],
+          summary: 'Read workspace E1 encryption state, epochs, and policies',
+          parameters: [{ name: 'workspaceId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+          responses: { '200': { description: 'Current E1 state and signed governance chains' } },
+        },
+      },
+      '/api/v4/flightdeck-pg/workspaces/{workspaceId}/encryption/policy': {
+        post: {
+          tags: ['Flight Deck PG'],
+          security: [{ nip98: [] }],
+          summary: 'Admit a signed E1 workspace policy (and optional new epoch)',
+          parameters: [{ name: 'workspaceId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+          responses: { '201': { description: 'Policy admitted' }, '200': { description: 'Idempotent replay' }, '409': { description: 'authority_changed, stale_epoch, idempotency_conflict, or unsupported_crypto_capability' }, '422': { description: 'invalid_e1_envelope or plaintext_write_rejected' } },
+        },
+      },
+      '/api/v4/flightdeck-pg/workspaces/{workspaceId}/encryption/invite-anchors': {
+        get: {
+          tags: ['Flight Deck PG'],
+          security: [{ nip98: [] }],
+          summary: 'List invite anchors issued by or addressed to the caller',
+          parameters: [{ name: 'workspaceId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+          responses: { '200': { description: 'Invite anchors visible to caller' } },
+        },
+        post: {
+          tags: ['Flight Deck PG'],
+          security: [{ nip98: [] }],
+          summary: 'Store a signed E1 invite anchor (requires workspace.invite)',
+          parameters: [{ name: 'workspaceId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+          responses: { '201': { description: 'Invite anchor stored' }, '200': { description: 'Idempotent replay' } },
+        },
+      },
+      '/api/v4/flightdeck-pg/workspaces/{workspaceId}/encryption/invite-anchors/{anchorEventId}': {
+        get: {
+          tags: ['Flight Deck PG'],
+          security: [{ nip98: [] }],
+          summary: 'Resolve a signed E1 invite anchor visible to the caller',
+          parameters: [
+            { name: 'workspaceId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+            { name: 'anchorEventId', in: 'path', required: true, schema: { type: 'string' } },
+          ],
+          responses: { '200': { description: 'Invite anchor event' }, '404': { description: 'Not found or not visible' } },
+        },
+      },
+      '/api/v4/flightdeck-pg/workspaces/{workspaceId}/encryption/recipient-proofs': {
+        get: {
+          tags: ['Flight Deck PG'],
+          security: [{ nip98: [] }],
+          summary: 'List recipient proofs addressed to the authenticated inviter',
+          parameters: [
+            { name: 'workspaceId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+            { name: 'invitation_uuid', in: 'query', required: false, schema: { type: 'string', format: 'uuid' } },
+          ],
+          responses: { '200': { description: 'Recipient proofs for inviter' } },
+        },
+        post: {
+          tags: ['Flight Deck PG'],
+          security: [{ nip98: [] }],
+          summary: 'Submit a signed E1 recipient proof for an invite anchor',
+          parameters: [{ name: 'workspaceId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+          responses: { '201': { description: 'Recipient proof stored' }, '200': { description: 'Idempotent replay' } },
+        },
+      },
+      '/api/v4/flightdeck-pg/workspaces/{workspaceId}/encryption/grants': {
+        get: {
+          tags: ['Flight Deck PG'],
+          security: [{ nip98: [] }],
+          summary: 'List E1 key grants addressed to the authenticated recipient',
+          parameters: [{ name: 'workspaceId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+          responses: { '200': { description: 'Key grants for caller' } },
+        },
+        post: {
+          tags: ['Flight Deck PG'],
+          security: [{ nip98: [] }],
+          summary: 'Store a signed E1 key grant (same-tx permission + eligible recipient membership check)',
+          parameters: [{ name: 'workspaceId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+          responses: { '201': { description: 'Key grant stored' }, '200': { description: 'Idempotent replay' } },
+        },
+      },
+      '/api/v4/flightdeck-pg/workspaces/{workspaceId}/encryption/revisions/{family}/{recordId}': {
+        get: {
+          tags: ['Flight Deck PG'],
+          security: [{ nip98: [] }],
+          summary: 'List historical immutable E1 ciphertext revisions for a record',
+          parameters: [
+            { name: 'workspaceId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+            { name: 'family', in: 'path', required: true, schema: { type: 'string', enum: ['message', 'document', 'task'] } },
+            { name: 'recordId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+          ],
+          responses: { '200': { description: 'Immutable E1 revision chain' } },
+        },
+      },
+      '/api/v4/flightdeck-pg/workspaces/{workspaceId}/encryption/receipts/{operationUuid}': {
+        get: {
+          tags: ['Flight Deck PG'],
+          security: [{ nip98: [] }],
+          summary: 'Author-scoped lost-ack lookup for E1 content and instruction receipts',
+          parameters: [
+            { name: 'workspaceId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+            { name: 'operationUuid', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+          ],
+          responses: { '200': { description: 'Stored E1 receipts' }, '404': { description: 'Receipt not found' } },
+        },
+      },
+      '/api/v4/flightdeck-pg/workspaces/{workspaceId}/encryption/instructions': {
+        get: {
+          tags: ['Flight Deck PG'],
+          security: [{ nip98: [] }],
+          summary: 'Recipient-filtered admitted E1 instruction min-ref envelopes (ENC-04 boundary)',
+          description: 'Oldest first. Recipient filtering happens in the database and live channel read ACL is checked per item. Page with next_cursor until it is null.',
+          parameters: [
+            { name: 'workspaceId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+            { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 100, default: 50 } },
+            { name: 'cursor', in: 'query', required: false, schema: { type: 'string' }, description: 'Opaque next_cursor from the previous page' },
+          ],
+          responses: {
+            '200': { description: 'Admitted E1 min-ref instructions: { instructions: [...], next_cursor: string | null }' },
+            '400': { description: 'validation_error: invalid cursor' },
+          },
+        },
+        post: {
+          tags: ['Flight Deck PG'],
+          security: [{ nip98: [] }],
+          summary: 'Admit a fresh same-author E1 instruction resend after terminal instruction_stale',
+          parameters: [{ name: 'workspaceId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+          responses: { '201': { description: 'Instruction admitted' }, '200': { description: 'Idempotent replay' }, '409': { description: 'instruction_stale, idempotency_conflict, or unsupported_crypto_capability' } },
+        },
+      },
       '/api/v4/flightdeck-pg/hosted/workspaces': {
         post: {
           tags: ['Flight Deck PG'],
@@ -8769,6 +8914,14 @@ export function buildOpenApiDocument(origin: string) {
             },
             '400': {
               description: 'Invalid setup input',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            '409': {
+              description: 'workspace_identity_encrypted: the workspace identity belongs to an E1 encrypted workspace, which standard setup never adopts',
               content: {
                 'application/json': {
                   schema: { $ref: '#/components/schemas/ErrorResponse' },

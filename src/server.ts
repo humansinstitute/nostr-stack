@@ -20,10 +20,12 @@ import { getTowerBuildInfo } from './build-info';
 import { config } from './config';
 import { buildAdminInterfaceHtml, buildDocsHtml, buildOpenApiDocument, buildSuperbasedDashboardHtml, buildTableViewerHtml } from './openapi';
 import { sseHub } from './sse-hub';
+import { encryptedWorkspaceRouteGuard } from './routes/workspace-e1-guard';
 import { adminRouter } from './routes/admin';
 import { appDbRouter } from './routes/app-db';
 import { billingRouter, workspaceBillingRouter } from './routes/billing';
 import { flightDeckPgRouter } from './routes/flightdeck-pg';
+import { flightDeckPgE1Router } from './routes/flightdeck-pg-e1';
 import { groupsRouter } from './routes/groups';
 import { graphRouter } from './routes/graph';
 import { learningRouter } from './routes/learning';
@@ -126,7 +128,8 @@ export function createApp(options: CreateAppOptions = {}) {
     const appDataRead = c.req.method === 'POST' && /^\/api\/v5\/workspaces\/[^/]+\/apps\/[^/]+\/(sync|tables\/[^/]+\/query)$/.test(c.req.path);
     const appRowsRead = c.req.method === 'POST'
       && /^\/api\/v4\/flightdeck-pg\/workspaces\/[^/]+\/apps\/[^/]+\/rows-v1\/[^/]+\/(status|read|query|grants)$/.test(c.req.path);
-    if (!['GET','HEAD','OPTIONS'].includes(c.req.method) && !appRowsRead && !appDataRead) {
+    const encryptedWorkspaceCreate = c.req.method === 'POST' && c.req.path === '/api/v4/flightdeck-pg/workspaces/encrypted';
+    if (!['GET','HEAD','OPTIONS'].includes(c.req.method) && !appRowsRead && !appDataRead && !encryptedWorkspaceCreate) {
       if (!/^[0-9a-f-]{36}$/i.test(c.req.param('workspaceId')!)) return c.json({error:'Invalid workspace UUID'},400);
       const auth = await requireNip98AuthResolved(c);
       if (auth instanceof Response) return auth;
@@ -135,6 +138,12 @@ export function createApp(options: CreateAppOptions = {}) {
     }
     await next();
   };
+  // E1 encrypted workspaces: fail-closed route allowlist ahead of every workspace router.
+  const e1FlightDeckGuard = encryptedWorkspaceRouteGuard('flightdeck-pg', '/api/v4/flightdeck-pg/workspaces/');
+  app.use('/api/v4/flightdeck-pg/workspaces/:workspaceId/*', e1FlightDeckGuard);
+  app.use('/api/v4/flightdeck-pg/workspaces/:workspaceId', e1FlightDeckGuard);
+  app.use('/api/v4/wapp-activity/workspaces/:workspaceId/*', encryptedWorkspaceRouteGuard('other', '/api/v4/wapp-activity/workspaces/'));
+  app.use('/api/v5/workspaces/:workspaceId/*', encryptedWorkspaceRouteGuard('other', '/api/v5/workspaces/'));
   app.use('/api/v4/flightdeck-pg/workspaces/:workspaceId/*', hostedWriteBoundary);
   app.use('/api/v4/flightdeck-pg/workspaces/:workspaceId', hostedWriteBoundary);
   app.use('/api/v4/wapp-activity/workspaces/:workspaceId/*', hostedWriteBoundary);
@@ -154,6 +163,7 @@ export function createApp(options: CreateAppOptions = {}) {
   app.route('/api/v4/flightdeck-pg', agentNotificationsRouter);
   app.route('/api/v4/flightdeck-pg', nappletRouter);
   app.route('/api/v4/flightdeck-pg', appRowsV1Router);
+  app.route('/api/v4/flightdeck-pg', flightDeckPgE1Router);
   app.route('/api/v4/flightdeck-pg', flightDeckPgRouter);
   app.route('/api/v4/flightdeck-pg', wappActivityFlightDeckRouter);
   app.route('/api/v4/flightdeck-pg', wappManagementRouter);

@@ -1,3 +1,4 @@
+import { isE1EncryptedWorkspace } from './workspace-e1-presence';
 import { reconcileFlightDeckPgDmDefaults } from './flightdeck-pg-dm-defaults';
 import { linkHostedAccount } from './hosting-billing';
 import { createHash } from 'crypto';
@@ -230,6 +231,14 @@ async function ensureWorkspace(
   const name = required(input.workspaceName || 'Flight Deck PG Dev Workspace', 'workspace name');
   const description = optional(input.workspaceDescription) || 'Tower-local Flight Deck PG smoke workspace';
 
+  // Same identity fence as encrypted genesis; standard setup must never adopt or
+  // rename an encrypted workspace that happens to share this identity.
+  await sql`SELECT pg_advisory_xact_lock(hashtextextended(${`${towerServiceNpub}:${input.workspaceServiceNpub}:${appNpub}:fd-workspace-identity`}, 0))`;
+  const [existingIdentity] = await sql<{ id: string }[]>`
+    SELECT id FROM flightdeck_pg_workspaces
+    WHERE tower_service_npub = ${towerServiceNpub} AND workspace_service_npub = ${input.workspaceServiceNpub} AND app_npub = ${appNpub}
+  `;
+  if (existingIdentity && await isE1EncryptedWorkspace(existingIdentity.id, sql)) throw new FlightDeckPgSetupConflictError();
   const [workspace] = await sql<FlightDeckPgWorkspace[]>`
     INSERT INTO flightdeck_pg_workspaces (
       tower_service_npub,
@@ -501,11 +510,22 @@ async function ensureGroupGrants(
   }
 }
 
+/** Standard setup targeted an identity already bound to an encrypted (E1) workspace. */
+export class FlightDeckPgSetupConflictError extends Error {
+  readonly status = 409;
+  readonly code = 'workspace_identity_encrypted';
+  constructor() {
+    super('workspace identity belongs to an encrypted workspace; standard setup cannot adopt it');
+    this.name = 'FlightDeckPgSetupConflictError';
+  }
+}
+
 export async function setupFlightDeckPgDevWorkspace(
   rawInput: FlightDeckPgSetupInput,
   sql: DbClient = getDb(),
 ): Promise<FlightDeckPgSetupResult> {
-  if (rawInput.hostedBilling && sql === getDb()) {
+  // Always transactional: the workspace identity fence below needs a held lock.
+  if (sql === getDb()) {
     return getDb().begin(tx => setupFlightDeckPgDevWorkspace(rawInput, tx as unknown as DbClient));
   }
   const appNpub = rawInput.appNpub || config.flightDeck.appNpub;

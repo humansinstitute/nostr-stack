@@ -1,3 +1,5 @@
+import { nip19 } from 'nostr-tools';
+import { isE1EncryptedWorkspace } from './workspace-e1-presence';
 import { channelActivityAllowed } from './notification-channel-preferences';
 import { getDb } from '../db';
 import { getEffectiveFlightDeckPgGroupIds, getFlightDeckPgWorkspaceMembership, resolveFlightDeckPgActorByNpub } from './flightdeck-pg-authorization';
@@ -343,6 +345,10 @@ async function buildCandidates(event: OutboxEventRow, sql: DbClient): Promise<No
   if (!event.channel_id) return [];
   const [workspace] = await sql<{ name: string }[]>`SELECT name FROM flightdeck_pg_workspaces WHERE id = ${workspaceId} LIMIT 1`;
   if (!workspace) return [];
+  // Encryption comes from workspace state, not the payload flag. Only the neutral encrypted
+  // message projection below may run for an encrypted workspace.
+  const encrypted = await isE1EncryptedWorkspace(workspaceId, sql);
+  if (encrypted && event.event_type !== 'flightdeck_pg.message.created') return [];
 
   if (event.event_type === 'flightdeck_pg.message.created' && event.entity_id) {
     const [message] = await sql<{ id: string; body: string; thread_id: string | null; channel_id: string; created_by_actor_id: string; thread_title: string | null; source_message_body: string | null }[]>`
@@ -364,6 +370,52 @@ async function buildCandidates(event: OutboxEventRow, sql: DbClient): Promise<No
     `;
     if (!message || !channel) return [];
     const route = `/workspaces/${workspaceId}/channels/${channel.id}${message.thread_id ? `/threads/${message.thread_id}` : ''}`;
+    if (encrypted) {
+      // Encrypted workspaces: external push/notification deliveries carry channel display name + opaque IDs ONLY.
+      // Zero message prose, thread titles, context_title, or labels.
+      const candidates: NotificationCandidate[] = [];
+      const opaqueTarget = { channel_id: channel.id, thread_id: message.thread_id, message_id: message.id };
+      if (channel.kind === 'dm') {
+        for (const participantNpub of stringArray(channel.participant_npubs)) {
+          const actor = await resolveFlightDeckPgActorByNpub(participantNpub, sql);
+          if (!actor || actor.id === message.created_by_actor_id || actor.kind !== 'human') continue;
+          const membership = await getFlightDeckPgWorkspaceMembership(workspaceId, actor.id, sql);
+          if (membership) {
+            candidates.push({ category: 'dm', actorId: actor.id, body: `New encrypted DM in ${channel.name}`, route, target: opaqueTarget });
+          }
+        }
+        return uniqueActorCandidates(candidates);
+      }
+      for (const actor of await listChannelRecipients(workspaceId, channel.id, sql)) {
+        if (actor.id === message.created_by_actor_id) continue;
+        candidates.push({
+          category: 'chat_thread',
+          actorId: actor.id,
+          body: `New encrypted activity in ${channel.name}`,
+          route,
+          target: opaqueTarget,
+        });
+      }
+      const notifyPubkeys = stringArray(event.payload?.e1_notify_pubkeys);
+      for (const hex of notifyPubkeys) {
+        if (!/^[0-9a-f]{64}$/.test(hex)) continue;
+        let npub: string;
+        try { npub = nip19.npubEncode(hex); } catch { continue; }
+        const actor = await resolveFlightDeckPgActorByNpub(npub, sql);
+        if (!actor || actor.id === message.created_by_actor_id || actor.kind !== 'human') continue;
+        if (await canReadChannel(workspaceId, channel.id, actor.id, 'channel.read', sql)) {
+          candidates.push({
+            category: 'mention',
+            actorId: actor.id,
+            body: `Mentioned in ${channel.name}`,
+            route,
+            target: opaqueTarget,
+          });
+        }
+      }
+      return uniqueActorCandidates(candidates);
+    }
+
     const threadTitle = message.thread_id
       ? effectiveFlightDeckPgThreadTitle(message.thread_title, message.source_message_body)
       : channel.name;

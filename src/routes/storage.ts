@@ -1,5 +1,6 @@
 import { inlineContentDisposition } from '../content-disposition';
-import { Hono } from 'hono';
+import { createHash } from 'crypto';
+import { Hono, type Context } from 'hono';
 import { config } from '../config';
 import { getEffectiveRequestUrl, requireNip98AuthResolved } from '../auth';
 import { getInsufficientCreditsBlock } from '../services/billing';
@@ -9,6 +10,7 @@ import {
   completeStorageObject,
   getStorageDownloadUrl,
   getStorageObject,
+  isE1BoundStorageObject,
   getStorageObjectContent,
   getStorageUploadUrl,
   getStorageUploadOwner,
@@ -18,8 +20,36 @@ import {
 } from '../services/storage';
 import type { CompleteStorageInput, PrepareStorageInput, StorageUploadDescriptor } from '../types';
 import { resolveReadablePrivateStorageObject } from '../services/flightdeck-pg-storage-access';
+import {
+  E1HttpError,
+  E1_STORAGE,
+  verifyE1BinaryStorageBytes,
+} from '../services/workspace-e1-store';
 
 export const storageRouter = new Hono();
+
+/**
+ * E1 encrypted-workspace objects accept only a private nstack-e1.bin container whose header
+ * binds this workspace. Decided from the object row itself, independent of who is uploading.
+ */
+async function refuseInvalidE1StorageBytes(c: Context, objectId: string, bytes: Uint8Array): Promise<Response | null> {
+  const target = await getStorageObject(objectId);
+  if (!target || !await isE1BoundStorageObject(target)) return null;
+  if (target.file_name !== E1_STORAGE.fileName || target.content_type !== E1_STORAGE.contentType || target.is_public) {
+    return c.json({
+      error: `encrypted workspaces require private storage objects with file_name=${E1_STORAGE.fileName} and content_type=${E1_STORAGE.contentType}`,
+      code: 'plaintext_write_rejected',
+      status: 422,
+    }, 422);
+  }
+  try {
+    verifyE1BinaryStorageBytes(target.pg_workspace_id!, bytes);
+  } catch (error) {
+    if (error instanceof E1HttpError) return c.json({ error: error.message, code: error.code, status: error.status }, error.status);
+    throw error;
+  }
+  return null;
+}
 
 storageRouter.post('/prepare', async (c) => {
   const auth = await requireNip98AuthResolved(c);
@@ -144,7 +174,9 @@ storageRouter.post('/:objectId/upload-url', async (c) => {
       return c.json({ object_id: current.id, upload_url: null, completed_at: current.completed_at,
         size_bytes: current.size_bytes, sha256_hex: current.sha256_hex }, 200, { 'Cache-Control': 'no-store' });
     }
-    if (!uploadUrl && config.storage.s3PublicEndpoint) return c.json({ error: 'storage lifecycle changed' }, 409);
+    if (!uploadUrl && config.storage.s3PublicEndpoint && !await isE1BoundStorageObject(current)) {
+      return c.json({ error: 'storage lifecycle changed' }, 409);
+    }
     uploadUrl ||= `${origin}/api/v4/storage/${objectId}`;
   }
   const descriptor: StorageUploadDescriptor = { object_id: row.id, upload_url: uploadUrl,
@@ -166,6 +198,8 @@ storageRouter.put('/:objectId', async (c) => {
   if (!base64Data) return c.json({ error: 'base64_data required' }, 400);
 
   const buffer = new Uint8Array(Buffer.from(base64Data, 'base64'));
+  const e1Refusal = await refuseInvalidE1StorageBytes(c, objectId, buffer);
+  if (e1Refusal) return e1Refusal;
   const row = await writeStorageObject(objectId, buffer, authNpub);
   if (!row) return c.json({ error: 'storage object not found or not writable by this npub' }, 404);
 
@@ -186,10 +220,25 @@ storageRouter.post('/:objectId/complete', async (c) => {
   if (!objectId) return c.json({ error: 'objectId required' }, 400);
 
   const body = await c.req.json<CompleteStorageInput>().catch(() => ({} as CompleteStorageInput));
+  let verifiedIdentity: { sha256: string; size: number } | undefined;
+  const e1Object = await getStorageObject(objectId);
+  if (e1Object && await isE1BoundStorageObject(e1Object)) {
+    const stored = await getStorageObjectContent(objectId).catch(() => null);
+    if (!stored) {
+      return c.json({ error: 'encrypted storage object bytes are missing before completion', code: 'invalid_e1_envelope', status: 422 }, 422);
+    }
+    const e1Refusal = await refuseInvalidE1StorageBytes(c, objectId, stored.bytes);
+    if (e1Refusal) return e1Refusal;
+    // Completion must record the identity of exactly the bytes validated above.
+    verifiedIdentity = { sha256: createHash('sha256').update(stored.bytes).digest('hex'), size: stored.bytes.byteLength };
+  }
   let row;
-  try { row = await completeStorageObject(objectId, body, authNpub); }
+  try { row = await completeStorageObject(objectId, body, authNpub, { verifiedIdentity }); }
   catch (error) {
     if (error instanceof Error && error.message === 'storage SHA-256 mismatch') return c.json({ error: error.message }, 409);
+    if (error instanceof Error && error.message === 'storage bytes changed after validation') {
+      return c.json({ error: error.message, code: 'invalid_e1_envelope', status: 422 }, 422);
+    }
     throw error;
   }
   if (!row) return c.json({ error: 'storage object not found or not writable by this npub' }, 404);

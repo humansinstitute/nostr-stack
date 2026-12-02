@@ -5,7 +5,7 @@ import { buildAdminAgentConnectPackage, buildSuperBasedConnectionToken } from '.
 import { config } from '../config';
 import { getDb } from '../db';
 import { getInsufficientCreditsBlock, getOperationalBillingOverview } from '../services/billing';
-import { generatedFlightDeckPgWorkspaceServiceNpub, setupFlightDeckPgDevWorkspace } from '../services/flightdeck-pg-setup';
+import { FlightDeckPgSetupConflictError, generatedFlightDeckPgWorkspaceServiceNpub, setupFlightDeckPgDevWorkspace } from '../services/flightdeck-pg-setup';
 import { getTowerProfile, updateTowerProfile } from '../services/tower-profile';
 import { listHostingAccountsForAdmin, parseAccountPage } from '../services/hosting-account-admin';
 import { accountFinancialLedger, accountFinancialSummary, financialLedgerPage, initializeOwnerAccounts } from '../services/hosting-account-financials';
@@ -1190,7 +1190,9 @@ adminRouter.post('/flightdeck-pg/workspaces', async (c) => {
   const origin = new URL(c.req.url).origin;
   const appNpub = trimBodyString(body?.app_npub) || config.flightDeck.appNpub;
   const workspaceOwnerNpub = trimBodyString(body?.workspace_owner_npub) || authNpub;
-  const result = await setupFlightDeckPgDevWorkspace({
+  let result: Awaited<ReturnType<typeof setupFlightDeckPgDevWorkspace>>;
+  try {
+  result = await setupFlightDeckPgDevWorkspace({
     hostedBilling: true,
     workspaceName,
     workspaceDescription: trimBodyString(body?.workspace_description) || null,
@@ -1204,6 +1206,12 @@ adminRouter.post('/flightdeck-pg/workspaces', async (c) => {
     secondActorDisplayName,
     towerBaseUrl: origin,
   });
+  } catch (error) {
+    if (error instanceof FlightDeckPgSetupConflictError) {
+      return c.json({ error: error.message, code: error.code }, 409);
+    }
+    throw error;
+  }
 
   return c.json({
     viewer: authNpub,

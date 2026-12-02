@@ -1,6 +1,7 @@
 import { createHash } from 'crypto';
 import { getDb } from '../db';
 import { AppDbError } from './app-db';
+import { isE1EncryptedWorkspace } from './workspace-e1-presence';
 import { authorizeFlightDeckPgOperation, resolveFlightDeckPgWorkspace } from './flightdeck-pg-authorization';
 import type { AppDbNativeBatch, AppDbNativePolicy, AppDbNativeQuery } from '../types';
 
@@ -20,6 +21,8 @@ export async function nativeAuthority(ctx: NativeContext, channel: string | null
   uuid(ctx.workspace);
   const workspace = await resolveFlightDeckPgWorkspace(ctx.workspace, sql);
   if (!workspace || workspace.workspace_owner_npub !== ctx.owner || workspace.app_npub !== ctx.app) fail('workspace_binding_mismatch', 403);
+  // E1 encrypted workspaces have no plaintext app-DB surface (fail closed).
+  if (await isE1EncryptedWorkspace(ctx.workspace, sql)) fail('unsupported_crypto_capability', 409);
   const decision = await authorizeFlightDeckPgOperation({ actorNpub: ctx.actor, appNpub: ctx.app, workspaceId: ctx.workspace,
     permission: channel === null ? 'workspace.manage' : write ? 'file.write' : 'file.read',
     resource: channel === null ? { type: 'workspace' } : { type: 'channel', channelId: uuid(channel) } }, sql);

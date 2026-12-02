@@ -289,6 +289,15 @@ async function resolveNip98Signer(signerNpub: string): Promise<ResolvedAuth> {
   };
 }
 
+/**
+ * Long-lived connections authenticate once. This re-resolves the original transport signer
+ * so a revoked or rotated workspace session key stops acting for its user immediately.
+ */
+export async function isResolvedAuthCurrent(auth: ResolvedAuth): Promise<boolean> {
+  const resolvedUserNpub = await resolveWsKeyNpub(auth.signerNpub);
+  return (resolvedUserNpub ?? auth.signerNpub) === auth.userNpub;
+}
+
 export async function resolveNip98AuthHeader(
   authHeader: string | null,
   request: Request,

@@ -1,3 +1,4 @@
+import { isResolvedAuthCurrent } from '../auth';
 import { Hono, type Context } from 'hono';
 import { getDb } from '../db';
 import type { Sql } from '../services/notification-core';
@@ -65,8 +66,10 @@ agentNotificationsRouter.get(BASE, async (c) => {
 agentNotificationsRouter.get(`${BASE}/stream`, async (c) => {
   let recipient;
   let firstCursor: string | undefined;
+  let streamAuth: Awaited<ReturnType<typeof strict>>['auth'];
   try {
     const { auth } = await strict(c, 'stream');
+    streamAuth = auth;
     recipient = await resolveRecipient(sqlOf(), c.req.param('workspaceId'), auth.userNpub);
     firstCursor = c.req.query('cursor');
     // Validate the cursor before opening the stream so auth/cursor failures are ordinary HTTP errors.
@@ -93,6 +96,11 @@ agentNotificationsRouter.get(`${BASE}/stream`, async (c) => {
       while (!closed) {
         if (Date.now() - startedAt >= maxMs) {
           send('session_expired', { code: 'session_expired', message: 'Reconnect with a fresh signed request' });
+          break;
+        }
+        // The transport key must still act for this recipient (ws_key revocation/rotation).
+        if (!await isResolvedAuthCurrent(streamAuth)) {
+          send('error', { code: 'workspace_access_revoked' });
           break;
         }
         try {

@@ -64,6 +64,24 @@ export async function deriveAgentNotifications(tx: Sql, ob: OutboxRow, snapshot:
   const payload = ob.payload ?? {};
   const type = ob.event_type.replace(/^flightdeck_pg\./, '');
 
+  // Encrypted workspaces NEVER project into the legacy agent notification dispatcher:
+  // executable agent delivery requires verified signed kind 9339 I envelopes (ENC-04).
+  if (payload.e1_encrypted === true) {
+    return { skip: 'encrypted_workspace_requires_e1_instruction' };
+  }
+  const [e1Table] = await tx<{ t: string | null }[]>`SELECT to_regclass('flightdeck_pg_e1_governance_events')::text AS t`;
+  if (e1Table?.t) {
+    const [encryptedWs] = await tx<{ exists: boolean }[]>`
+      SELECT EXISTS (
+        SELECT 1 FROM flightdeck_pg_e1_governance_events
+        WHERE workspace_id = ${w} AND protocol = 'nstack-policy-v1'
+      ) AS exists
+    `;
+    if (encryptedWs?.exists) {
+      return { skip: 'encrypted_workspace_requires_e1_instruction' };
+    }
+  }
+
   if (type === 'message.created' || type === 'message.revised') {
     if (!isUuid(ob.entity_id)) return { skip: 'no_entity' };
     const [message] = await tx<{ id: string; thread_id: string | null; channel_id: string; scope_id: string; created_by_actor_id: string; row_version: number; metadata: any }[]>`

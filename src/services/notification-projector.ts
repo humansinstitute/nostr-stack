@@ -1,3 +1,4 @@
+import { isE1EncryptedWorkspace } from './workspace-e1-presence';
 import { channelActivityAllowed } from './notification-channel-preferences';
 import { randomUUID } from 'node:crypto';
 import { getDb } from '../db';
@@ -121,6 +122,13 @@ async function buildSnapshot(tx: Sql, ob: OutboxRow): Promise<{ snapshot: Snapsh
     category: 'chat_thread', version: null,
   });
 
+  // Encryption is a property of the workspace, never of the event payload: an event missing
+  // the flag must not fall through to the plaintext projection paths.
+  const encrypted = await isE1EncryptedWorkspace(w, tx as unknown as Parameters<typeof isE1EncryptedWorkspace>[1]);
+  const e1Projectable = ob.event_type === 'flightdeck_pg.message.created' || ob.event_type === 'flightdeck_pg.message.revised'
+    || ob.event_type === 'flightdeck_pg.task.created' || ob.event_type === 'flightdeck_pg.task.updated';
+  if (encrypted && !e1Projectable) return skip('encrypted_workspace_requires_e1_projection');
+
   if (ob.event_type === 'flightdeck_pg.message.created' || ob.event_type === 'flightdeck_pg.message.revised') {
     if (!ob.entity_id) return skip('no_entity');
     const [message] = await tx<{ id: string; thread_id: string | null; channel_id: string; scope_id: string; created_by_actor_id: string; thread_title: string | null; thread_activity: string | null; source_body: string | null }[]>`
@@ -134,6 +142,38 @@ async function buildSnapshot(tx: Sql, ob: OutboxRow): Promise<{ snapshot: Snapsh
       SELECT id, name, kind, participant_npubs FROM flightdeck_pg_channels WHERE workspace_id = ${w} AND id = ${message.channel_id}`;
     if (!channel) return skip('channel_missing');
     const revised = ob.event_type.endsWith('.revised');
+    if (encrypted) {
+      const notifyHexes = Array.isArray(payload.e1_notify_pubkeys)
+        ? payload.e1_notify_pubkeys.filter((v: unknown): v is string => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v))
+        : [];
+      let mentionIds: string[] = [];
+      if (notifyHexes.length) {
+        const { nip19 } = await import('nostr-tools');
+        const npubs = notifyHexes.map((hex: string) => nip19.npubEncode(hex));
+        const rows = await tx<{ id: string }[]>`
+          SELECT id FROM flightdeck_pg_actors WHERE npub = ANY(${npubs}::text[]) AND kind = 'human'
+        `;
+        mentionIds = rows.map((r) => r.id);
+      }
+      const threaded = Boolean(message.thread_id);
+      return {
+        snapshot: {
+          kind: revised ? 'message.revised' : 'message.created', trigger_actor_id: message.created_by_actor_id, mention_actor_ids: mentionIds,
+          channel_kind: channel.kind, channel_name: channel.name, context_title: null, mode: revised ? 'mentions' : 'channel_readers',
+          dm_participant_npubs: channel.kind === 'dm' ? (channel.participant_npubs ?? []) : undefined,
+          acl_family: threaded ? 'thread' : 'message', resource_type: threaded ? 'thread' : null, resource_id: message.thread_id,
+          scope_id: message.scope_id, channel_id: message.channel_id,
+          subject: threaded
+            ? { kind: 'thread', scope_id: message.scope_id, channel_id: message.channel_id, thread_id: message.thread_id, message_id: message.id }
+            : { kind: 'channel', scope_id: message.scope_id, channel_id: message.channel_id, message_id: message.id },
+          action_target: threaded
+            ? { kind: 'thread', channel_id: message.channel_id, thread_id: message.thread_id, message_id: message.id }
+            : { kind: 'channel', channel_id: message.channel_id, message_id: message.id },
+        },
+        category: mentionIds.length ? 'mention' : 'chat_thread',
+        version: threaded && message.thread_activity != null ? Number(message.thread_activity) : null,
+      };
+    }
     // Structured canonical mentions only: visible @[..] text has no routing authority.
     const mentions = mentionActorIds(revised ? payload.newly_added_mentions : payload.mentions);
     const threaded = Boolean(message.thread_id);
@@ -210,6 +250,39 @@ async function buildSnapshot(tx: Sql, ob: OutboxRow): Promise<{ snapshot: Snapsh
   }
 
   if (ob.event_type === 'flightdeck_pg.task.created' || ob.event_type === 'flightdeck_pg.task.updated') {
+    if (encrypted) {
+      const taskId = [payload.task_id, ob.entity_id].find(isUuid) ?? null;
+      if (!taskId) return skip('no_entity');
+      const notifyHexes = Array.isArray(payload.e1_notify_pubkeys)
+        ? payload.e1_notify_pubkeys.filter((v: unknown): v is string => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v))
+        : [];
+      if (!notifyHexes.length) return skip('no_new_recipients');
+      const { nip19 } = await import('nostr-tools');
+      const npubs = notifyHexes.map((hex: string) => nip19.npubEncode(hex));
+      const actorRows = await tx<{ id: string }[]>`
+        SELECT id FROM flightdeck_pg_actors WHERE npub = ANY(${npubs}::text[]) AND kind = 'human'
+      `;
+      const mentions = actorRows.map((r) => r.id);
+      if (!mentions.length) return skip('no_new_recipients');
+      const [task] = await tx<{ id: string; channel_id: string; scope_id: string; activity_version: string; channel_name: string }[]>`
+        SELECT t.id, t.channel_id, t.scope_id, t.activity_version, c.name AS channel_name
+        FROM flightdeck_pg_tasks t
+        JOIN flightdeck_pg_channels c ON c.workspace_id = t.workspace_id AND c.id = t.channel_id
+        WHERE t.workspace_id = ${w} AND t.id = ${taskId} AND t.deleted_at IS NULL
+      `;
+      if (!task) return skip('subject_deleted');
+      return {
+        snapshot: {
+          kind: ob.event_type.replace('flightdeck_pg.', ''), trigger_actor_id: author, mention_actor_ids: mentions, assignee_actor_id: null,
+          channel_name: task.channel_name, context_title: null, mode: 'mentions',
+          acl_family: 'task', resource_type: 'task', resource_id: task.id, scope_id: task.scope_id, channel_id: task.channel_id,
+          subject: { kind: 'task', scope_id: task.scope_id, channel_id: task.channel_id, task_id: task.id },
+          action_target: { kind: 'task', task_id: task.id },
+        },
+        category: 'mention',
+        version: Number(task.activity_version),
+      };
+    }
     const created = ob.event_type.endsWith('.created');
     const taskId = [payload.task_id, ob.entity_id].find(isUuid) ?? null;
     if (!taskId) return skip('no_entity');

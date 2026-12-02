@@ -3704,6 +3704,8 @@ export async function lockFlightDeckPgMessageIdempotencyKey(
 
 export async function createFlightDeckPgThread(
   input: {
+    /** Optional caller-allocated id (E1 client-allocated record/thread UUIDv4). */
+    id?: string | null;
     workspaceId: string;
     channel: FlightDeckPgChannelRow;
     title: string;
@@ -3716,6 +3718,7 @@ export async function createFlightDeckPgThread(
 ): Promise<FlightDeckPgThreadRow> {
   const [thread] = await sql<FlightDeckPgThreadRow[]>`
     INSERT INTO flightdeck_pg_threads (
+      id,
       workspace_id,
       scope_id,
       channel_id,
@@ -3727,6 +3730,7 @@ export async function createFlightDeckPgThread(
       updated_by_actor_id
     )
     VALUES (
+      COALESCE(${input.id ?? null}::uuid, gen_random_uuid()),
       ${input.workspaceId},
       ${input.channel.scope_id},
       ${input.channel.id},
@@ -3794,6 +3798,8 @@ export async function createFlightDeckPgThreadBranch(
 
 export async function createFlightDeckPgMessage(
   input: {
+    /** Optional caller-allocated id (E1 client-allocated record/thread UUIDv4). */
+    id?: string | null;
     workspaceId: string;
     channel: FlightDeckPgChannelRow;
     body: string;
@@ -3807,6 +3813,7 @@ export async function createFlightDeckPgMessage(
 ): Promise<FlightDeckPgMessageRow> {
   const [message] = await sql<FlightDeckPgMessageRow[]>`
     INSERT INTO flightdeck_pg_messages (
+      id,
       workspace_id,
       scope_id,
       channel_id,
@@ -3819,6 +3826,7 @@ export async function createFlightDeckPgMessage(
       updated_by_actor_id
     )
     VALUES (
+      COALESCE(${input.id ?? null}::uuid, gen_random_uuid()),
       ${input.workspaceId},
       ${input.channel.scope_id},
       ${input.channel.id},
@@ -4390,6 +4398,8 @@ export async function discardFlightDeckPgDocRecoveryVersion(
 
 export async function createFlightDeckPgDoc(
   input: {
+    /** Optional caller-allocated id (E1 client-allocated record/thread UUIDv4). */
+    id?: string | null;
     workspaceId: string;
     channel: FlightDeckPgChannelRow;
     storageObjectId: string;
@@ -4402,6 +4412,7 @@ export async function createFlightDeckPgDoc(
 ): Promise<FlightDeckPgDocRow> {
   const [doc] = await sql<FlightDeckPgDocRow[]>`
     INSERT INTO flightdeck_pg_docs (
+      id,
       workspace_id,
       scope_id,
       channel_id,
@@ -4413,6 +4424,7 @@ export async function createFlightDeckPgDoc(
       updated_by_actor_id
     )
     VALUES (
+      COALESCE(${input.id ?? null}::uuid, gen_random_uuid()),
       ${input.workspaceId},
       ${input.channel.scope_id},
       ${input.channel.id},

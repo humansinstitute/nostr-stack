@@ -83,6 +83,39 @@ export async function ensureUserProfile(userNpub: string): Promise<UserProfile> 
  * Verifies the user has access to the workspace and the ws_key_npub is not
  * already registered to a different user.
  */
+/**
+ * A workspace session key must be a fresh device key. Registering an npub that is already
+ * a durable identity (a workspace actor or a user profile) would make that identity's own
+ * requests resolve to the registering user.
+ */
+async function assertWsKeyIsNotAnIdentity(wsKeyNpub: string, userNpub: string, sql: DbClient): Promise<void> {
+  if (wsKeyNpub === userNpub) {
+    throw Object.assign(new Error('ws_key_npub must differ from the user npub'), { code: 'KEY_CONFLICT' });
+  }
+  const [identity] = await sql<{ ok: number }[]>`
+    SELECT 1 AS ok FROM flightdeck_pg_actors WHERE npub = ${wsKeyNpub}
+    UNION ALL
+    SELECT 1 AS ok FROM user_profiles WHERE user_npub = ${wsKeyNpub}
+    LIMIT 1
+  `;
+  if (identity) {
+    throw Object.assign(new Error('ws_key_npub is already a durable identity'), { code: 'KEY_CONFLICT' });
+  }
+}
+
+/** True when `actorNpub` is a member of the Flight Deck PG workspace with this service npub. */
+export async function isFlightDeckPgWorkspaceServiceMember(workspaceServiceNpub: string, actorNpub: string): Promise<boolean> {
+  const [row] = await getDb()<{ ok: number }[]>`
+    SELECT 1 AS ok
+    FROM flightdeck_pg_workspaces w
+    JOIN flightdeck_pg_workspace_memberships m ON m.workspace_id = w.id
+    JOIN flightdeck_pg_actors a ON a.id = m.actor_id
+    WHERE w.workspace_service_npub = ${workspaceServiceNpub} AND a.npub = ${actorNpub}
+    LIMIT 1
+  `;
+  return row?.ok === 1;
+}
+
 export async function registerWorkspaceKey(
   userNpub: string,
   workspaceOwnerNpub: string,
@@ -113,8 +146,11 @@ export async function registerWorkspaceKey(
         AND ws_key_npub = ${existing.ws_key_npub}
       RETURNING *
     `;
+    invalidateWsKeyCache(wsKeyNpub);
     return updated ?? existing;
   }
+
+  await assertWsKeyIsNotAnIdentity(wsKeyNpub, userNpub, sql);
 
   // Determine next epoch for this user+workspace
   const [maxEpoch] = await sql<{ max_epoch: number | null }[]>`
@@ -209,7 +245,7 @@ export async function revokeWorkspaceKey(
       AND ws_key_npub = ${wsKeyNpub}
     RETURNING *
   `;
-  if (key) invalidateWsKeyCache(wsKeyNpub);
+  invalidateWsKeyCache(wsKeyNpub);
   return key ?? null;
 }
 
@@ -224,7 +260,7 @@ export async function rotateWorkspaceKey(
 ): Promise<UserWorkspaceKey> {
   const sql = getDb();
 
-  return sql.begin(async (tx) => {
+  const rotated = await sql.begin(async (tx) => {
     const transaction = asDbClient(tx);
 
     // Verify old key belongs to this user + workspace
@@ -244,7 +280,8 @@ export async function rotateWorkspaceKey(
     // Deactivate old key
     await transaction`
       UPDATE user_workspace_keys
-      SET active = false
+      SET active = false,
+          revoked_at = COALESCE(revoked_at, NOW())
       WHERE ws_key_npub = ${oldWsKeyNpub}
         AND user_npub = ${userNpub}
         AND workspace_owner_npub = ${workspaceOwnerNpub}
@@ -261,18 +298,27 @@ export async function rotateWorkspaceKey(
         { code: 'KEY_CONFLICT' },
       );
     }
+    // Revocation is permanent: a revoked key can never be rotated back in.
+    if (conflict && (!conflict.active || conflict.revoked_at)) {
+      throw Object.assign(
+        new Error('new_ws_key_npub was revoked and cannot be reactivated'),
+        { code: 'KEY_CONFLICT' },
+      );
+    }
+    await assertWsKeyIsNotAnIdentity(newWsKeyNpub, userNpub, transaction);
 
     const nextEpoch = oldKey.ws_key_epoch + 1;
 
     const [newKey] = await transaction<UserWorkspaceKey[]>`
       INSERT INTO user_workspace_keys (
-        user_npub, workspace_owner_npub, ws_key_npub, ws_key_epoch, active
+        user_npub, workspace_owner_npub, ws_key_npub, ws_key_epoch, active, revoked_at
       ) VALUES (
-        ${userNpub}, ${workspaceOwnerNpub}, ${newWsKeyNpub}, ${nextEpoch}, true
+        ${userNpub}, ${workspaceOwnerNpub}, ${newWsKeyNpub}, ${nextEpoch}, true, NULL
       )
       ON CONFLICT (workspace_owner_npub, ws_key_npub) DO UPDATE
       SET ws_key_epoch = EXCLUDED.ws_key_epoch,
-          active = true
+          active = true,
+          revoked_at = NULL
       RETURNING *
     `;
 
@@ -280,44 +326,20 @@ export async function rotateWorkspaceKey(
     invalidateWsKeyCache(newWsKeyNpub);
     return newKey;
   });
+
+  invalidateWsKeyCache(oldWsKeyNpub);
+  invalidateWsKeyCache(newWsKeyNpub);
+  return rotated;
 }
 
-// In-memory LRU cache for ws_key_npub → user_npub resolution.
-// Workspace key mappings rarely change, so a short TTL avoids a DB round trip
-// on every authenticated request. Negative lookups (direct-auth users) are also
-// cached to avoid querying for npubs that will never be workspace keys.
-const WS_KEY_CACHE_MAX = 200;
-const WS_KEY_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
-
-interface CacheEntry {
-  value: string | null;
-  expiresAt: number;
-}
-
-const wsKeyCache = new Map<string, CacheEntry>();
-
-function cacheGet(key: string): string | null | undefined {
-  const entry = wsKeyCache.get(key);
-  if (!entry) return undefined;
-  if (Date.now() > entry.expiresAt) {
-    wsKeyCache.delete(key);
-    return undefined;
-  }
-  return entry.value;
-}
-
-function cacheSet(key: string, value: string | null): void {
-  // Evict oldest entries if at capacity
-  if (wsKeyCache.size >= WS_KEY_CACHE_MAX) {
-    const firstKey = wsKeyCache.keys().next().value;
-    if (firstKey !== undefined) wsKeyCache.delete(firstKey);
-  }
-  wsKeyCache.set(key, { value, expiresAt: Date.now() + WS_KEY_CACHE_TTL_MS });
-}
+// Legacy ws_key cache symbol retained for test/caller compatibility.
+// resolveWsKeyNpub queries the indexed user_workspace_keys table directly so
+// revocations take effect immediately without stale in-memory cache windows.
+const wsKeyCache = new Map<string, string | null>();
 
 /**
  * Invalidate a specific ws_key_npub from the resolution cache.
- * Called after registration or rotation to ensure stale mappings are cleared.
+ * Called after registration, revocation, or rotation.
  */
 export function invalidateWsKeyCache(wsKeyNpub: string): void {
   wsKeyCache.delete(wsKeyNpub);
@@ -346,6 +368,7 @@ export async function getWorkspaceKeyMappings(
     FROM user_workspace_keys
     WHERE workspace_owner_npub = ${workspaceOwnerNpub}
       AND active = true
+      AND revoked_at IS NULL
     ORDER BY registered_at DESC
   `;
 }
@@ -415,6 +438,27 @@ export async function requireWorkspaceUserKeyDelegation(
     );
   }
 
+  if (!binding.active || binding.revoked_at) {
+    if (binding.user_npub !== input.userNpub && input.userNpub !== input.signerNpub) {
+      throw new WorkspaceUserKeyDelegationError(
+        'workspace_key_invalid',
+        'workspace_user_key_npub is not delegated to this user_npub',
+        input,
+        {
+          delegated_user_npub: binding.user_npub,
+        },
+      );
+    }
+    throw new WorkspaceUserKeyDelegationError(
+      'workspace_key_revoked',
+      'workspace_user_key_npub is inactive for this workspace',
+      {
+        ...input,
+        userNpub: binding.user_npub,
+      },
+    );
+  }
+
   if (binding.user_npub !== input.userNpub) {
     throw new WorkspaceUserKeyDelegationError(
       'workspace_key_invalid',
@@ -426,35 +470,29 @@ export async function requireWorkspaceUserKeyDelegation(
     );
   }
 
-  if (!binding.active) {
-    throw new WorkspaceUserKeyDelegationError(
-      'workspace_key_revoked',
-      'workspace_user_key_npub is inactive for this workspace',
-      input,
-    );
-  }
-
   return binding;
 }
 
 /**
- * Resolve a ws_key_npub to the real user_npub.
- * Returns null if not found (meaning the npub is not a workspace session key).
- * Uses an in-memory cache to avoid a DB lookup on every request.
+ * Resolve an active, non-revoked ws_key_npub to the real durable user_npub.
+ * Returns null if not found or if all bindings for this ws_key_npub are inactive/revoked.
+ * Queries the indexed table directly (no stale positive cache) so key revocation
+ * takes effect immediately across all paths and Tower processes.
  */
 export async function resolveWsKeyNpub(wsKeyNpub: string): Promise<string | null> {
-  const cached = cacheGet(wsKeyNpub);
-  if (cached !== undefined) return cached;
-
   const sql = getDb();
   const [row] = await sql<{ user_npub: string }[]>`
     SELECT user_npub
     FROM user_workspace_keys
     WHERE ws_key_npub = ${wsKeyNpub}
-    ORDER BY active DESC, ws_key_epoch DESC, registered_at DESC
+      AND active = true
+      AND revoked_at IS NULL
+    ORDER BY ws_key_epoch DESC, registered_at DESC
     LIMIT 1
   `;
   const result = row?.user_npub ?? null;
-  cacheSet(wsKeyNpub, result);
+  if (result === null) {
+    wsKeyCache.delete(wsKeyNpub);
+  }
   return result;
 }

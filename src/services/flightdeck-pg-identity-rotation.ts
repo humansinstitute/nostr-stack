@@ -1,3 +1,4 @@
+import { isE1SchemaPresent } from './workspace-e1-presence';
 import { nip19, verifyEvent, type Event } from 'nostr-tools';
 import { getDb } from '../db';
 
@@ -113,6 +114,17 @@ export async function rotateFlightDeckPgAgentIdentity(input: AgentIdentityRotati
         RETURNING 1
       )
       SELECT COUNT(*)::int count FROM changed
+    `;
+    // Take the E1 fences of every encrypted workspace this actor belongs to, in a fixed order,
+    // before locking the actor row: the npub trigger bumps their membership revisions.
+    if (await isE1SchemaPresent(db as any)) await db`
+      SELECT pg_advisory_xact_lock(hashtextextended(e1.workspace_id::text || ':e1-policy', 0))
+      FROM (
+        SELECT m.workspace_id FROM flightdeck_pg_workspace_memberships m
+        JOIN flightdeck_pg_e1_workspace_state s ON s.workspace_id = m.workspace_id
+        WHERE m.actor_id = ${input.actorId}
+        ORDER BY m.workspace_id
+      ) e1
     `;
     const [updated] = await db<any[]>`UPDATE flightdeck_pg_actors SET npub=${input.new_npub},updated_at=NOW() WHERE id=${input.actorId} AND npub=${input.old_npub} RETURNING id`;
     if (!updated) throw new AgentIdentityRotationError('stale_identity', 'Actor identity changed concurrently', 409);

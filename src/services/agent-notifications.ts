@@ -572,6 +572,18 @@ async function buildContextThen<T>(sql: Sql, r: Recipient, notificationId: strin
 
 export async function contextIn(t: Sql, r: Recipient, n: FullNotification, policy: ContextPolicy): Promise<any> {
   {
+    const [e1Table] = await t<{ t: string | null }[]>`SELECT to_regclass('flightdeck_pg_e1_governance_events')::text AS t`;
+    if (e1Table?.t) {
+      const [encryptedWs] = await t<{ exists: boolean }[]>`
+        SELECT EXISTS (
+          SELECT 1 FROM flightdeck_pg_e1_governance_events
+          WHERE workspace_id = ${r.workspaceId} AND protocol = 'nstack-policy-v1'
+        ) AS exists
+      `;
+      if (encryptedWs?.exists) {
+        throw fail(409, 'unsupported_crypto_capability', 'Encrypted workspaces cannot hydrate legacy agent notification context; E1 runtime delivery requires ENC-04');
+      }
+    }
     await lockChannels(t, r.workspaceId, [n.channel_id]);
     await assertNotificationLive(t, r, n);
     const w = r.workspaceId;

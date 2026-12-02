@@ -1,3 +1,4 @@
+import { isE1EncryptedWorkspace } from './workspace-e1-presence';
 import { createHash } from 'crypto';
 import { getDb } from '../db';
 import { config } from '../config';
@@ -184,9 +185,16 @@ export async function prepareStorageObjectForAuthorizedOwner(input: PrepareStora
   return updated;
 }
 
+/** Objects bound to an E1 encrypted workspace: bytes must pass Tower's E1 container check. */
+export async function isE1BoundStorageObject(row: Pick<V4StorageObject, 'pg_workspace_id'>): Promise<boolean> {
+  return row.pg_workspace_id ? isE1EncryptedWorkspace(row.pg_workspace_id) : false;
+}
+
 export async function getStorageUploadUrl(objectId: string): Promise<string | null> {
   const row = await getStorageObject(objectId);
   if (!row || row.completed_at || row.registered_app_npub) return null;
+  // A direct S3 bearer PUT would bypass E1 byte validation; E1 uploads use the API PUT.
+  if (await isE1BoundStorageObject(row)) return null;
 
   const publicEndpoint = config.storage.s3PublicEndpoint;
   if (!publicEndpoint) return null;
@@ -310,7 +318,12 @@ export async function canAccessStorageObject(objectId: string, authNpub: string 
   return membership?.ok ? row : null;
 }
 
-export async function completeStorageObject(objectId: string, input: CompleteStorageInput, authNpub: string): Promise<V4StorageObject | null> {
+export async function completeStorageObject(
+  objectId: string,
+  input: CompleteStorageInput,
+  authNpub: string,
+  options: { verifiedIdentity?: { sha256: string; size: number } } = {},
+): Promise<V4StorageObject | null> {
   const sql = getDb();
   const existing = await getStorageObject(objectId);
   if (!existing || existing.registered_app_npub) return null;
@@ -323,6 +336,11 @@ export async function completeStorageObject(objectId: string, input: CompleteSto
   if (existing.completed_at) return verifyStorageIdentity(existing);
   const identity = await hashStorageBytes(existing);
   if (!identity) return null;
+  // The caller validated exactly these bytes; refuse if the stored object changed since.
+  if (options.verifiedIdentity
+    && (options.verifiedIdentity.sha256 !== identity.sha256 || options.verifiedIdentity.size !== identity.size)) {
+    throw new Error('storage bytes changed after validation');
+  }
   // Client claims are hints only; identity and size always come from stored bytes.
   if (input.sha256_hex && input.sha256_hex.toLowerCase() !== identity.sha256) {
     throw new Error('storage SHA-256 mismatch');

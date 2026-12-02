@@ -10,6 +10,7 @@ import {
 } from '../identity-normalization';
 import {
   ensureUserProfile,
+  isFlightDeckPgWorkspaceServiceMember,
   registerWorkspaceKey,
   listWorkspaceKeys,
   rotateWorkspaceKey,
@@ -73,6 +74,15 @@ function deviceResponse(key: Parameters<typeof workspaceKeyResponse>[0]) {
 }
 
 // POST /api/v4/user/workspace-keys — register a workspace session key
+// Legacy v4 workspaces list their service npub as workspace_owner_npub. Flight Deck PG
+// workspaces (including E1 encrypted ones, which have no v4 row) are matched by service npub
+// and current PG membership.
+async function hasWorkspaceKeyAccess(authNpub: string, workspaceServiceNpub: string): Promise<boolean> {
+  const workspaces = await listWorkspacesForMember(authNpub);
+  if (workspaces.some((w) => w.workspace_owner_npub === workspaceServiceNpub)) return true;
+  return isFlightDeckPgWorkspaceServiceMember(workspaceServiceNpub, authNpub);
+}
+
 // Intentionally uses requireNip98Auth (not Resolved) — registration must be
 // signed by the real user npub. A workspace key cannot register itself.
 userRouter.post('/workspace-keys', async (c) => {
@@ -101,10 +111,7 @@ userRouter.post('/workspace-keys', async (c) => {
   }
 
   // Verify user has access to the workspace
-  const workspaces = await listWorkspacesForMember(authNpub);
-  const hasAccess = workspaces.some(
-    (w) => w.workspace_owner_npub === workspaceServiceNpub,
-  );
+  const hasAccess = await hasWorkspaceKeyAccess(authNpub, workspaceServiceNpub);
   if (!hasAccess) {
     return jsonAgentChatError(
       c,
@@ -185,8 +192,7 @@ userRouter.post('/devices', async (c) => {
     return c.json({ error: 'workspace_owner_npub or workspace_service_npub, and device_npub required' }, 400);
   }
 
-  const workspaces = await listWorkspacesForMember(authNpub);
-  const hasAccess = workspaces.some((w) => w.workspace_owner_npub === workspaceServiceNpub);
+  const hasAccess = await hasWorkspaceKeyAccess(authNpub, workspaceServiceNpub);
   if (!hasAccess) {
     return jsonAgentChatError(
       c,
