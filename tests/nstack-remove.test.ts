@@ -42,6 +42,35 @@ test('shared volume rejected even if consumer stopped; foreign mount/network and
   const s=combine(fixture(),fixture('second'));change(s);expect(()=>planRemoval('test',s)).toThrow();
  }
 });
+for(const source of ['/var/run/docker.sock','/run/host-services/docker.proxy.sock']){
+ const controller=()=>{const s=fixture();s.containers[0]!.Config.Labels['com.docker.compose.service']='controller';s.containers[0]!.Mounts.push({Type:'bind',Source:source,Destination:'/var/run/docker.sock'});return s;};
+ test(`verified controller accepts exact socket mapping from ${source}`,async()=>{
+  const s=combine(controller(),fixture('second')),f=fake(s);
+  expect(planRemoval('test',s).containers).toEqual([{id:'test-id',name:'/test-tower-1',service:'controller',stop_timeout_seconds:20}]);
+  await removeInstallation({project:'test',purge:true,dryRun:false},root,f.exec);
+  expect(f.state).toEqual(fixture('second'));
+ });
+ test(`socket exception from ${source} rejects other paths, destinations, types and roles`,()=>{
+  for(const mount of [
+   {Source:source+'.other'},{Source:source+'/child'},{Source:source+'/'},
+   {Source:'/untrusted/docker.sock'},{Source:'/var/run/../run/docker.sock'},
+   {Destination:'/other/docker.sock'},{Destination:'/var/run/docker.sock/child'},
+   {Destination:'/var/run/docker.sock/'},{Type:'volume'},{Type:'socket'},
+  ]){const s=controller();Object.assign(s.containers[0]!.Mounts[1],mount);expect(()=>planRemoval('test',s)).toThrow('Foreign mount');}
+  for(const service of ['tower','relay','controller-other',undefined]){const s=controller();s.containers[0]!.Config.Labels['com.docker.compose.service']=service;expect(()=>planRemoval('test',s)).toThrow();}
+ });
+ test(`socket mapping from ${source} retains provenance and resource safety checks`,()=>{
+  for(const change of [
+   (s:Snapshot)=>s.containers[0]!.Config.Labels['com.docker.compose.project.config_files']='/foreign/compose.yml',
+   (s:Snapshot)=>s.containers[0]!.Config.Labels[V]='bad',
+   (s:Snapshot)=>s.containers[0]!.Mounts.push({Type:'bind',Source:'/private',Destination:'/data'}),
+   (s:Snapshot)=>s.containers[0]!.NetworkSettings.Networks.foreign={NetworkID:'foreign'},
+   (s:Snapshot)=>s.containers.push({...structuredClone(fixture('second').containers[0]!),Mounts:[{Type:'volume',Name:'test-data'}]}),
+  ]){const s=controller();change(s);expect(()=>planRemoval('test',s)).toThrow();}
+  const s=combine(fixture(),controller());s.containers[1]!.Id='foreign-controller';s.containers[1]!.Config.Labels[P]='second';s.containers[1]!.Mounts=[{Type:'bind',Source:source,Destination:'/var/run/docker.sock'}];s.containers[1]!.NetworkSettings.Networks={};
+  expect(planRemoval('test',s).containers.map(c=>c.id)).toEqual(['test-id']);
+ });
+}
 test('private recovery rejects symlinks, hardlinks, public permissions, wrong project and parent symlinks',async()=>{
  const file=join(root,'nstack-test-setup.txt'),target=join(root,'target');await writeFile(target,'private',{mode:0o600});await symlink(target,file);await expect(recoveryProof(root,'test')).rejects.toThrow();await rm(file);
  await link(target,file);await expect(privateFile(file)).rejects.toThrow();await rm(file);

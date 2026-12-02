@@ -47,7 +47,7 @@ export function planRemoval(project:string,s:Snapshot){
  for(const c of s.containers){
   for(const m of c.Mounts||[]){
    if(m.Type==='volume'&&vs.has(m.Name)&&!ids.has(c.Id))throw Error(`Shared volume ${m.Name} is used by foreign container ${c.Id}; detach it explicitly first.`);
-   if(ids.has(c.Id)&&!(m.Type==='volume'&&vs.has(m.Name))&&!(m.Type==='bind'&&m.Source==='/var/run/docker.sock'&&m.Destination==='/var/run/docker.sock'&&labels(c,true)['com.docker.compose.service']==='controller')&&m.Type!=='tmpfs')throw Error(`Foreign mount on ${c.Id} at ${m.Destination}; refusing removal.`);
+   if(ids.has(c.Id)&&!(m.Type==='volume'&&vs.has(m.Name))&&!(m.Type==='bind'&&(m.Source==='/var/run/docker.sock'||m.Source==='/run/host-services/docker.proxy.sock')&&m.Destination==='/var/run/docker.sock'&&labels(c,true)['com.docker.compose.service']==='controller')&&m.Type!=='tmpfs')throw Error(`Foreign mount on ${c.Id} at ${m.Destination}; refusing removal.`);
   }
   for(const n of Object.values(c.NetworkSettings?.Networks||{}) as Resource[]){
    if(ns.has(n.NetworkID)&&!ids.has(c.Id))throw Error(`Shared network ${n.NetworkID} has foreign container ${c.Id}; detach it explicitly first.`);

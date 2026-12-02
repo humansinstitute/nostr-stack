@@ -294,7 +294,12 @@ setup with that name creates a new identity and empty installation.
 
 Dry run only inspects and prints exact resources; it never stops helpers or
 writes files. Removal requires Docker inspection and user-service access, even
-for an apparently absent installation. Shared volumes, foreign mounts/networks,
+for an apparently absent installation. A verified Compose controller may bind
+`/var/run/docker.sock` or Docker Desktop's exact
+`/run/host-services/docker.proxy.sock` source to `/var/run/docker.sock`.
+This socket exception requires the controller service and normal project/provenance
+checks; other bind paths or destinations remain foreign mounts.
+Shared volumes, foreign mounts/networks,
 unknown helper bindings, unsafe symlinks and unowned or non-private recovery files
 cause refusal. Recovery deletion verifies the public service identity from the
 selected NStack (including stopped containers), or the Docker daemon and durable
