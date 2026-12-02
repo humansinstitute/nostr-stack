@@ -1,0 +1,326 @@
+// Pure helpers for the disposable encryption-isolation stack (ENC-12).
+// Everything here is side-effect free so the isolation rules can be unit tested.
+import { randomBytes } from 'node:crypto';
+import { generateSecretKey, getPublicKey, nip19 } from 'nostr-tools';
+
+export const RUN_PREFIX = 'enc-iso';
+export const RUN_LABEL = 'io.nstack.enc-iso.run';
+export const PORT_RANGE = { min: 47100, max: 47999 } as const;
+export const PORT_ROLES = ['postgres', 's3', 'relay', 'tower', 'autopilot', 'webA', 'webB'] as const;
+export type PortRole = typeof PORT_ROLES[number];
+
+// Ports owned by the live platform on this host. The harness never allocates them even if idle.
+export const LIVE_PORTS: readonly number[] = [
+  3000, 3002, 3100, 3256, 3600, 3601, 3700, 4175, 4181, 4185, 4186, 5173, 5432, 5433, 7777, 8333, 9000, 9001, 9010, 43101, 44000,
+];
+// Live container/compose names the harness must never create, recreate or remove.
+export const LIVE_NAME_PATTERNS: readonly RegExp[] = [/^wingman-tower(?:[-_]|$)/, /^immich/, /^nstack(?:[-_]|$)/];
+
+// Variables that carry production credentials or external side effects. A generated env containing
+// any of these is rejected. Keys only; values are never read from live files.
+export const FORBIDDEN_ENV_PREFIXES: readonly string[] = [
+  'APNS_', 'FCM_', 'UNIFIEDPUSH_', 'FLIGHTDECK_WEB_PUSH_', 'GIT_', 'NSTACK_APP_DATA_', 'MGINX_', 'STRIPE_',
+  'COWORKER_APP_', 'TOWER_FIPS_', 'FIPS_', 'NSTACK_SETUP_DIRECTORY', 'NSTACK_MIGRATION_START_RUN_ID',
+  'OPENROUTER_', 'ANTHROPIC_', 'OPENAI_', 'CLAUDE_CODE_OAUTH_TOKEN', 'WMCLOUD_', 'KEYTELEPORT_',
+];
+
+export function validateRunId(runId: string): string {
+  if (!/^[a-z0-9][a-z0-9-]{2,23}$/.test(runId)) throw new Error('run id must be 3-24 chars of [a-z0-9-] starting alphanumeric');
+  return runId;
+}
+
+export function runNames(runId: string) {
+  const base = `${RUN_PREFIX}-${validateRunId(runId)}`;
+  return {
+    base,
+    network: `${base}-net`,
+    postgres: `${base}-pg`,
+    s3: `${base}-s3`,
+    relay: `${base}-relay`,
+    autopilotProject: `${base}-ap`,
+    autopilotImage: `autopilot-two-user-runtime:${base}`,
+    autopilotContainer: `${base}-ap-autopilot-1`,
+    autopilotVolume: `${base}-ap_runtime-data`,
+    forwarder: `${base}-ap-fwd`,
+    bucket: `${base}-bucket`,
+    database: 'enc_iso',
+  };
+}
+
+// Exact generated Docker names for one run. Prefix matching is never used: run "abc" must not
+// claim "enc-iso-abc-def-*".
+export function ownedDockerNames(runId: string): string[] {
+  const n = runNames(runId);
+  return [n.network, n.postgres, n.s3, n.relay, n.forwarder, n.autopilotContainer, n.autopilotVolume];
+}
+
+export function isOwnedName(runId: string, name: string): boolean {
+  return ownedDockerNames(runId).includes(name);
+}
+
+export function parseLabels(text: string): Record<string, string> {
+  const labels: Record<string, string> = {};
+  for (const pair of text.split(',')) {
+    const index = pair.indexOf('=');
+    if (index > 0) labels[pair.slice(0, index)] = pair.slice(index + 1);
+  }
+  return labels;
+}
+
+// Identities recorded at creation time. Teardown acts only on resources listed here whose live
+// name, id and ownership label still match exactly.
+export type RunResources = {
+  containers: Record<string, string>;
+  network: { name: string; id: string } | null;
+  image: { tag: string; id: string } | null;
+  processes: Record<string, ProcessRecord[]>;
+};
+export type ProcessRecord = { pid: number; startedAt: string; marker: string };
+export const emptyResources = (): RunResources => ({ containers: {}, network: null, image: null, processes: {} });
+
+export function ownerMarker(runDir: string): string {
+  if (!runDir.startsWith('/') || /\s/.test(runDir)) throw new Error('run dir must be an absolute path without whitespace');
+  return `--enc-iso-owner=${runDir}`;
+}
+
+export function isOwnedContainer(runId: string, resources: RunResources, row: { name: string; id: string; labels: string }): boolean {
+  if (!isOwnedName(runId, row.name) || isLiveName(row.name)) return false;
+  const recorded = resources.containers[row.name];
+  if (!recorded || recorded !== row.id) return false;
+  const labels = parseLabels(row.labels);
+  if (row.name === runNames(runId).autopilotContainer) return labels['com.docker.compose.project'] === runNames(runId).autopilotProject;
+  return labels[RUN_LABEL] === runId;
+}
+
+// A recorded process is ours only if the same PID still has the same start time and its argv
+// carries this run's exact owner token (guards against PID reuse and sibling runs).
+export function isOwnedProcess(record: ProcessRecord, observed: { command: string; startedAt: string } | null): boolean {
+  if (!observed) return false;
+  return observed.startedAt === record.startedAt && observed.command.split(/\s+/).includes(record.marker);
+}
+
+export function isLiveName(name: string): boolean {
+  return LIVE_NAME_PATTERNS.some((pattern) => pattern.test(name));
+}
+
+// Deterministic start offset per run, then first free ports in the range.
+export function allocatePorts(runId: string, isBusy: (port: number) => boolean): Record<PortRole, number> {
+  let seed = 0;
+  for (const ch of validateRunId(runId)) seed = (seed * 31 + ch.charCodeAt(0)) >>> 0;
+  const span = PORT_RANGE.max - PORT_RANGE.min + 1;
+  const result = {} as Record<PortRole, number>;
+  const taken = new Set<number>();
+  let cursor = seed % span;
+  for (const role of PORT_ROLES) {
+    let found = 0;
+    for (let tries = 0; tries < span; tries += 1) {
+      const port = PORT_RANGE.min + ((cursor + tries) % span);
+      if (taken.has(port) || LIVE_PORTS.includes(port) || isBusy(port)) continue;
+      found = port;
+      cursor = (cursor + tries + 1) % span;
+      break;
+    }
+    if (!found) throw new Error(`no free port for ${role} in ${PORT_RANGE.min}-${PORT_RANGE.max}`);
+    taken.add(found);
+    result[role] = found;
+  }
+  return result;
+}
+
+export type Identity = { nsec: string; npub: string; pubkeyHex: string };
+export function newIdentity(): Identity {
+  const secret = generateSecretKey();
+  const pubkeyHex = getPublicKey(secret);
+  return { nsec: nip19.nsecEncode(secret), npub: nip19.npubEncode(pubkeyHex), pubkeyHex };
+}
+
+const token = (bytes = 24) => randomBytes(bytes).toString('hex');
+
+export type RunSecrets = {
+  postgresPassword: string;
+  s3AppAccessKey: string; s3AppSecretKey: string;
+  s3AdminAccessKey: string; s3AdminSecretKey: string;
+  seaweedJwt: Record<'write' | 'read' | 'filer' | 'filerRead' | 'filerSubscribe', string>;
+  identities: Record<'towerService' | 'admin' | 'app' | 'userA' | 'userB', Identity>;
+};
+
+export function generateSecrets(): RunSecrets {
+  return {
+    postgresPassword: token(),
+    s3AppAccessKey: `encapp${token(8)}`, s3AppSecretKey: token(),
+    s3AdminAccessKey: `encadm${token(8)}`, s3AdminSecretKey: token(),
+    seaweedJwt: { write: token(), read: token(), filer: token(), filerRead: token(), filerSubscribe: token() },
+    identities: { towerService: newIdentity(), admin: newIdentity(), app: newIdentity(), userA: newIdentity(), userB: newIdentity() },
+  };
+}
+
+export type RunConfig = {
+  runId: string;
+  createdAt: string;
+  names: ReturnType<typeof runNames>;
+  ports: Record<PortRole, number>;
+  urls: { tower: string; s3: string; relay: string; autopilot: string; webA: string; webB: string };
+  public: { towerServiceNpub: string; adminNpub: string; appNpub: string; userANpub: string; userBNpub: string };
+  sources: { tower: string; towerRevision: string; autopilot: string; autopilotRevision: string; web: string; webRevision: string };
+};
+
+export function buildRunConfig(input: {
+  runId: string; ports: Record<PortRole, number>; secrets: RunSecrets; createdAt: string;
+  sources: RunConfig['sources'];
+}): RunConfig {
+  const { ports, secrets } = input;
+  const id = secrets.identities;
+  return {
+    runId: input.runId,
+    createdAt: input.createdAt,
+    names: runNames(input.runId),
+    ports,
+    // One canonical loopback URL per service. The Autopilot container reaches the same URLs through
+    // the run-owned forwarder sharing its network namespace.
+    urls: {
+      tower: `http://127.0.0.1:${ports.tower}`,
+      s3: `http://127.0.0.1:${ports.s3}`,
+      relay: `ws://127.0.0.1:${ports.relay}`,
+      autopilot: `http://127.0.0.1:${ports.autopilot}`,
+      webA: `http://127.0.0.1:${ports.webA}`,
+      webB: `http://127.0.0.1:${ports.webB}`,
+    },
+    public: {
+      towerServiceNpub: id.towerService.npub, adminNpub: id.admin.npub, appNpub: id.app.npub,
+      userANpub: id.userA.npub, userBNpub: id.userB.npub,
+    },
+    sources: input.sources,
+  };
+}
+
+// Explicit allowlist environment for the Tower process. Nothing is inherited except PATH.
+export function towerEnv(config: RunConfig, secrets: RunSecrets, paths: { home: string; path: string }): Record<string, string> {
+  return {
+    PATH: paths.path,
+    HOME: paths.home,
+    PORT: String(config.ports.tower),
+    DB_HOST: '127.0.0.1',
+    DB_PORT: String(config.ports.postgres),
+    DB_NAME: config.names.database,
+    DB_USER: config.names.database,
+    DB_PASSWORD: secrets.postgresPassword,
+    DB_MAX_CONNECTIONS: '10',
+    GRAPH_ENABLED: 'false',
+    STORAGE_PROVIDER: 'seaweedfs',
+    STORAGE_S3_ENDPOINT: config.urls.s3,
+    STORAGE_S3_ENDPOINT_PUBLIC: config.urls.s3,
+    STORAGE_S3_REGION: 'us-east-1',
+    STORAGE_S3_ACCESS_KEY: secrets.s3AppAccessKey,
+    STORAGE_S3_SECRET_KEY: secrets.s3AppSecretKey,
+    STORAGE_S3_BUCKET: config.names.bucket,
+    STORAGE_S3_FORCE_PATH_STYLE: 'true',
+    STORAGE_REQUIRE_SENTINEL: 'true',
+    SUPERBASED_DIRECT_HTTPS_URL: config.urls.tower,
+    SUPERBASED_SERVICE_NSEC: secrets.identities.towerService.nsec,
+    ADMIN_NPUB: config.public.adminNpub,
+    FLIGHT_DECK_PG_APP_NPUB: config.public.appNpub,
+    NSTACK_RELAY_ENABLED: 'false',
+    NSTACK_BLOSSOM_ENABLED: 'false',
+    NSTACK_GRASP_ENABLED: 'false',
+    NSTACK_AUTOPILOT_PUBLIC_ORIGIN: config.urls.autopilot,
+    NOTIF_ALERTS: 'off',
+  };
+}
+
+// One-shot bucket/sentinel initialisation with the SeaweedFS admin identity.
+export function storageInitEnv(config: RunConfig, secrets: RunSecrets, paths: { home: string; path: string }): Record<string, string> {
+  return {
+    PATH: paths.path,
+    HOME: paths.home,
+    STORAGE_PROVIDER: 'seaweedfs',
+    STORAGE_S3_ENDPOINT: config.urls.s3,
+    STORAGE_S3_REGION: 'us-east-1',
+    STORAGE_S3_BUCKET: config.names.bucket,
+    STORAGE_S3_FORCE_PATH_STYLE: 'true',
+    STORAGE_S3_ACCESS_KEY: secrets.s3AppAccessKey,
+    STORAGE_S3_SECRET_KEY: secrets.s3AppSecretKey,
+    STORAGE_INIT_ACCESS_KEY_OVERRIDE: secrets.s3AdminAccessKey,
+    STORAGE_INIT_SECRET_KEY_OVERRIDE: secrets.s3AdminSecretKey,
+    STORAGE_INIT_WRITE_SENTINEL: 'true',
+    STORAGE_INIT_PROBE_RW: 'true',
+  };
+}
+
+export function seaweedEnv(config: RunConfig, secrets: RunSecrets): Record<string, string> {
+  return {
+    STORAGE_S3_BUCKET: config.names.bucket,
+    STORAGE_S3_ACCESS_KEY: secrets.s3AppAccessKey,
+    STORAGE_S3_SECRET_KEY: secrets.s3AppSecretKey,
+    SEAWEEDFS_ACTIVE_PROVIDER: 'seaweedfs',
+    SEAWEEDFS_ADMIN_ACCESS_KEY: secrets.s3AdminAccessKey,
+    SEAWEEDFS_ADMIN_SECRET_KEY: secrets.s3AdminSecretKey,
+    SEAWEEDFS_JWT_SECRET: secrets.seaweedJwt.write,
+    SEAWEEDFS_JWT_READ_SECRET: secrets.seaweedJwt.read,
+    SEAWEEDFS_JWT_FILER_SECRET: secrets.seaweedJwt.filer,
+    SEAWEEDFS_JWT_FILER_READ_SECRET: secrets.seaweedJwt.filerRead,
+    SEAWEEDFS_JWT_FILER_SUBSCRIBE_SECRET: secrets.seaweedJwt.filerSubscribe,
+    SEAWEEDFS_ALLOWED_ORIGINS: `${config.urls.webA},${config.urls.webB}`,
+    SEAWEEDFS_EXTERNAL_URL: config.urls.s3,
+  };
+}
+
+export function relayEnv(config: RunConfig, publishPubkeys: string[]): Record<string, string> {
+  return {
+    NOSTR_RELAY_PUBLIC_ORIGIN: config.urls.relay,
+    NOSTR_RELAY_PUBLISH_PUBKEYS: publishPubkeys.join(','),
+  };
+}
+
+export function assertNoForbiddenEnv(env: Record<string, string>): void {
+  const bad = Object.keys(env).filter((key) => FORBIDDEN_ENV_PREFIXES.some((prefix) => key === prefix || key.startsWith(prefix)));
+  if (bad.length) throw new Error(`generated env contains forbidden keys: ${bad.join(', ')}`);
+}
+
+export type ContainerRow = { name: string; id: string; image: string; ports: string; labels: string };
+export type LiveSnapshot = { takenAt: string; containers: ContainerRow[]; listeners: number[] };
+
+export function parseDockerPs(output: string): ContainerRow[] {
+  return output.split('\n').map((line) => line.trim()).filter(Boolean).map((line) => {
+    const [name = '', id = '', image = '', ports = '', labels = ''] = line.split('\t');
+    return { name, id, image, ports, labels };
+  });
+}
+
+export function parseLsofPorts(output: string): number[] {
+  const ports = new Set<number>();
+  for (const match of output.matchAll(/:(\d+) \(LISTEN\)/g)) ports.add(Number(match[1]));
+  return [...ports].sort((a, b) => a - b);
+}
+
+// Live containers must be byte-identical (name, id, image) after the run. Owned containers are ignored.
+export function diffLiveSnapshots(runId: string, before: LiveSnapshot, after: LiveSnapshot) {
+  const foreign = (rows: ContainerRow[]) => rows.filter((row) => !isOwnedName(runId, row.name));
+  const afterByName = new Map(foreign(after.containers).map((row) => [row.name, row]));
+  const missing: string[] = [];
+  const changed: string[] = [];
+  for (const row of foreign(before.containers)) {
+    const now = afterByName.get(row.name);
+    if (!now) missing.push(row.name);
+    else if (now.id !== row.id || now.image !== row.image) changed.push(row.name);
+  }
+  return { ok: missing.length === 0 && changed.length === 0, missing, changed };
+}
+
+// Every container carrying the run label must also carry the run name prefix, and no
+// owned name may match a live pattern.
+export function checkOwnedContainers(runId: string, rows: ContainerRow[]) {
+  const problems: string[] = [];
+  for (const row of rows) {
+    const labelled = row.labels.split(',').includes(`${RUN_LABEL}=${runId}`);
+    if (labelled && !isOwnedName(runId, row.name)) problems.push(`labelled container without run prefix: ${row.name}`);
+    if (isOwnedName(runId, row.name) && isLiveName(row.name)) problems.push(`owned name matches live pattern: ${row.name}`);
+  }
+  return problems;
+}
+
+export function envFileText(env: Record<string, string>): string {
+  return Object.entries(env).map(([key, value]) => {
+    if (/[\n\r]/.test(value)) throw new Error(`${key} contains a newline`);
+    return `${key}=${value}`;
+  }).join('\n') + '\n';
+}
