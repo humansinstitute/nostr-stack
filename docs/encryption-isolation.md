@@ -134,6 +134,63 @@ At Autopilot `3c4c46d`, the isolated-test build recipe has drifted from its sour
 
 The harness repairs only the build recipe in its exported copy. It adds `!clis/**` and `!patches/**` to the dockerignore and `COPY patches ./patches` before install. Each change is recorded under `autopilotSourceOverlays` in `run.json`. Application source and the Autopilot repo are unchanged. Once Autopilot fixes the recipe, the overlay detects that and does nothing.
 
+### Real-browser workflow runner (`workflow/run.ts`)
+
+The runner drives the encrypted collaboration flow through the normal web UI in fresh run-owned Chrome profiles. It never starts or restarts services; bring the stack up first with `up`. Initialise pilot runs with the web feature flag, for example `init <run> --web <isolated checkout> --web-define VITE_E1_PILOT=1`.
+
+```bash
+bun scripts/encryption-isolation/workflow/run.ts plan <run>         # read-only: guard, gates, selector coverage
+bun scripts/encryption-isolation/workflow/run.ts milestone1 <run>   # two-browser encrypted flow + privacy scan
+bun scripts/encryption-isolation/workflow/run.ts scan <run>         # server-side canary scan only
+bun scripts/encryption-isolation/workflow/run.ts identities <run>   # read-only durable-identity precondition
+```
+
+- **Durable identities first.** Every synthetic npub the workflow exposes (A, B, C and the bot) must already be a durable Tower identity, meaning a `user_profiles` or `flightdeck_pg_actors` row, before it appears in an invitation. Otherwise the npub could be pre-claimed as someone's workspace key.
+  - This is a fixture precondition, not a proof-of-possession fix.
+  - The runner verifies it and refuses `milestone1` until the rows exist.
+  - `run.ts bootstrap-identities <run>` provisions them. This is an approved test-fixture step, not the product identity flow.
+    - **Guards before any write:** it refuses unless the run guard and the milestone-1 gates pass and the Postgres container is the exact owned one.
+    - **What it writes:** in one transaction it checks that the Tower schema exists, refuses if any of the run's synthetic npubs is already registered as a workspace key, then inserts missing `user_profiles` rows with `ON CONFLICT DO NOTHING`. This is the same as `ensureUserProfile`.
+    - **What it never does:** update an existing identity or write actors. An npub that already has an actor row, such as the bot's agent actor, is already durable: it is skipped and reported, and never gets a second, human profile. It takes no npub arguments and passes only public npubs.
+    - **Evidence:** it verifies the result read-only and writes `evidence/identity-bootstrap-*.json` (labels, inserted versus already present, provenance).
+- **Connecting.** Browsers connect directly to the run Tower URL by default. The web client uses an absolute base URL and Tower allows CORS. `--connect-url origin` uses the same-origin `/api` proxy instead.
+- **Restricted executor.** For the bot milestone, initialise with `--with-model --e1-executor`. The Autopilot then gets `WINGMAN_E1_RESTRICTED_EXECUTOR_HOST=1`, which means no native agent sessions on that instance. `up` checks that `pi` and `node` resolve inside the image.
+
+- **Run guard.** Only `egress-v1` runs are accepted. The web source must be the gated isolated checkout, never the canonical live-watched one (a symlink to it counts as the canonical one).
+- **Gates.** `private/gates.json` (`{version:1, components:{api,web,ap,model}}`) is written by whoever qualifies the components, not by the runner. Each component pins a full commit and, optionally, the `git diff HEAD --binary` sha256, the exact untracked files with their hashes, a branch and pathspecs. Any edit after qualification refuses the milestone. Milestone 2 also needs the `ap` and `model` gates, a `--with-model` run and passing model egress evidence.
+- **UI contract.** `workflow/contract.ts` names every selector. `plan` reports the missing ones, and each step that depends on one is recorded as `blocked`, never worked around. Steps whose prerequisites did not pass are blocked too.
+- **Signer.** The signer is an injected NIP-07 test provider in the runner process, bound to the profile's origin. Calls are audited by operation and kind only. It is not a qualified wallet extension.
+- **Privacy.** Per-run random canaries live in `private/canaries.json`; evidence refers to them only by sha256.
+  - **Needles.** Each canary `enciso <label> <24 hex>` yields its full phrase, its `enciso <label>` prefix (truncated previews) and the head and tail 16 hex of the suffix (search lexemes, partial copies).
+  - **Encodings.** Each needle is searched raw, JSON-escaped, URL- or form-encoded and as hex (all case-insensitive), and as exact base64/base64url at all three alignments.
+  - **Normalised views.** Content is also searched after bounded normalisation: `\uXXXX` and HTML entities decoded, NBSP folded, UTF-16LE views, and gzip members inflated (tolerant of truncation and trailing bytes).
+  - **Limit.** This detects copies and common encodings, not semantic exfiltration (a paraphrase, a summary or a re-encryption).
+- **Scanned sources.** Every expected source is listed with a status. A required source that cannot be read (missing container, non-zero exit, timeout) fails the milestone; `scan` exits 9.
+  - **Required in milestone 1:**
+    - `pg_dump` and raw PGDATA;
+    - every S3 object through the API, and the raw storage volume;
+    - the relay database;
+    - Postgres, storage and relay container logs;
+    - the Tower, migrations and web host logs.
+  - **Milestone 2 only (`not_applicable` in milestone 1):**
+    - the Autopilot data and temp directories;
+    - the Autopilot, broker, sidecar and model logs;
+    - the model filesystem. It is verified read-only (no persistent prompt or slot cache), otherwise recorded `not_scanned` and failed.
+  - **Transient exemption.** No hit is exempt in milestone 1. In milestone 2 only an agreed executor path that `docker inspect` reports as tmpfs is reported instead of failed; none is agreed yet.
+- **Local and browser checks.**
+  - Locked and no-grant profiles are checked through the DOM, localStorage, sessionStorage, IndexedDB, CacheStorage, OPFS and cookies.
+  - Request bodies are captured as bytes, together with sent WebSocket frames and every non-GET request.
+  - Invitation fragments, backups and passphrases stay in memory, are scrubbed from errors, are masked in screenshots and must never appear in any request.
+- **Revocation.** The removed member must get no fresh 2xx naming any protected identifier: the workspace UUID, or a record, document or storage id seen for that workspace before removal. It must also get at least one denial. Public service paths are excluded, and other successful responses are recorded for review.
+  - If streams were used, the step fails until a dedicated stream probe exists. The E1 UI is pull-only, so streams are normally `not_exercised`.
+  - Removal must not roll the key: no policy POST afterwards, and the holder's observed policy generation is unchanged.
+- **Source binding.** Gated fingerprints are re-observed at the end of a run, and any change fails it.
+  - **Path-scoped gates** (for example the API with `paths: ["src"]`): unrelated commits may land, but the qualified commit must be an ancestor of HEAD, the gated paths must have no committed diff since it, and the working tree must match the gated diff and untracked set. Gates without paths keep exact HEAD equality.
+  - **The run Tower** must have started after the newest modification of any gated API file, so the loaded source is the gated source. Otherwise restart it with `stop`/`up --only tower`.
+  - **The Autopilot** image revision recorded in `run.json` must equal the `ap` gate commit, and in milestone 2 the running container must use the exact recorded image ID. The `ap` and `model` gates must be the run's Autopilot and Tower sources, and the web gate must pin its branch. Milestone-2 egress evidence must be complete, failure-free and newer than the exact Autopilot container's start.
+- **`plan` writes nothing.** Interrupted runs list every unexecuted step as blocked or untested.
+- **Evidence.** Each run writes to `evidence/workflow-<timestamp>/`: `results.json` (per-step status), signer audits, requests and responses, `server-scan.json`, masked screenshots and a live-container diff.
+
 ## Real versus simulated
 
 | Real | Simulated or limited |

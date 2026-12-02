@@ -1,9 +1,12 @@
 // Pure helpers for the disposable encryption-isolation stack (ENC-12).
 // Everything here is side-effect free so the isolation rules can be unit tested.
 import { randomBytes } from 'node:crypto';
+import { resolve } from 'node:path';
 import { generateSecretKey, getPublicKey, nip19 } from 'nostr-tools';
 
 export const RUN_PREFIX = 'enc-iso';
+/** The canonical web checkout (watched by a live Vite). Workflow runs must use an isolated checkout instead. */
+export const canonicalWebRoot = (towerRoot: string) => resolve(towerRoot, '../../ambulando/sol');
 export const RUN_LABEL = 'io.nstack.enc-iso.run';
 export const PORT_RANGE = { min: 47100, max: 47999 } as const;
 export const PORT_ROLES = ['postgres', 's3', 'relay', 'tower', 'autopilot', 'webA', 'webB', 'model'] as const;
@@ -256,13 +259,30 @@ export type RunConfig = {
   topology?: 'egress-v1';
   /** Present only for runs initialised with `--with-model`. */
   model?: { id: string };
+  /** `--e1-executor`: Autopilot runs in restricted E1 executor mode (no native agent sessions). Requires a model. */
+  e1Executor?: boolean;
   createdAt: string;
   names: ReturnType<typeof runNames>;
   ports: Record<PortRole, number>;
   urls: { tower: string; s3: string; relay: string; autopilot: string; webA: string; webB: string };
   public: { towerServiceNpub: string; adminNpub: string; appNpub: string; userANpub: string; userBNpub: string };
   sources: { tower: string; towerRevision: string; autopilot: string; autopilotRevision: string; web: string; webRevision: string };
+  /** Public Vite build defines for the run web clients (e.g. a pilot feature flag). Never secrets. */
+  webDefines?: Record<string, string>;
 };
+
+/** Parses `init --web-define KEY=VALUE[,KEY=VALUE]`: public VITE_* flags only, short plain values. */
+export function parseWebDefines(text: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const pair of text.split(',').filter(Boolean)) {
+    const index = pair.indexOf('=');
+    const key = pair.slice(0, index);
+    const value = pair.slice(index + 1);
+    if (index <= 0 || !/^VITE_[A-Z0-9_]{1,64}$/.test(key) || !/^[A-Za-z0-9._-]{1,64}$/.test(value)) throw new Error(`invalid --web-define ${pair}: use VITE_NAME=plain-value`);
+    out[key] = value;
+  }
+  return out;
+}
 
 export function buildRunConfig(input: {
   runId: string; ports: Record<PortRole, number>; secrets: RunSecrets; createdAt: string;
@@ -466,4 +486,15 @@ export function assessModelSmoke(result: { plain: ModelSmokeCall; tool: ModelSmo
   if (tool.finish !== 'tool_calls') failures.push(`tool: expected finish_reason tool_calls, got ${tool.finish}`);
   if (!(tool.tool_calls ?? []).includes('get_time')) failures.push(`tool: expected a get_time call, got ${JSON.stringify(tool.tool_calls ?? [])}`);
   return failures;
+}
+
+/**
+ * Autopilot env for restricted E1 executor runs. Only the mode flag is set: the image provides `pi`
+ * at /usr/local/bin/pi and `node` on PATH, and the model endpoint comes from the model env. Override
+ * paths (WINGMAN_E1_PI_CLI / WINGMAN_E1_NODE) are deliberately not set by the harness.
+ */
+export function e1ExecutorEnv(config: Pick<RunConfig, 'topology' | 'model' | 'e1Executor'>): string[] {
+  if (!config.e1Executor) return [];
+  if (config.topology !== 'egress-v1' || !config.model) throw new Error('--e1-executor requires an egress-v1 run with --with-model');
+  return ['-e', 'WINGMAN_E1_RESTRICTED_EXECUTOR_HOST=1'];
 }

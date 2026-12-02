@@ -14,7 +14,7 @@ const TOWER_ROOT = resolve(import.meta.dir, '../..');
 
 export type Client = { label: 'A' | 'B'; npub: string; origin: string; context: BrowserContext; page: Page };
 
-function secretOf(nsec: string): Uint8Array {
+export function secretOf(nsec: string): Uint8Array {
   const decoded = nip19.decode(nsec);
   if (decoded.type !== 'nsec') throw new Error('invalid synthetic identity');
   return decoded.data;
@@ -29,11 +29,17 @@ const SIGNER_SHIM = `(() => {
   };
 })();`;
 
-async function attachSigner(context: BrowserContext, secret: Uint8Array, origin: string) {
-  const pubkey = getPublicKey(secret);
+export type SignerAudit = (entry: { op: string; kind?: number; allowed: boolean }) => void;
+
+// `secret` may be a getter so a test can model an account switch inside the same signer provider.
+export async function attachSigner(context: BrowserContext, secretSource: Uint8Array | (() => Uint8Array), origin: string, audit: SignerAudit = () => {}) {
   await context.exposeBinding('__encIsoSigner', async ({ frame }, op: string, ...args: unknown[]) => {
+    const secret = typeof secretSource === 'function' ? secretSource() : secretSource;
+    const pubkey = getPublicKey(secret);
     // Only the run's own client origin may use this identity.
-    if (new URL(frame.url()).origin !== origin) throw new Error('signer denied for foreign origin');
+    const allowed = new URL(frame.url()).origin === origin;
+    audit({ op, kind: op === 'signEvent' ? Number((args[0] as EventTemplate | undefined)?.kind) : undefined, allowed });
+    if (!allowed) throw new Error('signer denied for foreign origin');
     if (op === 'getPublicKey') return pubkey;
     if (op === 'signEvent') return finalizeEvent(args[0] as EventTemplate, secret);
     if (op === 'nip44.encrypt') return nip44.encrypt(String(args[1]), nip44.getConversationKey(secret, String(args[0])));

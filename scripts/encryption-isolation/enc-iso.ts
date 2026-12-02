@@ -4,7 +4,7 @@
 // env files or the live Autopilot checkout data. Runtime state lives in the ignored
 // tmp/encryption-isolation/<run>/ directory.
 //
-//   bun scripts/encryption-isolation/enc-iso.ts init <run> [--autopilot <repo>] [--web <repo>]
+//   bun scripts/encryption-isolation/enc-iso.ts init <run> [--autopilot <repo>] [--web <repo>] [--with-model [--e1-executor]] [--web-define VITE_X=1]
 //   bun scripts/encryption-isolation/enc-iso.ts preflight <run>
 //   bun scripts/encryption-isolation/enc-iso.ts up <run> [--only data,tower,autopilot,web]
 //   bun scripts/encryption-isolation/enc-iso.ts status <run>
@@ -19,14 +19,14 @@ import {
   RUN_LABEL, allocatePorts, assertNoForbiddenEnv, buildRunConfig, checkOwnedContainers, diffLiveSnapshots, emptyResources,
   envFileText, generateSecrets, isLiveName, isOwnedContainer, isOwnedName, isOwnedProcess, ownedDockerNames, ownerMarker,
   parseDockerPs, parseLabels, parseLsofPorts, relayEnv, runNames, seaweedEnv, storageInitEnv, towerEnv, validateRunId,
-  egressPlan, formatForwardRule, LOCAL_MODEL, modelRunArgs, assessModelSmoke,
+  egressPlan, formatForwardRule, LOCAL_MODEL, modelRunArgs, assessModelSmoke, canonicalWebRoot, parseWebDefines, e1ExecutorEnv,
   type LiveSnapshot, type ProcessRecord, type RunConfig, type RunResources, type RunSecrets,
 } from './lib';
 
 const TOWER_ROOT = resolve(import.meta.dir, '../..');
 const HARNESS = import.meta.dir;
 const DEFAULT_AUTOPILOT = resolve(TOWER_ROOT, '../autopilot');
-const DEFAULT_WEB = resolve(TOWER_ROOT, '../../ambulando/sol');
+const DEFAULT_WEB = canonicalWebRoot(TOWER_ROOT);
 const POSTGRES_IMAGE = 'postgres:16-alpine';
 const SEAWEEDFS_IMAGE = 'nstack-seaweedfs:4.55-nstack.1';
 const RELAY_IMAGE = 'docker.io/scsibug/nostr-rs-relay:0.10.0@sha256:48d54c2d2781577cf3ed2951112f0953dc2c5e7c9d2ea20c64e8c0fa37d16e4d';
@@ -120,6 +120,7 @@ async function snapshot(runId: string, label: string) {
 async function init(runId: string, args: Map<string, string>) {
   const p = paths(runId);
   if (existsSync(p.dir)) throw new Error(`${p.dir} already exists; choose a new run id`);
+  if (args.has('e1-executor') && !args.has('with-model')) throw new Error('--e1-executor requires --with-model');
   const autopilot = resolve(args.get('autopilot') ?? DEFAULT_AUTOPILOT);
   const web = resolve(args.get('web') ?? DEFAULT_WEB);
   const listeners = parseLsofPorts((await run(['lsof', '-nP', '-iTCP', '-sTCP:LISTEN'])).out);
@@ -133,6 +134,7 @@ async function init(runId: string, args: Map<string, string>) {
       web, webRevision: await gitRevision(web),
     },
   });
+  if (args.has('web-define')) config.webDefines = parseWebDefines(args.get('web-define') ?? '');
   for (const dir of [p.dir, p.privateDir, p.envDir]) mkdirSync(dir, { recursive: true, mode: 0o700 });
   for (const dir of [p.logs, p.evidence, p.home, p.webEnv, p.webCache, p.browsers]) mkdirSync(dir, { recursive: true });
   chmodSync(p.dir, 0o700);
@@ -147,6 +149,11 @@ async function init(runId: string, args: Map<string, string>) {
     // Mode 0644 so the non-root model user can read the bind mount; the parent private/ dir stays 0700.
     mkdirSync(join(p.privateDir, 'model'), { recursive: true, mode: 0o700 });
     writeFileSync(modelKeyPath(runId), `${nodeRandomBytes(32).toString('hex')}\n`, { mode: 0o644 });
+  }
+  if (args.has('e1-executor')) {
+    config.e1Executor = true;
+    e1ExecutorEnv(config); // validates egress-v1 + model before anything is recorded as usable
+    saveConfig(runId, config);
   }
   writeEnvFiles(runId, config, secrets);
   log(`initialised ${p.dir}`);
@@ -169,7 +176,7 @@ function writeEnvFiles(runId: string, config: RunConfig, secrets: RunSecrets) {
   writePrivate(join(p.envDir, 'relay.env'), envFileText(relay));
   writePrivate(join(p.envDir, 'postgres.env'), envFileText(postgres));
   // Public build-time define for the web client; the web repo's own .env.local is never loaded.
-  writeFileSync(join(p.webEnv, '.env'), envFileText({ FLIGHT_DECK_PG_APP_NPUB: config.public.appNpub }));
+  writeFileSync(join(p.webEnv, '.env'), envFileText({ ...config.webDefines, FLIGHT_DECK_PG_APP_NPUB: config.public.appNpub }));
 }
 
 // ---------- preflight ----------
@@ -501,7 +508,7 @@ async function upAutopilot(runId: string, config: RunConfig) {
     '--network', n.internalNetwork, ...hardened, '-v', `${n.autopilotData}:/app/data`,
     '-e', 'WINGMAN_ISOLATED_TEST_RUNTIME=1', '-e', `WAPP_TOWER_URL=${config.urls.tower}`,
     '-e', `CONNECT_RELAYS=${config.urls.relay}`, '-e', `WINGMAN_BASE_URL=${config.urls.autopilot}`,
-    ...modelEnv, n.autopilotImage,
+    ...modelEnv, ...e1ExecutorEnv(config), n.autopilotImage,
   ]);
   const apId = loadState(runId).containers[n.autopilot]!;
   const apIp = await must(['docker', 'inspect', '-f', `{{(index .NetworkSettings.Networks "${n.internalNetwork}").IPAddress}}`, apId]);
@@ -530,6 +537,12 @@ async function upAutopilot(runId: string, config: RunConfig) {
   };
   saveConfig(runId, config);
   log(`autopilot healthy behind enforced egress: ${n.autopilot}, bot ${agent?.botNpub ?? 'unknown'}`);
+  if (config.e1Executor) {
+    // The restricted executor resolves pi and node from the image; fail fast if either is missing.
+    const tools = await run(['docker', 'exec', apId, 'sh', '-c', 'test -x "${WINGMAN_E1_PI_CLI:-/usr/local/bin/pi}" && command -v "${WINGMAN_E1_NODE:-node}"']);
+    if (tools.code !== 0) throw new Error('restricted E1 executor: pi or node not found in the Autopilot image');
+    log('restricted E1 executor mode on (no native agent sessions); pi and node present');
+  }
   if (modelIp) {
     await waitFor('model health', async () => (await run(['docker', 'exec', apId, 'bun', '-e',
       `const r=await fetch('http://127.0.0.1:${config.ports.model}/health');console.log(r.status)`])).out === '200', 180_000);
@@ -960,7 +973,12 @@ async function down(runId: string) {
 // ---------- main ----------
 const [command, runIdArg, ...rest] = Bun.argv.slice(2);
 const flags = new Map<string, string>();
-for (let i = 0; i < rest.length; i += 1) if (rest[i]!.startsWith('--')) { flags.set(rest[i]!.slice(2), rest[i + 1] ?? ''); i += 1; }
+// A flag takes the next token as its value unless that token is another flag (boolean flags such as --with-model).
+for (let i = 0; i < rest.length; i += 1) {
+  if (!rest[i]!.startsWith('--')) continue;
+  const next = rest[i + 1];
+  if (next !== undefined && !next.startsWith('--')) { flags.set(rest[i]!.slice(2), next); i += 1; } else flags.set(rest[i]!.slice(2), '');
+}
 try {
   if (!command || !runIdArg) throw new Error('usage: enc-iso.ts <init|preflight|up|status|stop|down|snapshot|egress-probe|restart-autopilot|model-fetch|model-smoke> <run> [options]');
   const runId = validateRunId(runIdArg);

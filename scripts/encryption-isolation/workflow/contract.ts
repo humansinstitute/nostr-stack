@@ -1,0 +1,189 @@
+// UI contract between the workflow runner and the isolated web pilot.
+//
+// Every UI action the runner performs goes through a selector named here. A static check against the
+// web checkout (no browser) reports which selectors exist, so a missing UI capability shows up as an
+// exact blocked step instead of a runner workaround. Selectors are agreed with the web UI owner; the
+// runner never falls back to store calls or console injection when one is missing.
+
+export type SelectorSpec = {
+  /** Playwright selector used at runtime. */
+  selector: string;
+  /** Literal the static check looks for in index.html. */
+  marker: string;
+  purpose: string;
+  /** Contains an invitation secret, recovery backup or passphrase: always masked, never logged. */
+  sensitive?: true;
+};
+
+const testid = (id: string, purpose: string, extra: Partial<SelectorSpec> = {}): SelectorSpec => ({
+  selector: `[data-testid="${id}"]`, marker: `data-testid="${id}"`, purpose, ...extra,
+});
+
+export const UI = {
+  // Existing application controls.
+  loginExtension: { selector: 'button.auth-extension', marker: 'auth-option auth-extension', purpose: 'normal NIP-07 sign-in' },
+  logout: { selector: 'button:text-is("Log out")', marker: '>Log out</button>', purpose: 'sign out for account switch' },
+  connectUrl: { selector: 'form.connect-manual-form input[type="text"]', marker: 'connect-manual-form', purpose: 'enter NStack URL' },
+  connectSubmit: { selector: 'form.connect-manual-form button[type="submit"]', marker: 'connect-manual-form', purpose: 'connect to NStack' },
+  connectConfirm: { selector: 'button:text-is("Confirm and verify workspace")', marker: 'Confirm and verify workspace', purpose: 'confirm previewed workspace' },
+  createSubmit: { selector: 'form.connect-create-form button[type="submit"]', marker: 'connect-create-form', purpose: 'submit workspace creation' },
+  workspaceRow: testid('connect-pg-workspace-row', 'select an existing workspace after connect'),
+  composer: { selector: '[data-chat-composer][contenteditable="true"]:visible', marker: 'data-chat-composer=', purpose: 'message composer (Enter sends)' },
+  newTask: { selector: 'form.task-create-bar [data-new-task-input]', marker: 'data-new-task-input', purpose: 'create task by title (Enter submits)' },
+  newDocument: { selector: 'button[aria-label="New document"]', marker: 'aria-label="New document"', purpose: 'create document' },
+  docEditor: { selector: '.doc-rich-editor .ProseMirror', marker: 'doc-rich-editor', purpose: 'document body editor' },
+  newThread: { selector: 'button[aria-label="New thread"]', marker: 'aria-label="New thread"', purpose: 'open thread composer' },
+  memberAdmin: testid('workspace-member-admin', 'member list for API removal'),
+  // Encrypted workspace controls present in the UI owner's in-progress source.
+  createEncrypted: testid('connect-create-encrypted', 'choose encrypted on workspace creation'),
+  joinBanner: testid('e1-join-banner', 'invite link landing'),
+  acceptInvite: testid('e1-accept-invite', 'recipient accepts invite'),
+  checkAccess: testid('e1-check-access', 'recipient re-checks grant'),
+  accessCard: testid('e1-access-card', 'encryption panel'),
+  status: testid('e1-status', 'custody state text'),
+  sync: testid('e1-sync', 'reconcile with server state'),
+  unlock: testid('e1-unlock', 'unlock on this device'),
+  lock: testid('e1-lock', 'lock on this device'),
+  rotate: testid('e1-rotate', 'manual key rotation'),
+  retry: testid('e1-retry', 'retry unconfirmed policy change'),
+  inviteForm: testid('e1-invite-form', 'invite form'),
+  inviteLink: testid('e1-invite-link', 'invite link value (secret fragment)', { sensitive: true }),
+  refreshPending: testid('e1-refresh-pending', 'refresh pending recipients'),
+  confirmAccess: testid('e1-confirm-access', 'confirm recipient and share'),
+  exportBackup: testid('e1-export-backup', 'create recovery backup'),
+  restoreBackup: testid('e1-restore-backup', 'restore recovery backup'),
+  // Requested from the UI owner (S1-S13 in the handoff PATH.md).
+  inviteNpub: testid('e1-invite-npub', 'S1 recipient npub input'),
+  inviteSubmit: testid('e1-invite-submit', 'S1 create invite link'),
+  pendingItem: testid('e1-pending-item', 'S2 pending recipient row with data-recipient-npub'),
+  shareHistory: testid('e1-share-history', 'S2 share history checkbox'),
+  backupPassphrase: testid('e1-backup-passphrase', 'S3 backup passphrase', { sensitive: true }),
+  backupText: testid('e1-backup-text', 'S3 exported backup', { sensitive: true }),
+  restoreText: testid('e1-restore-text', 'S3 restore input', { sensitive: true }),
+  workspaceIdAttr: { selector: '[data-testid="e1-access-card"][data-workspace-id]', marker: 'data-workspace-id', purpose: 'S4 non-secret workspace UUID for evidence' },
+  recordRow: { selector: '[data-e1-state]', marker: 'data-e1-state', purpose: 'S5 rendered record with data-record-id, data-author-npub, data-e1-state' },
+  unsupported: testid('e1-unsupported', 'S6 reason shown for disabled encrypted actions'),
+  staleInstruction: testid('e1-stale-instruction', 'S7 stale instruction notice'),
+  askAgain: testid('e1-ask-again', 'S7 explicit same-author resend'),
+  composerLocked: testid('e1-composer-locked', 'S8 composer disabled while locked or without grant'),
+  memberRemove: testid('member-remove', 'S9 remove member with data-member-npub'),
+  pendingChange: testid('e1-pending-change', 'S10 uncertain prepared policy indicator'),
+  verifyFailed: testid('e1-verify-failed', 'S11 placeholder for unverifiable records'),
+  searchInput: testid('global-search-input', 'S12 search input'),
+  openAccessPanel: testid('e1-open-panel', 'S19 open the encryption/access panel from the workspace UI'),
+  taskDescription: testid('task-description-input', 'S16 task body editor in task detail'),
+  docTitleInput: testid('doc-title-input', 'S16 new document title input'),
+  docCreateSubmit: testid('doc-create-submit', 'S16 create document from the new-document modal'),
+} as const satisfies Record<string, SelectorSpec>;
+export type UiKey = keyof typeof UI;
+
+export const SENSITIVE_SELECTORS: readonly string[] = Object.values(UI).filter((spec) => 'sensitive' in spec && spec.sensitive).map((spec) => spec.selector);
+
+/** Static presence check against the web checkout's index.html (read-only). */
+export function checkSelectors(indexHtml: string): { present: UiKey[]; missing: UiKey[] } {
+  const present: UiKey[] = [];
+  const missing: UiKey[] = [];
+  for (const [key, spec] of Object.entries(UI) as [UiKey, SelectorSpec][]) (indexHtml.includes(spec.marker) ? present : missing).push(key);
+  return { present, missing };
+}
+
+export type StepStatus = 'pass' | 'fail' | 'blocked' | 'untested';
+export type StepSpec = { id: string; milestone: 1 | 2 | 3; title: string; needs: UiKey[]; assertion: string; after?: string[] };
+
+// Milestone 3 = deliberate failure scenarios after the happy flow.
+export const STEPS: readonly StepSpec[] = [
+  { id: 'M1.1', milestone: 1, title: 'A creates new encrypted workspace through Connect', needs: ['loginExtension', 'connectUrl', 'connectSubmit', 'createEncrypted', 'createSubmit', 'openAccessPanel', 'accessCard', 'status', 'workspaceIdAttr'], assertion: 'status unlocked; server workspace name neutral; canaries absent server-side' },
+  { id: 'M1.2', after: ['M1.1'], milestone: 1, title: 'A sends message, creates task and doc with private canaries', needs: ['newThread', 'composer', 'newTask', 'taskDescription', 'newDocument', 'docTitleInput', 'docCreateSubmit', 'docEditor', 'recordRow'], assertion: 'rendered content equals canaries; verified author A' },
+  { id: 'M1.3', after: ['M1.2'], milestone: 1, title: 'A invites B; B opens link and stays locked', needs: ['inviteNpub', 'inviteSubmit', 'inviteLink', 'joinBanner', 'acceptInvite', 'composerLocked'], assertion: 'B composers disabled; no canary in B DOM or storage' },
+  { id: 'M1.4', after: ['M1.3'], milestone: 1, title: 'A confirms B with history; B unlocks and reads history', needs: ['refreshPending', 'pendingItem', 'shareHistory', 'confirmAccess', 'checkAccess', 'recordRow'], assertion: 'B renders all earlier canaries with verified author A' },
+  { id: 'M1.5', after: ['M1.4'], milestone: 1, title: 'B edits task and doc; A sees edit by B', needs: ['taskDescription', 'docEditor', 'recordRow'], assertion: 'A renders editByB canary authored by B' },
+  { id: 'M1.6', after: ['M1.2'], milestone: 1, title: 'Member-without-grant profile C (invited, never confirmed) cannot read, compose, upload or search', needs: ['inviteNpub', 'inviteSubmit', 'inviteLink', 'acceptInvite', 'composerLocked', 'searchInput'], assertion: 'no canary in C DOM, IndexedDB or localStorage; composers disabled' },
+  { id: 'M1.7', after: ['M1.4'], milestone: 1, title: 'B locks then switches account; local plaintext purged', needs: ['lock', 'unlock', 'logout', 'loginExtension'], assertion: 'no canary plaintext in B IndexedDB, localStorage or search' },
+  { id: 'M1.8', after: ['M1.4'], milestone: 1, title: 'A rotates while B offline; B accepts single missed roll', needs: ['rotate', 'sync', 'recordRow'], assertion: 'B renders postRollMessage canary' },
+  { id: 'M1.9', after: ['M1.2'], milestone: 1, title: 'A exports backup; fresh profile A2 restores', needs: ['backupPassphrase', 'exportBackup', 'backupText', 'workspaceRow', 'restoreText', 'restoreBackup', 'recordRow'], assertion: 'A2 renders history canaries' },
+  { id: 'M1.10', after: ['M1.4'], milestone: 1, title: 'A removes B without rotation; B fresh API denied', needs: ['sync', 'memberAdmin', 'memberRemove'], assertion: 'no fresh 2xx naming any protected id; >=1 denial; no streams used (else dedicated probe); no forced roll; afterRevokeByA never renders on B; retained earlier DOM copy accepted' },
+  { id: 'M1.11', milestone: 1, title: 'Server-side canary scan, signer audit, live/sibling diff', needs: [], assertion: 'zero server-visible canary hits; no key material in pages' },
+  { id: 'M2.1', after: ['M1.4'], milestone: 2, title: 'Bot joins via membership + OOB invite + authorised AP control plane', needs: ['inviteNpub', 'inviteSubmit', 'pendingItem', 'confirmAccess'], assertion: 'bot holds grant; no production credentials' },
+  { id: 'M2.2', after: ['M2.1'], milestone: 2, title: 'Bot answers question by reading earlier encrypted thread fact', needs: ['newThread', 'recordRow'], assertion: 'encrypted reply by verified bot carries botFact; question excludes fact; no duplicate; no model-generated I/notify/mention' },
+  { id: 'M2.3', milestone: 2, title: 'Model and AP egress probes pass with model active and after AP restart', needs: [], assertion: 'egress-probe zero failures before and after restart-autopilot' },
+  { id: 'F.1', after: ['M1.4'], milestone: 3, title: 'Tampered author/ciphertext/route/metadata rejected', needs: ['verifyFailed'], assertion: 'verify-failed shown; no plaintext fallback' },
+  { id: 'F.2', after: ['M1.2'], milestone: 3, title: 'Lost accepted response then exact retry', needs: ['recordRow'], assertion: 'single record; no duplicate effect' },
+  { id: 'F.3', after: ['M1.1'], milestone: 3, title: 'Browser crash during prepared uncertain policy', needs: ['pendingChange', 'retry'], assertion: 'candidate retained; retry reconciles exactly once' },
+  { id: 'F.4', after: ['M2.2'], milestone: 3, title: 'AP restart mid-claim; lease and reply receipt recovery', needs: ['recordRow'], assertion: 'exactly one bot reply' },
+  { id: 'F.5', after: ['M2.1'], milestone: 3, title: 'Queued bot revocation stops work', needs: ['memberRemove'], assertion: 'no bot reply after revocation' },
+  { id: 'F.6', after: ['M2.2'], milestone: 3, title: 'Stale instruction visible; duplicate refused', needs: ['staleInstruction', 'askAgain'], assertion: 'visible stale outcome; single explicit resend' },
+];
+
+/** A step runs only when every prerequisite passed; otherwise it is blocked by that prerequisite. */
+export function prerequisiteBlock(step: StepSpec, results: ReadonlyMap<string, StepStatus>): string | null {
+  const unmet = (step.after ?? []).filter((id) => results.get(id) !== 'pass');
+  return unmet.length ? `prerequisite not passed: ${unmet.map((id) => `${id}=${results.get(id) ?? 'not run'}`).join(', ')}` : null;
+}
+
+type TimedUrl = { at: string; url: string };
+type TimedResponse = TimedUrl & { status: number };
+
+// Tower routes that are public by design and carry no workspace data.
+export const PUBLIC_TOWER_PATHS: readonly RegExp[] = [/^\/health$/, /^\/version$/, /^\/\.well-known\/nstack\.json$/, /^\/openapi\.json$/, /^\/docs$/, /^\/setup$/, /^\/ui(\/|$)/];
+
+const ID_PATTERN = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{64}/gi;
+
+/**
+ * Identifiers that name the workspace's protected resources: the workspace UUID plus every UUID or
+ * 64-hex id (records, documents, storage objects, groups) seen in URLs that addressed the workspace
+ * before removal.
+ */
+export function protectedIds(seen: readonly TimedUrl[], workspaceId: string, revokedAt: string): Set<string> {
+  const ids = new Set<string>([workspaceId.toLowerCase()]);
+  for (const row of seen) {
+    if (row.at > revokedAt || !row.url.toLowerCase().includes(workspaceId.toLowerCase())) continue;
+    for (const match of row.url.matchAll(ID_PATTERN)) ids.add(match[0].toLowerCase());
+  }
+  return ids;
+}
+
+/** After removal, every fresh 2xx naming any protected id is a leak (retained earlier copies are accepted). */
+export function postRevocationLeaks(responses: readonly TimedResponse[], ids: ReadonlySet<string>, revokedAt: string): { url: string; status: number }[] {
+  return responses
+    .filter((r) => r.at > revokedAt && r.status >= 200 && r.status < 300 && [...ids].some((id) => r.url.toLowerCase().includes(id)))
+    .map((r) => ({ url: new URL(r.url).pathname, status: r.status }));
+}
+
+/** Fresh 2xx that are neither public nor addressed to a protected id: recorded for review, not judged. */
+export function unclassifiedAfterRevocation(responses: readonly TimedResponse[], ids: ReadonlySet<string>, revokedAt: string): string[] {
+  return responses
+    .filter((r) => r.at > revokedAt && r.status >= 200 && r.status < 300)
+    .map((r) => new URL(r.url))
+    .filter((u) => !PUBLIC_TOWER_PATHS.some((re) => re.test(u.pathname)) && ![...ids].some((id) => u.toString().toLowerCase().includes(id)))
+    .map((u) => u.pathname);
+}
+
+/** Positive evidence: at least one fresh request naming a protected id was denied after removal. */
+export function postRevocationDenials(responses: readonly TimedResponse[], ids: ReadonlySet<string>, revokedAt: string): number {
+  return responses.filter((r) => r.at > revokedAt && (r.status === 401 || r.status === 403 || r.status === 404) && [...ids].some((id) => r.url.toLowerCase().includes(id))).length;
+}
+
+/** Streaming endpoints the profile opened at any time (SSE/WebSocket); frames are not inspectable here. */
+export function streamsUsed(responses: readonly TimedUrl[], socketUrls: readonly string[]): string[] {
+  return [...new Set([...responses.filter((r) => /\/(events|stream)(\/|$|\?)/.test(new URL(r.url).pathname)).map((r) => new URL(r.url).pathname), ...socketUrls])];
+}
+
+/**
+ * Removal must not roll the key: no policy POST by anyone after removal, and the policy generation the
+ * remaining holder observes after removal equals the one before. Needs at least one state body on each side.
+ */
+export function forcedRollProblems(requests: readonly (TimedUrl & { method: string })[], stateBodies: readonly (TimedUrl & { body: string })[], revokedAt: string): string[] {
+  const problems: string[] = [];
+  const posts = requests.filter((r) => r.at > revokedAt && r.method === 'POST' && /\/encryption\/policy(\?|$)/.test(new URL(r.url).pathname));
+  if (posts.length) problems.push(`${posts.length} policy change request(s) after removal (forced roll)`);
+  const generation = (body: string) => { const m = body.match(/"policy_generation"\s*:\s*(\d+)/); return m ? Number(m[1]) : null; };
+  const before = stateBodies.filter((b) => b.at <= revokedAt).map((b) => generation(b.body)).filter((g): g is number => g !== null).at(-1);
+  const after = stateBodies.filter((b) => b.at > revokedAt).map((b) => generation(b.body)).filter((g): g is number => g !== null).at(-1);
+  if (before === undefined || after === undefined) problems.push('policy generation not observed both before and after removal');
+  else if (after !== before) problems.push(`policy generation changed on removal (${before} -> ${after})`);
+  return problems;
+}
+
+export function blockedSteps(missing: readonly UiKey[]): { id: string; missing: UiKey[] }[] {
+  return STEPS.map((step) => ({ id: step.id, missing: step.needs.filter((key) => missing.includes(key)) })).filter((row) => row.missing.length > 0);
+}
