@@ -74,6 +74,7 @@ describe('ENC-02 shared JS/TS E1WorkspaceKeyring custody, invitations, rotation 
       workspace_uuid: wsId,
       issuerSecretKey: ALICE_SK,
       recipientPubkeys: [],
+      currentMemberPubkeys: [ALICE_PK],
     });
     expect(roll2.newEpoch).toBe('2');
 
@@ -278,6 +279,8 @@ describe('ENC-02 shared JS/TS E1WorkspaceKeyring custody, invitations, rotation 
         workspace_uuid: wsId,
         issuerSecretKey: ALICE_SK,
         recipientPubkeys: [EVIL_HOST_PK],
+        // Even listed as a current member by the server, an unverified pubkey is refused (B4).
+        currentMemberPubkeys: [ALICE_PK, BOB_PK, CHARLIE_PK, EVIL_HOST_PK],
         compromiseRecovery: true,
       }),
     ).rejects.toMatchObject({ code: E1_ERROR_CODES.RECIPIENT_UNVERIFIED });
@@ -296,6 +299,7 @@ describe('ENC-02 shared JS/TS E1WorkspaceKeyring custody, invitations, rotation 
       workspace_uuid: wsId,
       issuerSecretKey: ALICE_SK,
       recipientPubkeys: [CHARLIE_PK],
+      currentMemberPubkeys: [ALICE_PK, BOB_PK, CHARLIE_PK],
       compromiseRecovery: true,
     });
     expect(roll3.newEpoch).toBe('3');

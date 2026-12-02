@@ -921,7 +921,10 @@ export async function decryptE1Content(input: {
 // NIP-01 Event Envelope Verification & Signing
 // ============================================================================
 
-export function signE1Event(protocolTag: string, payload: JValue[], secretKeyBytes: Uint8Array, createdAt: number): Event {
+export type E1UnsignedEventTemplate = { kind: number; created_at: number; tags: string[][]; content: string };
+
+/** Pure E1 event template: protocol kind, single ['protocol', tag] tag, canonical J content. */
+export function buildE1EventTemplate(protocolTag: string, payload: JValue[], createdAt: number): E1UnsignedEventTemplate {
   const spec = E1_PROTOCOLS[protocolTag];
   if (!spec) {
     throw new E1Error(E1_ERROR_CODES.INVALID_E1_ENVELOPE, `Unknown E1 protocol tag ${protocolTag}`);
@@ -932,16 +935,136 @@ export function signE1Event(protocolTag: string, payload: JValue[], secretKeyByt
   if (payload[0] !== spec.label || payload[1] !== spec.version) {
     throw new E1Error(E1_ERROR_CODES.INVALID_E1_ENVELOPE, `Payload label/version mismatch for ${protocolTag}`);
   }
-  const content = encodeJ(payload);
-  return finalizeEvent(
-    {
-      kind: spec.kind,
-      created_at: createdAt,
-      tags: [['protocol', spec.tag]],
-      content,
-    },
-    secretKeyBytes,
-  );
+  return { kind: spec.kind, created_at: createdAt, tags: [['protocol', spec.tag]], content: encodeJ(payload) };
+}
+
+export function signE1Event(protocolTag: string, payload: JValue[], secretKeyBytes: Uint8Array, createdAt: number): Event {
+  return finalizeEvent(buildE1EventTemplate(protocolTag, payload, createdAt), secretKeyBytes);
+}
+
+/**
+ * NIP-07-shaped identity used inside trusted custody code (never a model-visible tool). It never
+ * exposes a secret; every result is validated against what was requested.
+ */
+export interface E1IdentityProvider {
+  readonly pubkeyHex: string;
+  signEvent(template: E1UnsignedEventTemplate): Promise<Event>;
+  nip44Encrypt(peerPubkeyHex: string, plaintext: string): Promise<string>;
+  nip44Decrypt(peerPubkeyHex: string, ciphertext: string): Promise<string>;
+}
+
+export type E1Signer = Uint8Array | E1IdentityProvider;
+
+function providerFailure(what: string): E1Error {
+  return new E1Error(E1_ERROR_CODES.INVALID_E1_ENVELOPE, `Identity provider ${what}`);
+}
+
+function captureProviderPubkey(provider: E1IdentityProvider): string {
+  let pubkey: unknown;
+  try {
+    pubkey = provider?.pubkeyHex;
+  } catch {
+    throw providerFailure('pubkeyHex is unreadable');
+  }
+  if (typeof pubkey !== 'string' || !HEX64_RE.test(pubkey)) {
+    throw providerFailure('pubkeyHex must be lowercase 64-hex');
+  }
+  return pubkey;
+}
+
+function assertProviderIdentityStable(provider: E1IdentityProvider, captured: string): void {
+  if (captureProviderPubkey(provider) !== captured) {
+    throw providerFailure('identity changed during the operation');
+  }
+}
+
+/** Public key of either signer kind; a provider key is validated. */
+export function e1SignerPubkey(signer: E1Signer): string {
+  return signer instanceof Uint8Array ? getPublicKey(signer) : captureProviderPubkey(signer);
+}
+
+function sameTags(a: unknown, b: readonly (readonly string[])[]): boolean {
+  if (!Array.isArray(a) || a.length !== b.length) return false;
+  return a.every((tag, i) => (
+    Array.isArray(tag)
+    && tag.length === b[i]!.length
+    && tag.every((v, j) => typeof v === 'string' && v === b[i]![j])
+  ));
+}
+
+/**
+ * Exact check of a provider-returned event against the template it was asked to sign and the
+ * expected identity: pubkey, kind, created_at, tags, content, freshly recomputed id and uncached
+ * signature. Returns a newly constructed canonical event (extra provider fields are dropped).
+ */
+export function assertProviderEventMatches(event: unknown, template: E1UnsignedEventTemplate, expectedPubkey: string): Event {
+  if (!event || typeof event !== 'object' || Array.isArray(event)) {
+    throw providerFailure('returned a non-event');
+  }
+  // Read every field exactly once; throwing getters/proxies become E1 errors.
+  let f: { pubkey: unknown; kind: unknown; created_at: unknown; content: unknown; tags: unknown; id: unknown; sig: unknown };
+  try {
+    const e = event as Record<string, unknown>;
+    f = { pubkey: e.pubkey, kind: e.kind, created_at: e.created_at, content: e.content, tags: e.tags, id: e.id, sig: e.sig };
+    f.tags = Array.isArray(f.tags) ? f.tags.map((t: unknown) => (Array.isArray(t) ? [...t] : t)) : f.tags;
+  } catch {
+    throw providerFailure('returned an unreadable event');
+  }
+  if (f.pubkey !== expectedPubkey) {
+    throw providerFailure('signed with an unexpected identity');
+  }
+  if (f.kind !== template.kind || f.created_at !== template.created_at || f.content !== template.content || !sameTags(f.tags, template.tags)) {
+    throw providerFailure('returned an event that differs from the requested template');
+  }
+  if (typeof f.id !== 'string' || !HEX64_RE.test(f.id) || typeof f.sig !== 'string' || !HEX128_RE.test(f.sig)) {
+    throw providerFailure('returned a malformed id or signature');
+  }
+  const canonical: Event = {
+    kind: template.kind,
+    created_at: template.created_at,
+    tags: template.tags.map((t) => [...t]),
+    content: template.content,
+    pubkey: expectedPubkey,
+    id: f.id,
+    sig: f.sig,
+  };
+  if (!verifyNostrEventUncached(canonical)) {
+    throw providerFailure('returned an invalid id or signature');
+  }
+  return canonical;
+}
+
+/**
+ * Sign an E1 event with a direct secret (same bytes as signE1Event) or an identity provider. The
+ * provider receives a copy of the template; its result must match the template exactly.
+ */
+export async function signE1EventWith(
+  signer: E1Signer,
+  protocolTag: string,
+  payload: JValue[],
+  createdAt: number,
+  opts: { expectedPubkey?: string } = {},
+): Promise<Event> {
+  const template = buildE1EventTemplate(protocolTag, payload, createdAt);
+  if (signer instanceof Uint8Array) {
+    const event = finalizeEvent(template, signer);
+    if (opts.expectedPubkey !== undefined && event.pubkey !== opts.expectedPubkey) {
+      throw new E1Error(E1_ERROR_CODES.INVALID_E1_ENVELOPE, 'Signer identity does not match the expected pubkey');
+    }
+    return event;
+  }
+  const pubkey = captureProviderPubkey(signer);
+  if (opts.expectedPubkey !== undefined && pubkey !== opts.expectedPubkey) {
+    throw providerFailure('identity does not match the expected pubkey');
+  }
+  let returned: unknown;
+  try {
+    returned = await signer.signEvent({ ...template, tags: template.tags.map((t) => [...t]) });
+  } catch {
+    throw providerFailure('failed to sign');
+  }
+  assertProviderIdentityStable(signer, pubkey);
+  return assertProviderEventMatches(returned, template, pubkey);
 }
 
 const HEX128_RE = /^[0-9a-f]{128}$/;
@@ -3141,8 +3264,7 @@ export type E1GrantRecipientAuthorization =
     verifiedHolderPubkeys: ReadonlySet<string>;
   };
 
-export type E1CreateKeyGrantInput = {
-  issuerSecretKey: Uint8Array;
+export type E1CreateKeyGrantCommon = {
   workspace_uuid: string;
   recipient_pubkey: string;
   grant_uuid: string;
@@ -3159,6 +3281,21 @@ export type E1CreateKeyGrantInput = {
   }[];
   recipientAuthorization: E1GrantRecipientAuthorization;
 };
+
+/** Exactly one issuer identity: a direct secret key or an identity provider. */
+export type E1CreateKeyGrantInput = E1CreateKeyGrantCommon & (
+  | { issuerSecretKey: Uint8Array; issuerIdentity?: undefined }
+  | { issuerIdentity: E1IdentityProvider; issuerSecretKey?: undefined }
+);
+
+function grantIssuerSigner(input: E1CreateKeyGrantInput): E1Signer {
+  const hasSecret = input.issuerSecretKey !== undefined;
+  const hasIdentity = input.issuerIdentity !== undefined;
+  if (hasSecret === hasIdentity) {
+    throw new E1Error(E1_ERROR_CODES.INVALID_E1_ENVELOPE, 'createKeyGrantEvent requires exactly one of issuerSecretKey or issuerIdentity');
+  }
+  return hasSecret ? input.issuerSecretKey! : input.issuerIdentity!;
+}
 
 async function assertGrantRecipientAuthorized(input: E1CreateKeyGrantInput, issuerPubkey: string): Promise<void> {
   const auth = input.recipientAuthorization;
@@ -3200,7 +3337,11 @@ async function createKeyGrantEventWithNonce(
   input: E1CreateKeyGrantInput,
   nip44Nonce: Uint8Array | undefined,
 ): Promise<{ event: Event; grant: E1KeyGrantOuter; innerPlaintext: string }> {
-  const issuer_pubkey = getPublicKey(input.issuerSecretKey);
+  const signer = grantIssuerSigner(input);
+  if (nip44Nonce !== undefined && !(signer instanceof Uint8Array)) {
+    throw new E1Error(E1_ERROR_CODES.INVALID_E1_ENVELOPE, 'Deterministic grant vectors require issuerSecretKey');
+  }
+  const issuer_pubkey = e1SignerPubkey(signer);
   assertHex64(input.recipient_pubkey, 'recipient_pubkey');
   await assertGrantRecipientAuthorized(input, issuer_pubkey);
   const sortedKeys = [...input.keys].sort((a, b) => Number(a.epoch) - Number(b.epoch));
@@ -3229,8 +3370,13 @@ async function createKeyGrantEventWithNonce(
     key_entries.map((e) => [...e]),
   ];
   const innerPlaintext = encodeJ(innerJ);
-  const convKey = nip44.v2.utils.getConversationKey(input.issuerSecretKey, input.recipient_pubkey);
-  const nip44_ciphertext = nip44.v2.encrypt(innerPlaintext, convKey, nip44Nonce);
+  let nip44_ciphertext: string;
+  if (signer instanceof Uint8Array) {
+    const convKey = nip44.v2.utils.getConversationKey(signer, input.recipient_pubkey);
+    nip44_ciphertext = nip44.v2.encrypt(innerPlaintext, convKey, nip44Nonce);
+  } else {
+    nip44_ciphertext = await providerEncryptExact(signer, issuer_pubkey, input.recipient_pubkey, innerPlaintext);
+  }
 
   const grant: E1KeyGrantOuter = {
     workspace_uuid: input.workspace_uuid,
@@ -3246,8 +3392,63 @@ async function createKeyGrantEventWithNonce(
     nip44_ciphertext,
   };
   const outerJ = buildKeyGrantJ(grant);
-  const event = signE1Event('nstack-key-grant-v1', outerJ, input.issuerSecretKey, input.created_seconds);
+  const event = await signE1EventWith(signer, 'nstack-key-grant-v1', outerJ, input.created_seconds, { expectedPubkey: issuer_pubkey });
   return { event, grant, innerPlaintext };
+}
+
+/**
+ * Provider NIP-44 encryption of the key-bag. The SDK checks canonical NIP-44 v2 wire framing
+ * (version 2, non-zero 32-byte nonce, exact padded length for this plaintext, MAC slot) and a
+ * symmetric round-trip through the same provider. This detects accidental format, passthrough,
+ * peer or plaintext errors under an honest `nip44Decrypt`. It is NOT proof against a colluding
+ * provider: the provider is trusted custody that necessarily sees the plaintext key-bag, and peer
+ * ECDH correctness and nonce quality remain inside that trust boundary.
+ */
+function assertNip44V2Framing(ciphertext: string, plaintext: string): void {
+  let bytes: Uint8Array;
+  try {
+    bytes = Uint8Array.from(atob(ciphertext), (c) => c.charCodeAt(0));
+  } catch {
+    throw providerFailure('returned undecodable NIP-44 ciphertext');
+  }
+  const plaintextLength = UTF8_ENC.encode(plaintext).length;
+  const expectedLength = 1 + 32 + 2 + nip44.v2.utils.calcPaddedLen(plaintextLength) + 32;
+  if (bytes.length !== expectedLength || bytes[0] !== 2) {
+    throw providerFailure('returned output that is not NIP-44 v2 framing for this key-bag');
+  }
+  if (bytes.subarray(1, 33).every((b) => b === 0)) {
+    throw providerFailure('returned NIP-44 ciphertext with an all-zero nonce');
+  }
+}
+
+async function providerEncryptExact(
+  provider: E1IdentityProvider,
+  issuerPubkey: string,
+  peerPubkey: string,
+  plaintext: string,
+): Promise<string> {
+  let ciphertext: unknown;
+  try {
+    ciphertext = await provider.nip44Encrypt(peerPubkey, plaintext);
+  } catch {
+    throw providerFailure('failed to encrypt');
+  }
+  if (typeof ciphertext !== 'string') {
+    throw providerFailure('returned a non-string ciphertext');
+  }
+  assertNip44Base64(ciphertext, 'G[11] nip44_ciphertext');
+  assertNip44V2Framing(ciphertext, plaintext);
+  let roundtrip: unknown;
+  try {
+    roundtrip = await provider.nip44Decrypt(peerPubkey, ciphertext);
+  } catch {
+    throw providerFailure('ciphertext does not decrypt for the intended peer');
+  }
+  assertProviderIdentityStable(provider, issuerPubkey);
+  if (roundtrip !== plaintext) {
+    throw providerFailure('ciphertext does not round-trip to the expected key-bag');
+  }
+  return ciphertext;
 }
 
 /**
@@ -4030,7 +4231,7 @@ export const e1DeterministicVectorsOnly = Object.freeze({
     return encryptE1ChunkedStreamWithSalt(rest, fileSalt);
   },
   createKeyGrantEvent(
-    input: E1CreateKeyGrantInput & { nip44Nonce: Uint8Array },
+    input: E1CreateKeyGrantCommon & { issuerSecretKey: Uint8Array; nip44Nonce: Uint8Array },
   ): Promise<{ event: Event; grant: E1KeyGrantOuter; innerPlaintext: string }> {
     const { nip44Nonce, ...rest } = input;
     return createKeyGrantEventWithNonce(rest, nip44Nonce);
