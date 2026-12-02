@@ -24,6 +24,7 @@ import {
   encodeJBytes,
   encryptE1Content,
   parseEpochManifestEvent,
+  parseInstructionEvent,
   parseJ,
   parsePolicyManifestEvent,
   randomBytes,
@@ -32,15 +33,19 @@ import {
   signE1EventWith,
   unwrapAndVerifyKeyGrant,
   verifyEpochManifestEvent,
+  verifyInstructionForExecution as verifyInstructionForExecutionWithKey,
   verifyInviteAnchorEvent,
   verifyKeyGrantOuterEvent,
   verifyPolicyManifestEvent,
+  verifyWriteManifestEvent,
   verifyRecipientProofAgainstAnchor,
   type E1AnchorMode,
   type E1BindingMode,
   type E1ContentHeader,
   type E1EpochChainLink,
   type E1EpochManifest,
+  type E1ExecutionDecision,
+  type E1ExecutionInput,
   type E1ExpectedContentContext,
   type E1GrantTrust,
   type E1HistoryGrantMode,
@@ -123,6 +128,16 @@ export type E1PreparedPolicyChange = Readonly<{
   workspace_uuid: string;
   candidate_id: string;
   base_policy_event_id: string | null;
+  /**
+   * Committed policy generation the candidate extends (0 for genesis); the candidate is base + 1.
+   * Transport sends it as `expected_policy_generation` on the policy POST.
+   */
+  base_policy_generation: number;
+  /**
+   * Membership revision the roll recipients were checked against (`expected_membership_revision`);
+   * null for genesis and fences, or when the caller supplied none.
+   */
+  membership_revision: number | null;
   policyEvent: Event;
   epochEvent: Event | null;
   grantEvents: readonly Event[];
@@ -164,6 +179,12 @@ export type E1RotationInput = {
    * Every roll recipient must be a client-verified holder AND a current member.
    */
   currentMemberPubkeys: readonly string[];
+  /**
+   * Revision of that membership snapshot (`current_member_pubkeys` and `membership_revision` come
+   * from the same atomic server read). Recorded and persisted on the prepared roll; live transport
+   * supplies it because the server requires `expected_membership_revision` on an epoch advance.
+   */
+  membershipRevision?: number;
   capability_set_digest?: string;
   advanceMinContentGeneration?: boolean;
   compromiseRecovery?: boolean;
@@ -256,6 +277,22 @@ function resolveSigner(secret: Uint8Array | undefined, identity: E1IdentityProvi
     throw new E1Error(E1_ERROR_CODES.INVALID_E1_ENVELOPE, `Exactly one of ${label}SecretKey or ${label}Identity is required`);
   }
   return secret ?? identity!;
+}
+
+/** Snapshot CAS fields must already be JSON numbers; strings, booleans and arrays are never coerced. */
+function strictNumber(value: unknown): number {
+  if (typeof value !== 'number') {
+    throw stateFailure('has a non-numeric prepared-change field');
+  }
+  return value;
+}
+
+function assertMembershipRevision(revision: number | undefined): number | null {
+  if (revision === undefined) return null;
+  if (!Number.isSafeInteger(revision) || revision < 0) {
+    throw new E1Error(E1_ERROR_CODES.INVALID_E1_ENVELOPE, 'membershipRevision must be a non-negative integer');
+  }
+  return revision;
 }
 
 function freezeDescriptor(d: E1PreparedPolicyChange): E1PreparedPolicyChange {
@@ -672,6 +709,8 @@ export class E1WorkspaceKeyring {
           workspace_uuid: input.workspace_uuid,
           candidate_id: policyEvent.id,
           base_policy_event_id: null,
+          base_policy_generation: 0,
+          membership_revision: null,
           policyEvent,
           epochEvent,
           grantEvents: [],
@@ -722,6 +761,7 @@ export class E1WorkspaceKeyring {
         409,
       );
     }
+    const membershipRevision = assertMembershipRevision(input.membershipRevision);
     const signer = resolveSigner(input.issuerSecretKey, input.issuerIdentity, 'issuer');
     const issuerPubkey = e1SignerPubkey(signer);
     const currentMembers = new Set(input.currentMemberPubkeys);
@@ -830,6 +870,8 @@ export class E1WorkspaceKeyring {
           workspace_uuid: input.workspace_uuid,
           candidate_id: policyEvent.id,
           base_policy_event_id: baseHeadId,
+          base_policy_generation: newGen - 1,
+          membership_revision: membershipRevision,
           policyEvent,
           epochEvent,
           grantEvents,
@@ -917,6 +959,8 @@ export class E1WorkspaceKeyring {
         workspace_uuid: input.workspace_uuid,
         candidate_id: policyEvent.id,
         base_policy_event_id: baseHeadId,
+        base_policy_generation: newGen - 1,
+        membership_revision: null,
         policyEvent,
         epochEvent: null,
         grantEvents: [],
@@ -995,6 +1039,12 @@ export class E1WorkspaceKeyring {
     if (p.workspace_uuid !== d.workspace_uuid || d.policyEvent.id !== d.candidate_id) {
       throw stateFailure('prepared change does not match its workspace or candidate id');
     }
+    if (!Number.isSafeInteger(d.base_policy_generation) || Number(p.generation) !== d.base_policy_generation + 1) {
+      throw stateFailure('prepared change generation does not extend its base generation');
+    }
+    if (d.membership_revision !== null && (!Number.isSafeInteger(d.membership_revision) || d.membership_revision < 0 || d.kind !== 'epoch_roll')) {
+      throw stateFailure('prepared change has an invalid membership revision');
+    }
     // Exact kind bindings: epoch-carrying kinds bind the key to the epoch manifest and its issuer.
     if (d.epochEvent && pending.newKey) {
       const e = parseEpochManifestEvent(d.epochEvent);
@@ -1028,7 +1078,10 @@ export class E1WorkspaceKeyring {
       });
       return;
     }
-    if (!ws?.latest_policy_event || !ws.latest_epoch_event || ws.latest_policy_event.id !== d.base_policy_event_id) {
+    if (
+      !ws?.latest_policy_event || !ws.latest_epoch_event || ws.latest_policy_event.id !== d.base_policy_event_id
+      || ws.highest_policy_generation !== d.base_policy_generation
+    ) {
       throw stateFailure('prepared change does not extend the committed head', E1_ERROR_CODES.IDEMPOTENCY_CONFLICT, 409);
     }
     const prevPolicy = parsePolicyManifestEvent(ws.latest_policy_event);
@@ -1156,6 +1209,88 @@ export class E1WorkspaceKeyring {
   async fenceCompromise(input: E1FenceInput): Promise<{ policyEvent: Event; generation: number }> {
     const d = await this.#prepareAndCommit(this.prepareCompromiseFence(input));
     return { policyEvent: d.policyEvent, generation: Number(parsePolicyManifestEvent(d.policyEvent).generation) };
+  }
+
+  /**
+   * Re-wrap the ACTIVE epoch only to one existing verified holder who is also in the current member
+   * snapshot (the server accepts an `epoch_roll` grant for the active epoch). Pilot scope:
+   * - Recovers roll grants lost between policy acceptance and `POST /grants`, and a holder who
+   *   missed exactly one roll (they forward-verify the active epoch from their held predecessor).
+   * - Never discloses older epochs: `fromEpoch` below the active epoch is refused regardless of
+   *   `history_grant_mode`. History reaches new members only through IA/RP invitation.
+   * - A holder who missed several rolls cannot recover through this helper (their keyring refuses
+   *   the gap rather than skip the verified chain); that multi-gap recovery is unsupported here.
+   * - This is a deliberate action by an existing holder. Server membership alone never authorizes a
+   *   recipient: a removed-then-relisted former holder is re-admitted only when a holder chooses to.
+   * Changes no keyring state. The issuer must itself be a verified holder and current member.
+   * Echoes the CAS inputs for the grant POST.
+   */
+  async issueEpochRollGrant(input: {
+    workspace_uuid: string;
+    issuerSecretKey?: Uint8Array;
+    issuerIdentity?: E1IdentityProvider;
+    recipientPubkey: string;
+    currentMemberPubkeys: readonly string[];
+    membershipRevision?: number;
+    fromEpoch?: string;
+    createdAt?: number;
+  }): Promise<{ grantEvent: Event; epochs: string[]; policy_generation: number; membership_revision: number | null }> {
+    const token = this.#beginCustody();
+    const ws = this.#workspaces.get(input.workspace_uuid);
+    if (!ws || !ws.latest_policy_event || ws.active_epoch < 1) {
+      throw new E1Error(E1_ERROR_CODES.MISSING_EPOCH_KEY, 'Workspace not initialized', 409);
+    }
+    if (!Array.isArray(input.currentMemberPubkeys)) {
+      throw new E1Error(E1_ERROR_CODES.RECIPIENT_UNVERIFIED, 'epoch_roll requires the verified current-member snapshot (currentMemberPubkeys)', 409);
+    }
+    const membershipRevision = assertMembershipRevision(input.membershipRevision);
+    const signer = resolveSigner(input.issuerSecretKey, input.issuerIdentity, 'issuer');
+    const issuerPubkey = e1SignerPubkey(signer);
+    assertHex64(input.recipientPubkey, 'recipientPubkey');
+    const currentMembers = new Set(input.currentMemberPubkeys);
+    if (!ws.trusted_holders.has(issuerPubkey) || !currentMembers.has(issuerPubkey)) {
+      throw new E1Error(E1_ERROR_CODES.RECIPIENT_UNVERIFIED, 'epoch_roll issuer must be a verified holder and a current member', 409);
+    }
+    if (input.recipientPubkey === issuerPubkey || !ws.trusted_holders.has(input.recipientPubkey) || !currentMembers.has(input.recipientPubkey)) {
+      throw new E1Error(E1_ERROR_CODES.RECIPIENT_UNVERIFIED, 'epoch_roll recipient must be another verified holder who is a current member', 409);
+    }
+    if (input.fromEpoch !== undefined && input.fromEpoch !== String(ws.active_epoch)) {
+      throw new E1Error(E1_ERROR_CODES.INVALID_E1_ENVELOPE, 'epoch_roll re-wrap is limited to the active epoch');
+    }
+    const from = ws.active_epoch;
+    const baseHeadId = ws.latest_policy_event.id;
+    const policyGeneration = ws.highest_policy_generation;
+    // Private copies: lock() may zero held records in place while providers are awaited.
+    const keys: { epoch: string; key_id: string; epoch_manifest_digest: string; keyBytes: Uint8Array }[] = [];
+    try {
+      for (let ep = from; ep <= ws.active_epoch; ep++) {
+        const rec = this.#requireEpochKey(input.workspace_uuid, String(ep));
+        keys.push({ epoch: rec.epoch, key_id: rec.key_id, epoch_manifest_digest: rec.epoch_manifest_digest, keyBytes: new Uint8Array(rec.keyBytes) });
+      }
+      const grantBase = {
+        workspace_uuid: input.workspace_uuid,
+        recipient_pubkey: input.recipientPubkey,
+        grant_uuid: randomUuidV4(),
+        invitation_uuid: '',
+        recipient_proof_event_id: '',
+        grant_reason: 'epoch_roll' as const,
+        policy_generation: String(policyGeneration),
+        created_seconds: input.createdAt ?? Math.floor(Date.now() / 1000),
+        keys,
+        recipientAuthorization: {
+          kind: 'verified_holder' as const,
+          verifiedHolderPubkeys: new Set([...ws.trusted_holders].filter((pk) => currentMembers.has(pk))),
+        },
+      };
+      const g = signer instanceof Uint8Array
+        ? await createKeyGrantEvent({ ...grantBase, issuerSecretKey: signer })
+        : await createKeyGrantEvent({ ...grantBase, issuerIdentity: signer });
+      this.#assertCustody(token);
+      this.#assertHeadUnchanged(input.workspace_uuid, baseHeadId);
+      return { grantEvent: g.event, epochs: keys.map((k) => k.epoch), policy_generation: policyGeneration, membership_revision: membershipRevision };
+    } finally {
+      for (const k of keys) k.keyBytes.fill(0);
+    }
   }
 
   // --------------------------------------------------------------------------
@@ -1793,6 +1928,83 @@ export class E1WorkspaceKeyring {
     });
   }
 
+  /**
+   * Receiver execution checks without exposing epoch keys: the held key for the signed
+   * instruction's epoch (I[18]) and key_id (I[19]) is copied privately and passed to the single
+   * shared SDK verifier, which performs every check and invokes the runtime's addressing,
+   * authority and claim callbacks. Before any callback the keyring enforces its own verified policy:
+   * the workspace must be `encrypted_active` and unfenced, the signed content generation must meet
+   * the verified minimum, and resend windows use the verified head generation (the caller's
+   * `currentPolicyGeneration` is ignored). Each callback runs only while custody is unchanged, so a lock
+   * before the claim means no claim is recorded. If custody changes after the claim, any plaintext
+   * is wiped and the call fails; the runtime's durable claim then yields `resume` on the next
+   * delivery. The same applies if the verified head changes (a fence or roll lands) while the claim
+   * is awaited: plaintext is wiped and the call fails, and the durable claim may resume only on a
+   * later delivery that passes all checks again. Freshness of external effects after a claim
+   * (per-effect authority rechecks) remains the runtime's obligation. The key copy is wiped on
+   * every path.
+   */
+  async verifyInstructionForExecution(input: Omit<E1ExecutionInput, 'epochKey'>): Promise<E1ExecutionDecision> {
+    const token = this.#beginCustody();
+    if ((input as { epochKey?: unknown }).epochKey !== undefined) {
+      throw new E1Error(E1_ERROR_CODES.INVALID_E1_ENVELOPE, 'epochKey must not be supplied; the keyring resolves the held key');
+    }
+    if (
+      typeof input.verifyAddressing !== 'function' || typeof input.checkCurrentAuthority !== 'function'
+      || typeof input.claimExecution !== 'function'
+    ) {
+      throw new E1Error(
+        E1_ERROR_CODES.INVALID_E1_ENVELOPE,
+        'verifyInstructionForExecution requires verifyAddressing, checkCurrentAuthority and claimExecution',
+      );
+    }
+    const inst = parseInstructionEvent(input.instructionEvent);
+    const ws = this.#workspaces.get(inst.workspace_uuid);
+    const rec = ws?.keys_by_epoch.get(inst.epoch);
+    if (!ws?.latest_policy_event || !rec || rec.key_id !== inst.key_id) {
+      throw new E1Error(E1_ERROR_CODES.MISSING_EPOCH_KEY, `No held key for instruction epoch ${inst.epoch}`, 409);
+    }
+    // The keyring's verified policy, not runtime callbacks, decides whether execution is allowed.
+    if (ws.mode !== 'encrypted_active' || ws.compromise_fence === 'fenced') {
+      throw new E1Error(E1_ERROR_CODES.AUTHORITY_CHANGED, 'Workspace policy is paused or fenced; execution refused', 409);
+    }
+    const contentGeneration = Number(verifyWriteManifestEvent(input.writeEvent).header.policy_generation);
+    if (contentGeneration < ws.minimum_content_generation || Number(inst.policy_generation) < ws.minimum_content_generation) {
+      throw new E1Error(E1_ERROR_CODES.STALE_EPOCH, 'Instruction content is below the verified minimum content generation', 409);
+    }
+    const headId = ws.latest_policy_event.id;
+    // Each runtime callback runs only while custody and the verified head are unchanged, so no claim
+    // is recorded after a lock or after a fence/roll lands mid-verification.
+    const fenced = <A extends unknown[], R>(fn: (...args: A) => R) => (...args: A): R => {
+      this.#assertCustody(token);
+      this.#assertHeadUnchanged(inst.workspace_uuid, headId);
+      return fn(...args);
+    };
+    const epochKey = new Uint8Array(rec.keyBytes);
+    try {
+      const decision = await verifyInstructionForExecutionWithKey({
+        ...input,
+        // Resend windows use the verified head generation, never a caller-supplied value.
+        currentPolicyGeneration: String(ws.highest_policy_generation),
+        epochKey,
+        verifyAddressing: fenced(input.verifyAddressing),
+        checkCurrentAuthority: fenced(input.checkCurrentAuthority),
+        claimExecution: fenced(input.claimExecution),
+      });
+      try {
+        this.#assertCustody(token);
+        // A fence/roll applied while the claim callback was awaited must not release plaintext.
+        this.#assertHeadUnchanged(inst.workspace_uuid, headId);
+      } catch (e) {
+        if (decision.disposition !== 'completed') decision.plaintext.fill(0);
+        throw e;
+      }
+      return decision;
+    } finally {
+      epochKey.fill(0);
+    }
+  }
+
   // --------------------------------------------------------------------------
   // Persistence: shared serialize/restore core for protected state and offline backup
   //
@@ -2072,6 +2284,11 @@ export class E1WorkspaceKeyring {
         workspace_uuid: workspaceUuid,
         candidate_id: String(pc.candidate_id),
         base_policy_event_id: typeof pc.base_policy_event_id === 'string' ? pc.base_policy_event_id : null,
+        // Snapshots written before these fields existed: the base is the candidate's predecessor.
+        base_policy_generation: pc.base_policy_generation === undefined
+          ? Number(parsePolicyManifestEvent(pc.policyEvent as Event).generation) - 1
+          : strictNumber(pc.base_policy_generation),
+        membership_revision: pc.membership_revision === undefined || pc.membership_revision === null ? null : strictNumber(pc.membership_revision),
         policyEvent: pc.policyEvent as Event,
         epochEvent,
         grantEvents: Array.isArray(pc.grantEvents) ? (pc.grantEvents as Event[]) : [],
