@@ -176,9 +176,20 @@ async function closeOpenThread(profile: Profile) {
 export async function goTasks(profile: Profile) {
   await passAccessGate(profile);
   await closeOpenThread(profile);
-  if (await $(profile, 'newTask').first().isVisible()) return;
+  if (await $(profile, 'newTask').first().isVisible()) return expandCollapsedTaskLanes(profile);
   await $(profile, 'navTasks').first().click();
   await $(profile, 'newTask').first().waitFor({ state: 'visible', timeout: 30_000 });
+  await expandCollapsedTaskLanes(profile);
+}
+
+/** Kanban lanes may be collapsed (new tasks land in Backlog): open each through its header so task rows are visible. */
+export async function expandCollapsedTaskLanes(profile: Profile) {
+  for (let i = 0; i < 8; i += 1) {
+    const title = profile.page.locator(`${UI.taskLaneCollapsedTitle.selector}:visible`).first();
+    if (!(await title.count())) return;
+    await title.click();
+  }
+  throw new Error('task lanes stayed collapsed after their header toggles');
 }
 
 /** Artefacts view (documents). */

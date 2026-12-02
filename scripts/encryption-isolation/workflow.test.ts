@@ -330,6 +330,11 @@ describe('selector contract and step logic', () => {
     for (const key of ['newDocScopeToggle', 'newDocChannelToggle', 'newDocOption'] as const) expect(checkSelectors(html).present).toContain(key);
   });
 
+  test('collapsed kanban lane title is a contract key M1.2 needs', () => {
+    expect(STEPS.find((s) => s.id === 'M1.2')!.needs).toContain('taskLaneCollapsedTitle');
+    expect(checkSelectors('<div class="kanban-column" :class="{ \'kanban-column-collapsed\': x }"></div>').present).toContain('taskLaneCollapsedTitle');
+  });
+
   test('thread view close: M1.2 needs it and its marker is the thread close button class', () => {
     expect(STEPS.find((s) => s.id === 'M1.2')!.needs).toContain('threadClose');
     expect(checkSelectors('<button class="thread-close-btn"></button>').present).toContain('threadClose');
