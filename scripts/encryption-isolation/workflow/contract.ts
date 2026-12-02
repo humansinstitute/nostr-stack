@@ -61,6 +61,10 @@ export const UI = {
   settingsTabEncryption: testid('settings-tab-encryption', 'Settings > Encryption (key holders incl. non-admins)'),
   paletteOpen: testid('command-palette-open', 'open the command palette (search)'),
   newThread: { selector: 'button[aria-label="New thread"]', marker: 'aria-label="New thread"', purpose: 'open thread composer' },
+  writeContext: { selector: '.write-context-modal', marker: 'write-context-modal', purpose: 'New thread from the All view: choose scope + writable channel' },
+  writeContextScope: { selector: '.write-context-modal select[x-model="$store.chat.writeContextScopeId"]', marker: 'x-model="$store.chat.writeContextScopeId"', purpose: 'thread scope select' },
+  writeContextChannel: { selector: '.write-context-modal select[x-ref="writeContextChannelSelect"]', marker: 'x-ref="writeContextChannelSelect"', purpose: 'thread channel select' },
+  writeContextContinue: { selector: '.write-context-modal button.btn-confirm', marker: 'confirmWriteContextModal()', purpose: 'confirm the chosen scope/channel' },
   memberAdmin: testid('workspace-member-admin', 'member list for API removal'),
   // Encrypted workspace controls present in the UI owner's in-progress source.
   createEncrypted: testid('connect-create-encrypted', 'choose encrypted on workspace creation'),
@@ -125,7 +129,7 @@ export type StepSpec = { id: string; milestone: 1 | 2 | 3; title: string; needs:
 // Milestone 3 = deliberate failure scenarios after the happy flow.
 export const STEPS: readonly StepSpec[] = [
   { id: 'M1.1', milestone: 1, title: 'A creates new encrypted workspace through Connect', needs: ['loginExtension', 'connectExisting', 'connectByoSummary', 'connectUrl', 'connectSubmit', 'createEncrypted', 'createSubmit', 'accessGate', 'accessGateContinue', 'manageWorkspace', 'settingsTabEncryption', 'accessCard', 'status', 'workspaceIdAttr'], assertion: 'status unlocked; server workspace name neutral; canaries absent server-side' },
-  { id: 'M1.2', after: ['M1.1'], milestone: 1, title: 'A sends message, creates task and doc with private canaries', needs: ['newThread', 'composer', 'newTask', 'taskDescriptionEdit', 'taskDescriptionEditor', 'taskSave', 'newDocument', 'newDocTitle', 'newDocSubmit', 'docModeChip', 'docEditor', 'recordRow'], assertion: 'rendered content equals canaries; verified author A' },
+  { id: 'M1.2', after: ['M1.1'], milestone: 1, title: 'A sends message, creates task and doc with private canaries', needs: ['newThread', 'writeContext', 'writeContextScope', 'writeContextChannel', 'writeContextContinue', 'composer', 'newTask', 'taskDescriptionEdit', 'taskDescriptionEditor', 'taskSave', 'newDocument', 'newDocTitle', 'newDocSubmit', 'docModeChip', 'docEditor', 'recordRow'], assertion: 'rendered content equals canaries; verified author A' },
   { id: 'M1.3', after: ['M1.2'], milestone: 1, title: 'A invites B; B opens link and stays locked', needs: ['inviteNpub', 'inviteSubmit', 'inviteLink', 'joinBanner', 'acceptInvite', 'composerLocked'], assertion: 'B composers disabled; no canary in B DOM or storage' },
   { id: 'M1.4', after: ['M1.3'], milestone: 1, title: 'A confirms B with history; B unlocks and reads history', needs: ['refreshPending', 'pendingItem', 'shareHistory', 'confirmAccess', 'checkAccess', 'recordRow'], assertion: 'B renders all earlier canaries with verified author A' },
   { id: 'M1.5', after: ['M1.4'], milestone: 1, title: 'B edits task description and document body; A sees both edits by B', needs: ['taskDescriptionEdit', 'taskDescriptionEditor', 'taskSave', 'docModeChip', 'docEditor', 'recordRow'], assertion: 'A renders editByB canary authored by B' },

@@ -201,10 +201,34 @@ export async function sendMessage(profile: Profile, text: string) {
   // A message is a new Deck thread unless a composer is already open.
   if (!(await $(profile, 'composer').first().isVisible())) {
     await $(profile, 'newThread').first().click();
+    const context = profile.page.locator(`${UI.writeContext.selector}:visible`);
+    await $(profile, 'composer').first().or(context.first()).waitFor({ state: 'visible', timeout: 30_000 });
+    if (await context.count()) await chooseOnlyWriteContext(profile);
     await $(profile, 'composer').first().waitFor({ state: 'visible', timeout: 30_000 });
   }
   await $(profile, 'composer').first().fill(text);
   await $(profile, 'composer').first().press('Enter');
+}
+
+/** The single real option of a thread-location select; zero or several fail with the count (the driver never guesses). */
+export function onlyWriteContextOption(values: readonly string[], what: string): string {
+  const real = values.filter((value) => value !== '');
+  if (real.length !== 1) throw new Error(`thread location: expected exactly one ${what}, found ${real.length}`);
+  return real[0]!;
+}
+
+/** The thread-location modal: picks the single scope and its single writable channel; any other count fails (never guesses). */
+async function chooseOnlyWriteContext(profile: Profile) {
+  const pick = async (key: 'writeContextScope' | 'writeContextChannel', what: string) => {
+    const select = $(profile, key).first();
+    const options = select.locator('option:not([value=""])');
+    await options.first().waitFor({ state: 'attached', timeout: 15_000 }).catch(() => {});
+    await select.selectOption(onlyWriteContextOption(await options.evaluateAll((els) => els.map((el) => (el as HTMLOptionElement).value)), what));
+  };
+  await pick('writeContextScope', 'scope');
+  await pick('writeContextChannel', 'writable channel');
+  await $(profile, 'writeContextContinue').click();
+  await profile.page.locator(`${UI.writeContext.selector}:visible`).first().waitFor({ state: 'hidden', timeout: 30_000 });
 }
 
 /** Task description: Edit description -> type -> Save (no blur/Enter commit). */

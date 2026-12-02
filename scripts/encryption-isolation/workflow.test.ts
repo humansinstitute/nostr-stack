@@ -17,6 +17,7 @@ import { API_LOADED_PATHS, EMPTY_SHA256, apiGateCoverageProblems, compareFingerp
 import { keyMaterialFindings } from './workflow/browser';
 import { TAMPER_VARIANTS, tamperFirstE1Row } from './workflow/inject';
 import { anyClaimProblem, staleAdmissionProblem } from './workflow/run';
+import { onlyWriteContextOption } from './workflow/ui';
 import { heldSince, acceptInviteBody, activeSubscriptionProblems, nstackConnectBody, judgeEmissions, judgeThreadReadBinding, lockBody, parseBrokerAudits, parseInviteToken, parseToolAudits, recordsDigest, restoreBody, splitEmissionQueries, tokenFromInviteLink, tokenMismatches, type ClaimRow, type ToolAudit } from './workflow/bot';
 import { assertNpub, bootstrapIdentities, bootstrapSql, durableIdentityQuery, parseBootstrapOutput, parseDurableRows } from './workflow/identities';
 import { e1ExecutorEnv } from './lib';
@@ -287,6 +288,16 @@ describe('selector contract and step logic', () => {
   test('every step selector exists in the contract, and secrets are always masked', () => {
     for (const step of STEPS) for (const key of step.needs) expect(UI[key]).toBeDefined();
     expect(SENSITIVE_SELECTORS).toEqual(expect.arrayContaining([UI.inviteLink.selector, UI.backupText.selector, UI.restoreText.selector, UI.backupPassphrase.selector]));
+  });
+
+  test('thread location: M1.2 needs the normal scope/channel chooser; the driver picks only a single real option', () => {
+    const chooser = ['writeContext', 'writeContextScope', 'writeContextChannel', 'writeContextContinue'] as const;
+    for (const key of chooser) expect(STEPS.find((s) => s.id === 'M1.2')!.needs).toContain(key);
+    const html = '<div class="doc-modal-card write-context-modal"><select x-model="$store.chat.writeContextScopeId"></select><select x-ref="writeContextChannelSelect"></select><button @click="$store.chat.confirmWriteContextModal()"></button></div>';
+    for (const key of chooser) expect(checkSelectors(html).present).toContain(key);
+    expect(onlyWriteContextOption(['', 'scope-1'], 'scope')).toBe('scope-1');
+    expect(() => onlyWriteContextOption([''], 'scope')).toThrow('expected exactly one scope, found 0');
+    expect(() => onlyWriteContextOption(['', 'a', 'b'], 'writable channel')).toThrow('expected exactly one writable channel, found 2');
   });
 
   test('a step is blocked unless every prerequisite passed', () => {
