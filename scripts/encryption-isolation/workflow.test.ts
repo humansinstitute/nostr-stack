@@ -319,6 +319,12 @@ describe('selector contract and step logic', () => {
     expect(session.results.get('M1.2')).toBe('fail');
   });
 
+  test('thread view close: M1.2 needs it and its marker is the thread close button class', () => {
+    expect(STEPS.find((s) => s.id === 'M1.2')!.needs).toContain('threadClose');
+    expect(checkSelectors('<button class="thread-close-btn"></button>').present).toContain('threadClose');
+    expect(checkSelectors('<button class="thread-close"></button>').missing).toContain('threadClose');
+  });
+
   test('a step is blocked unless every prerequisite passed', () => {
     const m14 = STEPS.find((s) => s.id === 'M1.4')!;
     expect(prerequisiteBlock(m14, new Map([['M1.3', 'pass']]))).toBeNull();

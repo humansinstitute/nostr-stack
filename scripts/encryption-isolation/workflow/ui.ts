@@ -164,9 +164,18 @@ export async function backToWorkspace(profile: Profile) {
   });
 }
 
+/** A new-thread send opens the thread view over the shell; leave it through its normal close button before navigating. */
+async function closeOpenThread(profile: Profile) {
+  const close = profile.page.locator(`${UI.threadClose.selector}:visible`).first();
+  if (!(await close.count())) return;
+  await close.click();
+  await profile.page.locator('.chat-thread-modal-backdrop:visible').first().waitFor({ state: 'hidden', timeout: 15_000 });
+}
+
 /** Tasks view (task create bar and task rows). */
 export async function goTasks(profile: Profile) {
   await passAccessGate(profile);
+  await closeOpenThread(profile);
   if (await $(profile, 'newTask').first().isVisible()) return;
   await $(profile, 'navTasks').first().click();
   await $(profile, 'newTask').first().waitFor({ state: 'visible', timeout: 30_000 });
@@ -175,6 +184,7 @@ export async function goTasks(profile: Profile) {
 /** Artefacts view (documents). */
 export async function goDocs(profile: Profile) {
   await passAccessGate(profile);
+  await closeOpenThread(profile);
   if (await $(profile, 'newDocument').first().isVisible()) return;
   await $(profile, 'navDocs').first().click();
   await $(profile, 'newDocument').first().waitFor({ state: 'visible', timeout: 30_000 });
