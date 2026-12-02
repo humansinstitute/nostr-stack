@@ -1,9 +1,8 @@
 # Start a fresh NStack
 
-These instructions describe the current SeaweedFS source and the next launcher
-preview. Check [published releases](https://github.com/humansinstitute/nostr-stack/releases)
-for availability; rc.6 still bundles MinIO. Once a reviewed SeaweedFS archive is
-available, follow [checksum and extraction instructions](nstack-launcher.md), then run:
+Use the [rc.7 SeaweedFS experimental preview](https://github.com/humansinstitute/nostr-stack/releases/tag/nstack-setup-v0.1.0-rc.7).
+Read its validation limits and follow the
+[checksum and extraction instructions](nstack-launcher.md), then run:
 
 ```sh
 ./nstack verify
@@ -23,6 +22,10 @@ Cold source/module downloads can take many minutes. Storage compilation runs one
 package at a time to reduce peak memory. Read the
 [Docker version caveat](nstack-launcher.md#cold-builds-and-retry-safety)
 before experimenting on a shared Docker host.
+
+Run one setup project at a time per host. The bundle also binds fixed helper port
+43111; changing `NSTACK_LOCAL_PORT` does not avoid that helper-port collision.
+Stop the previous setup project before starting a second one, retaining its data.
 
 Open the local URL printed by setup (normally <http://127.0.0.1:3101/ui>).
 Recovery reports the actual URL and private `nstack-my-installation-setup.txt` file,
