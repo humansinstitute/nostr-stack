@@ -319,6 +319,17 @@ describe('selector contract and step logic', () => {
     expect(session.results.get('M1.2')).toBe('fail');
   });
 
+  test('task/doc create chooser: channel-only chooser still needs exactly one real channel option', () => {
+    expect(onlyWriteContextOption(['', 'general-id'], 'writable channel')).toBe('general-id');
+    expect(() => onlyWriteContextOption(['', 'a', 'b'], 'writable channel')).toThrow('found 2');
+  });
+
+  test('new-document modal combobox controls are contract keys M1.2 needs, with unique-enough markers', () => {
+    for (const key of ['newDocScopeToggle', 'newDocChannelToggle', 'newDocOption'] as const) expect(STEPS.find((s) => s.id === 'M1.2')!.needs).toContain(key);
+    const html = '<button class="new-doc-combobox-toggle" aria-label="Show scope options"></button><button class="new-doc-combobox-toggle" aria-label="Show channel options"></button><button type="button" class="new-doc-combobox-option"></button>';
+    for (const key of ['newDocScopeToggle', 'newDocChannelToggle', 'newDocOption'] as const) expect(checkSelectors(html).present).toContain(key);
+  });
+
   test('thread view close: M1.2 needs it and its marker is the thread close button class', () => {
     expect(STEPS.find((s) => s.id === 'M1.2')!.needs).toContain('threadClose');
     expect(checkSelectors('<button class="thread-close-btn"></button>').present).toContain('threadClose');

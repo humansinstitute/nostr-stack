@@ -277,10 +277,40 @@ async function chooseOnlyWriteContext(profile: Profile) {
     await options.first().waitFor({ state: 'attached', timeout: 15_000 }).catch(() => {});
     await select.selectOption(onlyWriteContextOption(await options.evaluateAll((els) => els.map((el) => (el as HTMLOptionElement).value)), what));
   };
-  await pick('writeContextScope', 'scope');
+  // The scope field is shown only for Deck threads; tasks/documents ask for the channel alone.
+  if (await $(profile, 'writeContextScope').first().isVisible()) await pick('writeContextScope', 'scope');
   await pick('writeContextChannel', 'writable channel');
   await $(profile, 'writeContextContinue').click();
   await profile.page.locator(`${UI.writeContext.selector}:visible`).first().waitFor({ state: 'hidden', timeout: 30_000 });
+}
+
+/** After a create action: complete the normal "Choose where to create" chooser when it appears (single option only). */
+export async function completeWriteContextIfShown(profile: Profile, appearTimeout = 5_000) {
+  const context = profile.page.locator(`${UI.writeContext.selector}:visible`).first();
+  await context.waitFor({ state: 'visible', timeout: appearTimeout }).catch(() => {});
+  if (await context.count()) await chooseOnlyWriteContext(profile);
+}
+
+/**
+ * New-document modal: Submit stays disabled until title, scope and (PG) channel are set. When it is disabled, choose the
+ * single real option in each visible combobox (open via its toggle, select via the option's normal mousedown); several
+ * or none -> fail with the count. Then Submit must be enabled.
+ */
+export async function completeNewDocContextIfNeeded(profile: Profile) {
+  const submit = $(profile, 'newDocSubmit');
+  if (await submit.isEnabled()) return;
+  for (const [key, what] of [['newDocScopeToggle', 'scope'], ['newDocChannelToggle', 'channel']] as const) {
+    const toggle = profile.page.locator(`${UI[key].selector}:visible`).first();
+    if (!(await toggle.count())) continue;
+    await toggle.click();
+    const options = profile.page.locator(`.new-doc-combobox:has(${UI[key].selector}) ${UI.newDocOption.selector}:visible`);
+    await options.first().waitFor({ state: 'visible', timeout: 10_000 }).catch(() => {});
+    const count = await options.count();
+    if (count !== 1) throw new Error(`new document: expected exactly one ${what} option, found ${count}`);
+    await options.first().click();
+  }
+  await profile.page.waitForFunction((sel) => !(document.querySelector(sel) as HTMLButtonElement | null)?.disabled, UI.newDocSubmit.selector, { timeout: 10_000 })
+    .catch(() => { throw new Error('new document: Submit still disabled after choosing scope and channel'); });
 }
 
 /** Task description: Edit description -> type -> Save (no blur/Enter commit). */
