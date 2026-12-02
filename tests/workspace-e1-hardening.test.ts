@@ -25,9 +25,12 @@ import { evaluateFlightDeckPgNotificationOutboxEvent } from '../src/services/fli
 import {
   buildEpochManifestJ,
   buildInstructionManifestJ,
+  buildInviteAnchorJ,
   buildPolicyManifestJ,
+  buildRecipientProofJ,
   buildWriteManifestJ,
   computeCapabilitySetDigest,
+  computeInviteBindingMac,
   computeKeyCommitment,
   computePolicyActiveKeyProof,
   encodeBase64Url,
@@ -817,5 +820,139 @@ describe('ENC-03 E1 hardening (qualification findings)', () => {
     expect(ambiguous.status).toBe(409);
     expect(ambiguous.text).toContain('workspace_binding_ambiguous');
     expect((await sql`SELECT count(*)::int AS n FROM v4_storage_objects WHERE file_name IN ('E1 alias.txt', 'Ambiguous.txt', 'E1 service alias.txt')`)[0].n).toBe(0);
+  });
+});
+
+
+// N4 follow-up regressions authored by reviewer 8bf (doc/task queued races, access-change fences).
+describe('ENC-03 N4 follow-up (reviewer 8bf)', () => {
+  const holdFence = async (workspaceId: string) => {
+    const holder = await sql.reserve();
+    await holder`BEGIN`;
+    await holder`SELECT pg_advisory_xact_lock(hashtextextended(${`${workspaceId}:e1-policy`}, 0))`;
+    return async () => { await holder`COMMIT`; holder.release(); };
+  };
+  const out: Record<string, unknown> = {};
+
+  async function raceRemoval(family: 'document' | 'task' | 'message') {
+    const alice = makeUser(); const bob = makeUser(); const carol = makeUser();
+    const ws = await createEncrypted(alice);
+    const bobId = await addMember(ws, alice, bob, 'human');
+    await addMember(ws, alice, carol, 'human');
+    const post = async (author: TestUser) => {
+      const w = await sealWrite({ ws, family, author, text: `${family} race` });
+      if (family === 'document') {
+        const { objectId } = await uploadE1Doc(ws, author, w.bytes);
+        return { w, send: () => api(`${P}/workspaces/${ws.workspaceId}/channels/${ws.channelId}/docs`, 'POST', author, { e1: { m_event: w.mEvent, storage_object_id: objectId }, expected_policy_generation: 1 }) };
+      }
+      if (family === 'task') return { w, send: () => api(`${P}/workspaces/${ws.workspaceId}/channels/${ws.channelId}/tasks`, 'POST', author, { e1: { m_event: w.mEvent, container_b64url: w.b64 }, expected_policy_generation: 1, state: 'new' }) };
+      return { w, send: () => postMessage(ws, author, w) };
+    };
+    const table = family === 'document' ? 'flightdeck_pg_docs' : family === 'task' ? 'flightdeck_pg_tasks' : 'flightdeck_pg_messages';
+    // positive control: Carol's write queued behind a held fence with no revocation commits
+    const control = await post(carol);
+    let release = await holdFence(ws.workspaceId);
+    const controlRes = control.send();
+    await Bun.sleep(300); await release();
+    const controlStatus = (await controlRes).status;
+    // Bob: removal queued first, then Bob's write (prepared while still a member)
+    const bobWrite = await post(bob);
+    const preview = await api(`${P}/workspaces/${ws.workspaceId}/members/${bobId}/removal-preview`, 'POST', alice, {});
+    release = await holdFence(ws.workspaceId);
+    const removal = api(`${P}/workspaces/${ws.workspaceId}/members/${bobId}/remove`, 'POST', alice, { confirmation_token: preview.json.preview.confirmation_token, confirm_npub: bob.npub });
+    await Bun.sleep(400);
+    const raced = bobWrite.send();
+    await Bun.sleep(400); await release();
+    const [rm, wr] = [await removal, await raced];
+    const rows = (await sql.unsafe(`SELECT count(*)::int AS n FROM ${table} WHERE id = $1`, [bobWrite.w.recordUuid]))[0].n;
+    out[family] = { control: controlStatus, removal: rm.status, write: wr.status, code: wr.json?.code, persisted: rows };
+    expect(controlStatus).toBe(201); expect(rm.status).toBe(200); expect(wr.status).toBe(403); expect(rows).toBe(0);
+  }
+  test('N4x doc create queued behind removal is refused (control commits)', async () => { await raceRemoval('document'); });
+  test('N4x task create queued behind removal is refused (control commits)', async () => { await raceRemoval('task'); });
+
+  test('N4t access-change triggers wait on a held E1 fence; standard workspaces never wait', async () => {
+    const alice = makeUser(); const bob = makeUser();
+    const ws = await createEncrypted(alice);
+    const bobId = await addMember(ws, alice, bob, 'human');
+    await sql`INSERT INTO flightdeck_pg_group_edges (workspace_id, parent_group_id, child_group_id) VALUES (${ws.workspaceId}, ${ws.groups.Workspace}, ${ws.groups.People}) ON CONFLICT DO NOTHING`;
+    const blocks = async (workspaceId: string, stmt: (c: any) => Promise<unknown>, fenceId = workspaceId) => {
+      const release = await holdFence(fenceId);
+      const c = await sql.reserve();
+      let blocked = false; let changed = -1;
+      try {
+        await c`BEGIN`; await c`SET LOCAL statement_timeout = '1500ms'`;
+        const r: any = await stmt(c); changed = r.count;
+      } catch (e: any) { blocked = /statement timeout|canceling statement/i.test(String(e?.message)); }
+      finally { await c`ROLLBACK`.catch(() => {}); c.release(); await release(); }
+      return { blocked, changed };
+    };
+    out.e1_group_membership_delete = await blocks(ws.workspaceId, (c) => c`DELETE FROM flightdeck_pg_group_memberships WHERE workspace_id = ${ws.workspaceId} AND actor_id = ${bobId}`);
+    out.e1_grant_revoke_update = await blocks(ws.workspaceId, (c) => c`UPDATE flightdeck_pg_permission_grants SET revoked_at = NOW() WHERE workspace_id = ${ws.workspaceId} AND principal_group_id = ${ws.groups.People}`);
+    out.e1_group_edge_delete = await blocks(ws.workspaceId, (c) => c`DELETE FROM flightdeck_pg_group_edges WHERE workspace_id = ${ws.workspaceId}`);
+    out.e1_group_delete_cascade = await blocks(ws.workspaceId, (c) => c`DELETE FROM flightdeck_pg_groups WHERE workspace_id = ${ws.workspaceId} AND id = ${ws.groups.People}`);
+    const owner = makeUser();
+    const std = await setupFlightDeckPgDevWorkspace({ towerServiceNpub: makeUser().npub, creatorNpub: owner.npub, workspaceName: 'Std N4t', smokeScopeName: 'General', smokeChannelName: 'general' }, sql);
+    out.std_group_membership_delete = await blocks(std.workspace_id, (c) => c`DELETE FROM flightdeck_pg_group_memberships WHERE workspace_id = ${std.workspace_id}`);
+    out.std_grant_revoke_update = await blocks(std.workspace_id, (c) => c`UPDATE flightdeck_pg_permission_grants SET revoked_at = NOW() WHERE workspace_id = ${std.workspace_id}`);
+    // all changes above were rolled back
+    const [still] = await sql`SELECT count(*)::int AS n FROM flightdeck_pg_group_memberships WHERE workspace_id = ${ws.workspaceId} AND actor_id = ${bobId}`;
+    out.e1_rolled_back = still.n > 0;
+    for (const k of ['e1_group_membership_delete', 'e1_grant_revoke_update', 'e1_group_edge_delete', 'e1_group_delete_cascade']) expect((out[k] as any).blocked).toBe(true);
+    for (const k of ['std_group_membership_delete', 'std_grant_revoke_update']) { expect((out[k] as any).blocked).toBe(false); expect((out[k] as any).changed).toBeGreaterThan(0); }
+  }, 30000);
+  test('N4 recipient proof queued behind a removal is refused (control commits)', async () => {
+    const alice = makeUser(); const bob = makeUser(); const carol = makeUser();
+    const ws = await createEncrypted(alice);
+    const bobId = await addMember(ws, alice, bob, 'human');
+    await addMember(ws, alice, carol, 'human');
+    const commit = await computeKeyCommitment(ws.gen.key, ws.workspaceId, '1', ws.gen.keyId);
+    const proofFor = async (recipient: TestUser) => {
+      const inviteSecret = new Uint8Array(randomBytes(32));
+      const invitationUuid = randomUUID();
+      const challenge = encodeBase64Url(new Uint8Array(randomBytes(32)));
+      const now = Math.floor(Date.now() / 1000);
+      const anchor = signE1(E1_KIND_GOVERNANCE, 'nstack-invite-anchor-v1', buildInviteAnchorJ({
+        workspace_uuid: ws.workspaceId, invitation_uuid: invitationUuid, inviter_pubkey: alice.pubkeyHex,
+        recipient_pubkey: recipient.pubkeyHex, anchor_mode: 'known_recipient', binding_mode: 'oob_secret_hmac',
+        policy_digest: ws.gen.policyEvent.id, epoch_manifest_digest: ws.gen.epochEvent.id, key_commitment: commit,
+        expires_seconds: String(now + 3600), recipient_challenge: challenge,
+      }), alice, now);
+      expect((await api(`${P}/workspaces/${ws.workspaceId}/encryption/invite-anchors`, 'POST', alice, { anchor_event: anchor })).status).toBe(201);
+      const fields = {
+        workspace_uuid: ws.workspaceId, invitation_uuid: invitationUuid, inviter_pubkey: alice.pubkeyHex,
+        recipient_pubkey: recipient.pubkeyHex, anchor_event_id: anchor.id, policy_digest: ws.gen.policyEvent.id,
+        recipient_challenge: challenge, expires_seconds: String(now + 1800),
+      };
+      const mac = await computeInviteBindingMac({ inviteSecret, proof: fields });
+      const proof = signE1(E1_KIND_GOVERNANCE, 'nstack-recipient-proof-v1', buildRecipientProofJ({ ...fields, oob_binding_mac: mac }), recipient, now);
+      return { proof, send: () => api(`${P}/workspaces/${ws.workspaceId}/encryption/recipient-proofs`, 'POST', recipient, { proof_event: proof }) };
+    };
+    const stored = async (eventId: string) => (await sql`
+      SELECT count(*)::int AS n FROM flightdeck_pg_e1_governance_events WHERE workspace_id = ${ws.workspaceId} AND event_id = ${eventId}`)[0].n;
+
+    // Positive control: Carol's proof queued behind a held fence with no revocation commits.
+    const control = await proofFor(carol);
+    let release = await holdFence(ws.workspaceId);
+    const controlRes = control.send();
+    await Bun.sleep(300); await release();
+    expect((await controlRes).status).toBe(201);
+    expect(await stored(control.proof.id)).toBe(1);
+
+    // Bob's removal is queued first, then his proof (prepared and sent while still a member).
+    const bobProof = await proofFor(bob);
+    const preview = await api(`${P}/workspaces/${ws.workspaceId}/members/${bobId}/removal-preview`, 'POST', alice, {});
+    release = await holdFence(ws.workspaceId);
+    const removal = api(`${P}/workspaces/${ws.workspaceId}/members/${bobId}/remove`, 'POST', alice, {
+      confirmation_token: preview.json.preview.confirmation_token, confirm_npub: bob.npub,
+    });
+    await Bun.sleep(400);
+    const raced = bobProof.send();
+    await Bun.sleep(400); await release();
+    expect((await removal).status).toBe(200);
+    const res = await raced;
+    expect(res.status).toBe(403);
+    expect(res.json.code).toBe('workspace_membership_required');
+    expect(await stored(bobProof.proof.id)).toBe(0);
   });
 });
