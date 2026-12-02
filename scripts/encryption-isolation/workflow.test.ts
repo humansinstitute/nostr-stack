@@ -17,7 +17,7 @@ import { API_LOADED_PATHS, EMPTY_SHA256, apiGateCoverageProblems, compareFingerp
 import { keyMaterialFindings } from './workflow/browser';
 import { TAMPER_VARIANTS, tamperFirstE1Row } from './workflow/inject';
 import { anyClaimProblem, staleAdmissionProblem } from './workflow/run';
-import { onlyWriteContextOption } from './workflow/ui';
+import { Session, onlyWriteContextOption } from './workflow/ui';
 import { heldSince, acceptInviteBody, activeSubscriptionProblems, nstackConnectBody, judgeEmissions, judgeThreadReadBinding, lockBody, parseBrokerAudits, parseInviteToken, parseToolAudits, recordsDigest, restoreBody, splitEmissionQueries, tokenFromInviteLink, tokenMismatches, type ClaimRow, type ToolAudit } from './workflow/bot';
 import { assertNpub, bootstrapIdentities, bootstrapSql, durableIdentityQuery, parseBootstrapOutput, parseDurableRows } from './workflow/identities';
 import { e1ExecutorEnv } from './lib';
@@ -307,6 +307,16 @@ describe('selector contract and step logic', () => {
     const html = '<div class="modal workspace-access-modal"><button data-testid="workspace-access-choice"></button><button data-testid="workspace-access-continue"></button><button data-testid="workspace-access-connect"></button><button data-testid="workspace-access-error-connect"></button></div>';
     for (const key of ['accessGate', 'accessGateChoice', 'accessGateContinue', 'accessGateConnect', 'accessGateErrorConnect'] as const) expect(checkSelectors(html).present).toContain(key);
     expect(checkSelectors('<div class="workspace-access-modal"></div>').missing).toEqual(expect.arrayContaining(['accessGateConnect', 'accessGateErrorConnect', 'accessGateChoice']));
+  });
+
+  test('failure observability: a failing step calls onFailure (pages still open) before it is recorded; passing steps do not', async () => {
+    const session = new Session(generateCanaries(), []);
+    const seen: string[] = [];
+    session.onFailure = async (id) => { seen.push(`${id}:${session.results.get(id) ?? 'unrecorded'}`); };
+    await session.step('M1.1', async () => 'ok');
+    await session.step('M1.2', async () => { throw new Error('boom'); });
+    expect(seen).toEqual(['M1.2:unrecorded']);
+    expect(session.results.get('M1.2')).toBe('fail');
   });
 
   test('a step is blocked unless every prerequisite passed', () => {

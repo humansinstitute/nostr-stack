@@ -12,6 +12,8 @@ export class Session {
   readonly results = new Map<string, StepStatus>();
   readonly rows: StepResult[] = [];
   readonly secretsInMemory: string[] = [];
+  /** Called before a failing step is recorded (visible-state capture while the pages are still open). */
+  onFailure: ((id: string) => Promise<void>) | null = null;
 
   constructor(readonly canaries: Canaries, readonly missing: readonly UiKey[]) {}
 
@@ -39,9 +41,26 @@ export class Session {
     try {
       record('pass', (await body()) ?? '');
     } catch (error) {
+      if (this.onFailure) await this.onFailure(id).catch(() => {});
       record('fail', (error as Error).message);
     }
   }
+}
+
+/** Visible problem text only (alerts, error bars, composer statuses, open dialog headings); hidden sections never count. Full strings: callers scrub before truncating. */
+export async function visibleProblems(profile: Profile): Promise<string[]> {
+  return profile.page.evaluate(() => {
+    const shown = (e: Element) => { const r = (e as HTMLElement).getBoundingClientRect(); const cs = getComputedStyle(e); return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden'; };
+    const selectors = ['[role="alert"]', '.error-bar-message', '.error-text', '.auth-error', '.thread-composer-status', '[role="dialog"] h2', '.modal h2'];
+    const seen = new Set<string>();
+    for (const el of document.querySelectorAll(selectors.join(','))) {
+      if (!shown(el)) continue;
+      const text = (el as HTMLElement).innerText.replace(/\s+/g, ' ').trim();
+      if (text) seen.add(text);
+      if (seen.size >= 12) break;
+    }
+    return [...seen];
+  });
 }
 
 export const $ = (profile: Profile, key: UiKey) => profile.page.locator(UI[key].selector);

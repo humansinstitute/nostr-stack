@@ -23,7 +23,7 @@ import { STEPS, UI, blockedSteps, checkSelectors, forcedRollProblems, postRevoca
 import { fingerprintDrift, guardRun, latestEgressProbeProblem, loadedSourceProblem, milestoneGateProblems, newestSourceMtime, observeFingerprint, parseGateManifest, type Component, type Fingerprint, type GateManifest, type Milestone } from './gates';
 import { SIGNER_KIND, dumpProfileLocal, keyMaterialFindings, openProfile, pageSurface, safeScreenshot, scanProfileRequests, writeProfileEvidence, type Profile } from './browser';
 import { ownedContainerId, scanServerSide } from './server-scan';
-import { $, STATUS_TEXT, Session, goDocs, goTasks, passAccessGate, expectDocBody, expectTaskBody, createEncryptedWorkspace, rotateKey, sendThreadMention, sendThreadReply, startThread, verifiedCountBy, assertNoLocalPlaintext, backToWorkspace, connect, editDocumentBody, editTaskDescription, expectRendered, expectStatus, invite, login, removeMember, openPanel, sendMessage, syncAndAwaitState, verifiedRecord, visible, waitUntil } from './ui';
+import { $, STATUS_TEXT, Session, visibleProblems, goDocs, goTasks, passAccessGate, expectDocBody, expectTaskBody, createEncryptedWorkspace, rotateKey, sendThreadMention, sendThreadReply, startThread, verifiedCountBy, assertNoLocalPlaintext, backToWorkspace, connect, editDocumentBody, editTaskDescription, expectRendered, expectStatus, invite, login, removeMember, openPanel, sendMessage, syncAndAwaitState, verifiedRecord, visible, waitUntil } from './ui';
 import { bootstrapIdentities, checkDurableIdentities, runSqlInRunPostgres } from './identities';
 import { towerQuery, apControl, apGet, apHasExecutable, apDailyLogs, apInspect, apSnapshot, emissionCounts, latestInstruction, threadDigestFromTower, windowAudits } from './ap';
 import { CONTROL_PATHS, heldSince, acceptInviteBody, activeSubscriptionProblems, nstackConnectBody, judgeEmissions, judgeThreadReadBinding, lockBody, parseInviteToken, restoreBody, tokenFromInviteLink, tokenMismatches } from './bot';
@@ -173,6 +173,7 @@ async function milestone1(runId: string, flags: Map<string, string>) {
   await spawnEncIso(['snapshot', runId, 'workflow-pre']);
 
   const profiles: Profile[] = [];
+  session.onFailure = (id) => captureFailure(session, profiles, evidence, id);
   const open = async (name: string, role: 'webA' | 'webB', identity: Identity) => {
     const profile = await openProfile({ name, origin: run.config.urls[role], identity, profileDir: join(run.dir, 'browsers', `workflow-${name}-${stamp()}`), towerOrigin, headed });
     profiles.push(profile);
@@ -521,6 +522,23 @@ async function openExactWorkspace(profile: Profile, connectUrl: string, workspac
   if (shown !== workspaceId) throw new Error(`encryption card shows workspace ${shown ?? 'none'}, expected ${workspaceId}`);
 }
 
+/** On a failing step: masked screenshot and canary-scrubbed visible problems for every open profile (appended to failures.json). */
+async function captureFailure(session: Session, profiles: readonly Profile[], evidence: string, id: string) {
+  const rows: { step: string; profile: string; at: string; screenshot: string | null; visible: string[] }[] = [];
+  for (const profile of profiles) {
+    if (profile.page.isClosed()) continue;
+    const file = `fail-${id}-${profile.name}.png`;
+    const shot = await safeScreenshot(profile.page, join(evidence, file)).then(() => file, () => null);
+    // Scrub the full string first (a truncated secret prefix could not be matched), then truncate.
+    const visible = (await visibleProblems(profile).catch(() => [] as string[])).map((text) => session.scrub(text).slice(0, 240));
+    rows.push({ step: id, profile: profile.name, at: new Date().toISOString(), screenshot: shot, visible });
+  }
+  const path = join(evidence, 'failures.json');
+  const prior = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) as unknown[] : [];
+  writeFileSync(path, JSON.stringify([...prior, ...rows], null, 2) + '\n');
+  for (const row of rows) if (row.visible.length) console.log(`[workflow] visible on ${row.profile} at ${id} failure: ${row.visible.join(' | ')}`);
+}
+
 /** The run Postgres clock (Tower row timestamps come from it, never from the host clock). */
 async function towerClock(run: { config: RunConfig; state: RunResources }): Promise<string> {
   const value = (await towerQuery(run, 'SELECT clock_timestamp()', {}))[0]?.[0];
@@ -580,6 +598,7 @@ async function milestone2(runId: string, flags: Map<string, string>) {
   const scrub = (text: string) => session.scrub(text);
   const connectUrl = flags.get('connect-url') === 'origin' ? null : run.config.urls.tower;
   const profiles: Profile[] = [];
+  session.onFailure = (id) => captureFailure(session, profiles, evidence, id);
   let workspaceId = '';
   let threadReady = false;
   const evidenceRows: Record<string, unknown> = {};
@@ -897,6 +916,7 @@ async function failures(runId: string, flags: Map<string, string>) {
   const connectUrl = flags.get('connect-url') === 'origin' ? null : run.config.urls.tower;
   const headed = flags.has('headed');
   const profiles: Profile[] = [];
+  session.onFailure = (id) => captureFailure(session, profiles, evidence, id);
   const injections: Record<string, unknown> = {};
   const dirA = join(run.dir, 'browsers', `workflow-f-A-${stamp()}`);
   const open = async (name: string, role: 'webA' | 'webB', identity: Identity, profileDir: string) => {
