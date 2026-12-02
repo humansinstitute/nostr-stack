@@ -778,9 +778,10 @@ describe.skipIf(!url)('resource_view_state compatibility gate (typed API over Ap
       const native = await mutate(ctx(win, 'alice'), 'resource_view_states', current.id, { client_mutation_id: randomUUID(), expected_row_version: current.row_version, data: { viewed_activity_version: '1' } }, 'update');
       expect(native.conflict).not.toBe(true);
       const updated = await put(win, 'alice', 'task', t.id, { expected_inbox_version: 1, unread: true });
-      expect(updated.body.state).toMatchObject({ inbox_version: 2, viewed_activity_version: 1, inbox_dismissed: false, inbox_unread: true });
+      const nextVersion=outcomes.find(r=>r.status===200)!.body.state.inbox_unread?1:2; // repeating mark-unread is a no-op when it won the race
+      expect(updated.body.state).toMatchObject({ inbox_version: nextVersion, viewed_activity_version: 1, inbox_dismissed: false, inbox_unread: true });
       const bulk = await http(`${base(win)}/resource-view-states/mark-viewed`, 'POST', { resources: [{ resource_type:'task', resource_id:t.id }] }, 'alice');
-      expect(bulk.body.states[0]).toMatchObject({ inbox_version:3, inbox_unread:false, viewed_activity_version:1 });
+      expect(bulk.body.states[0]).toMatchObject({ inbox_version:nextVersion+1, inbox_unread:false, viewed_activity_version:1 });
     });
     for (const mode of ['typed', 'generic']) test(`${mode} file uses existing revisions, ACL, restore and resurfacing`, async () => {
       const ws = mode === 'typed' ? home : win;

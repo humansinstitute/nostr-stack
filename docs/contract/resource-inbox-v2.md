@@ -119,3 +119,40 @@ Prefer rolling forward with the additive columns and the same authority. An
 emergency database restore requires explicit approval, a consistent pre-change
 backup and an accounting of writes since the backup; never deactivate authority,
 drop columns, delete inbox rows or copy into the typed table as an ad hoc rollback.
+
+## Unified hydration examples
+
+The read-profile header applies to **App Data v5 only**. Both typed and activated
+workspaces use the same authenticated v4 projection for UI hydration, with no
+profile header and no direct partition read required:
+
+```http
+GET /api/v4/flightdeck-pg/workspaces/{workspace}/resource-view-states?resource_type=file
+PUT /api/v4/flightdeck-pg/workspaces/{workspace}/resource-view-states/file/{file}/inbox
+```
+
+An illustrative state (UUIDs omitted here) has this shape:
+
+```json
+{"resource_type":"file","resource_id":"<canonical-file-uuid>","scope_id":"<scope-uuid>","channel_id":"<channel-uuid>","activity_version":4,"viewed_activity_version":2,"attention_activity_version":4,"attention_unread":true,"inbox_version":1,"inbox_dismissed_activity_version":2,"inbox_unread_activity_version":null,"inbox_dismissed":false,"inbox_unread":true,"row_version":2}
+```
+
+The PUT body `{"expected_inbox_version":1,"unread":true}` restores and marks
+unread. `{"expected_inbox_version":1,"dismissed_activity_version":null}` only
+restores. Omission preserves dismissal; null clears it. A stale token returns
+`409 inbox_version_conflict` with the current `state`; an ahead activity version
+returns `409 activity_version_ahead`. The response and viewer-only
+`flightdeck_pg.resource_view_state.updated` event carry the same projection.
+Clients require an actual served state before offering a control; they must not
+synthesize local file authority when a workspace has no file partition yet.
+
+A profile2 capability response includes:
+
+```json
+{"manifest_version":"2","manifest_sha256":"a1372dc90a9ed00d504ca2f10c523891851beab08f3e412bf9bdfad08464c2bf","storage_manifest_version":"2","storage_manifest_sha256":"a1372dc90a9ed00d504ca2f10c523891851beab08f3e412bf9bdfad08464c2bf","read_profile":{"version":"2","verified":true,"selection":"x-nstack-app-data-manifest-version"}}
+```
+
+Without the header, `manifest_version` is `"1"`, `manifest_sha256` is the exact
+approved v1 digest, and the storage identity still reports version2. These are
+protocol examples; they do not establish that any live workspace was upgraded.
+The earlier experimental file-in-legacy-table declaration/digest is superseded.
