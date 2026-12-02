@@ -31,6 +31,12 @@ which fails on unpatched upstream.
 The resulting image is the upstream layer set plus one layer replacing `/usr/bin/weed`, built
 with upstream's flags. The build runs the patched and upstream `TestSetResponseHeaders*` tests.
 
+Package compilation is serialized (`GOFLAGS=-p=1`, `GOMAXPROCS=2`) to avoid
+spawning compilers for every reported host CPU. This bounds concurrency, not total
+memory or disk. `GOMEMLIMIT=768MiB` is a per-process soft GC target, not a hard
+memory cap; allow additional resources beyond the running services. Cold
+source and module downloads can take many minutes.
+
 ## Build, verify, save, load
 
 ```sh

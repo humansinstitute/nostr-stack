@@ -23,6 +23,9 @@ RUN apk add --no-cache patch \
  && for p in /patches/*.patch; do patch -p1 --forward < "$p" || exit 1; done
 # Module versions come only from the upstream go.sum (-mod=readonly); nothing is upgraded.
 RUN go mod download
+# Serialize package compilation independently of reported host CPUs. GOMEMLIMIT
+# is a per-process soft GC target, not a substitute for builder/container limits.
+ENV GOFLAGS="-mod=readonly -p=1" GOMAXPROCS=2 GOMEMLIMIT=768MiB
 # The patched response-header behaviour and upstream's own response-header tests gate the build.
 RUN go test -count=1 -run 'TestSetResponseHeaders' ./weed/s3api/
 ARG TARGETOS TARGETARCH

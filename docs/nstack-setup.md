@@ -19,6 +19,11 @@ Docker disk space. SeaweedFS has a 2 GiB memory limit and a two-CPU limit; the G
 source build needs additional memory and disk. A small Docker allocation may fail
 or take much longer. Registry/network errors are reported; retry the same name.
 
+Cold source/module downloads can take many minutes. Storage compilation runs one
+package at a time to reduce peak memory. Read the
+[Docker version caveat](nstack-launcher.md#cold-builds-and-retry-safety)
+before experimenting on a shared Docker host.
+
 Open the local URL printed by setup (normally <http://127.0.0.1:3101/ui>).
 Recovery reports the actual URL and private `nstack-my-installation-setup.txt` file,
 which contains the unused one-time code. Keep the extracted folder in place.

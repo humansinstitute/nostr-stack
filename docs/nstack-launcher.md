@@ -119,6 +119,15 @@ disk beyond the running services (SeaweedFS alone is limited to 2 GiB/two CPUs).
 Go and build tools run inside Docker. Network, registry and resource failures are
 reported as failures; retry setup with the same project name after fixing them.
 
+Storage package compilation is serialized to reduce peak build memory. Allow
+many minutes for cold source/module downloads as well as compilation.
+During preview validation, Docker Desktop 4.48.0 / Engine 28.5.1 crashed in its
+embedded BuildKit build-history handler. This was a daemon software panic;
+the exact client trigger was not established. Validation continued with an
+isolated standalone builder. The launcher uses the normal Docker build path;
+this release does not repair Docker or establish that another version is immune.
+If Docker itself stops, recover Docker before retrying the same installation name.
+
 Existing MinIO installations retain their provider and volume layout; this release
 does not migrate their data. Fresh SeaweedFS acceptance does not establish legacy
 MinIO upgrade acceptance. Keep old archives and protected backups. Do not force a
