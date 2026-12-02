@@ -3193,6 +3193,10 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/record-sync/repair',async c=>{
   const result=await requireFlightDeckPgContext(c,auth.userNpub);if('response' in result)return result.response;
   try{let body:any;try{body=await c.req.json();}catch{throw new RecordSyncError(400,'invalid_body');}
     if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).some(key=>key!=='records'))throw new RecordSyncError(400,'invalid_body');
+    // E1: repair items carry only family/id/version; anything else could be stray client text.
+    if(Array.isArray(body.records)&&await isE1EncryptedWorkspace(result.context.workspace.id)
+      &&body.records.some((item:any)=>!item||typeof item!=='object'||Array.isArray(item)||Object.keys(item).some(key=>!['family','id','version'].includes(key))))
+      throw new RecordSyncError(400,'invalid_repair_request');
     return c.json(await repairRecords({workspaceId:result.context.workspace.id,actorId:result.context.actor.id,
       appNpub:result.context.workspace.app_npub,records:body.records}));}
   catch(error){return recordSyncErrorResponse(c,error,1);}
@@ -3254,6 +3258,9 @@ for (const operation of ['register', 'read', 'ack', 'retire'] as const) {
     if (c.req.query('protocol_version') !== '2') return c.json({ error: 'unsupported_protocol_version' }, 400);
     const input = { workspaceId: result.context.workspace.id, actorId: result.context.actor.id, clientId: c.req.param('clientId')! };
     try {
+      // E1: register and retire are bodyless metadata operations; refuse any request body.
+      if ((operation === 'register' || operation === 'retire') && (await c.req.text()).length
+        && await isE1EncryptedWorkspace(result.context.workspace.id)) throw new RecordSyncError(400, 'invalid_body');
       if (operation === 'retire') return c.json(await retireRecordClient(input));
       if (operation === 'read') return c.json(await readRecordCheckpoint(input));
       if (operation === 'register') return c.json(await registerRecordClient(input));

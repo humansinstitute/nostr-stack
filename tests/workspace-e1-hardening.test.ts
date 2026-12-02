@@ -956,3 +956,158 @@ describe('ENC-03 N4 follow-up (reviewer 8bf)', () => {
     expect(await stored(bobProof.proof.id)).toBe(0);
   });
 });
+
+describe('ENC-03 record-sync checkpoint metadata on encrypted workspaces', () => {
+  const rawPost = async (path: string, user: TestUser, raw: string) => {
+    const res = await app.request(`${BASE_URL}${path}`, {
+      method: 'POST', headers: { Authorization: authHeader(path, 'POST', user.secret, raw), 'Content-Type': 'application/json' }, body: raw,
+    });
+    const text = await res.text();
+    let json: any = null; try { json = JSON.parse(text); } catch { /* */ }
+    return { status: res.status, json, text };
+  };
+
+  test('register, pull, ack, read, repair, adoption start and retire work over HTTP without plaintext; cleartext and extras refused', async () => {
+    const alice = makeUser(); const bob = makeUser();
+    const ws = await createEncrypted(alice);
+    const bobActorId = await addMember(ws, alice, bob, 'human');
+    const marker = `RECSYNC_PLAINTEXT_${randomUUID()}`;
+    const w = await sealWrite({ ws, family: 'message', author: alice, text: marker });
+    expect((await postMessage(ws, alice, w)).status).toBe(201);
+    const rs = `${P}/workspaces/${ws.workspaceId}/record-sync`;
+    const clientId = randomUUID();
+
+    // register: bodyless; any body is refused on E1
+    expect((await rawPost(`${rs}/clients/${clientId}?protocol_version=2`, bob, '{"note":"Falcon"}')).status).toBe(400);
+    const reg = await api(`${rs}/clients/${clientId}?protocol_version=2`, 'POST', bob);
+    expect(reg.status).toBe(200);
+    expect(reg.json.client_id).toBe(clientId);
+
+    // pull: the encrypted message is materialised without its plaintext
+    let cursor = reg.json.initial_cursor as string;
+    let pages = '';
+    let page: any;
+    for (let i = 0; i < 20; i += 1) {
+      page = await api(`${rs}?protocol_version=2&client_id=${clientId}&cursor=${cursor}`, 'GET', bob);
+      expect(page.status).toBe(200);
+      pages += page.text;
+      cursor = page.json.next_cursor;
+      if (!page.json.has_more) break;
+    }
+    expect(pages).toContain(w.recordUuid);
+    expect(pages).not.toContain(marker);
+
+    // ack: exact keys only
+    expect((await api(`${rs}/clients/${clientId}/ack?protocol_version=2`, 'POST', bob, { cursor, expected_revision: page.json.checkpoint_revision, note: 'Falcon' })).status).toBe(400);
+    const ack = await api(`${rs}/clients/${clientId}/ack?protocol_version=2`, 'POST', bob, { cursor, expected_revision: page.json.checkpoint_revision });
+    expect(ack.status).toBe(200);
+    const read = await api(`${rs}/clients/${clientId}?protocol_version=2`, 'GET', bob);
+    expect(read.json.checkpoint_cursor).toBe(cursor);
+
+    // repair: family enum (own keys only) and family/id/version items only on E1
+    const repair = await api(`${rs}/repair`, 'POST', bob, { records: [{ family: 'message', id: w.recordUuid }] });
+    expect(repair.status).toBe(200);
+    expect(repair.text).toContain(w.recordUuid);
+    expect(repair.text).not.toContain(marker);
+    expect((await api(`${rs}/repair`, 'POST', bob, { records: [{ family: 'message', id: w.recordUuid, note: 'Falcon' }] })).status).toBe(400);
+    expect((await api(`${rs}/repair`, 'POST', bob, { records: [{ family: 'toString', id: w.recordUuid }] })).status).toBe(400);
+    expect((await api(`${rs}/repair`, 'POST', bob, { records: [{ family: 'Project Falcon', id: w.recordUuid }] })).status).toBe(400);
+
+    // adoption: start shape reaches the handler; extra keys refused
+    const manifest = await api(`${rs}/repair-manifest?limit=1`, 'GET', bob);
+    expect(manifest.status).toBe(200);
+    const adoptPath = `${rs}/clients/${clientId}/adoption?protocol_version=2`;
+    expect((await api(adoptPath, 'POST', bob, { request_id: randomUUID(), manifest_cursor: manifest.json.next_cursor, expected_checkpoint_revision: ack.json.checkpoint_revision, note: 'Falcon' })).status).toBe(400);
+    const started = await api(adoptPath, 'POST', bob, { request_id: randomUUID(), manifest_cursor: manifest.json.next_cursor, expected_checkpoint_revision: ack.json.checkpoint_revision });
+    expect(started.status).toBe(200);
+    expect(started.text).not.toContain(marker);
+
+    // Only the exact routes are open
+    expect((await api(`${rs}/clients/${clientId}/ack/extra?protocol_version=2`, 'POST', bob, {})).status).toBe(409);
+    expect((await api(`${rs}/clients/${clientId}/rename?protocol_version=2`, 'POST', bob, { name: 'Falcon' })).status).toBe(409);
+    expect((await api(`${rs}/clients`, 'POST', bob, {})).status).toBe(409);
+
+    // retire: bodyless; a DELETE carrying any body is refused and the client survives
+    const delPath = `${rs}/clients/${clientId}?protocol_version=2`;
+    const delWithBody = await app.request(`${BASE_URL}${delPath}`, {
+      method: 'DELETE', headers: { Authorization: authHeader(delPath, 'DELETE', bob.secret), 'Content-Type': 'application/json' }, body: '{"note":"Falcon"}',
+    });
+    expect(delWithBody.status).toBe(400);
+    expect((await api(delPath, 'GET', bob)).status).toBe(200);
+    expect((await api(delPath, 'DELETE', bob)).json.retired).toBe(true);
+
+    // nothing client-supplied reached the database
+    const dump = (await sql<{ s: string }[]>`
+      SELECT row_to_json(t)::text AS s FROM flightdeck_pg_record_clients t WHERE workspace_id = ${ws.workspaceId}
+      UNION ALL SELECT row_to_json(t)::text FROM flightdeck_pg_record_adoptions t WHERE workspace_id = ${ws.workspaceId}
+    `).map((r) => r.s).join('\n');
+    expect(dump).not.toContain('Falcon');
+    expect(dump).not.toContain(marker);
+
+    // revocation: a removed member cannot register
+    const preview = await api(`${P}/workspaces/${ws.workspaceId}/members/${bobActorId}/removal-preview`, 'POST', alice, {});
+    expect((await api(`${P}/workspaces/${ws.workspaceId}/members/${bobActorId}/remove`, 'POST', alice, { confirmation_token: preview.json.preview.confirmation_token, confirm_npub: bob.npub })).status).toBe(200);
+    expect((await api(`${rs}/clients/${randomUUID()}?protocol_version=2`, 'POST', bob)).status).toBe(403);
+  });
+
+  test('typed record-sync metadata: own-key family enum on reads, primitive and coerced values refused (Neon F1/F2)', async () => {
+    const alice = makeUser(); const bob = makeUser();
+    const ws = await createEncrypted(alice);
+    await addMember(ws, alice, bob, 'human');
+    const w = await sealWrite({ ws, family: 'message', author: alice, text: 'typed metadata' });
+    expect((await postMessage(ws, alice, w)).status).toBe(201);
+    const rs = `${P}/workspaces/${ws.workspaceId}/record-sync`;
+
+    // F1: inherited names are not families on the manifest/priority reads, and nothing is stored
+    for (const family of ['toString', 'constructor', '__proto__', 'hasOwnProperty']) {
+      expect([family, (await api(`${rs}/repair-manifest?family=${family}`, 'GET', bob)).status]).toEqual([family, 400]);
+      expect([family, (await api(`${rs}/priority?family=${family}`, 'GET', bob)).status]).toEqual([family, 400]);
+    }
+    const aux = (await sql`SELECT state::text AS s FROM flightdeck_pg_record_aux_cursors WHERE workspace_id = ${ws.workspaceId}`).map((r: any) => r.s).join('\n');
+    expect(aux).not.toMatch(/toString|constructor|hasOwnProperty/);
+    expect((await api(`${rs}/repair-manifest?family=message`, 'GET', bob)).status).toBe(200);
+    expect((await api(`${rs}/priority?family=message`, 'GET', bob)).status).toBe(200);
+
+    // F2: primitive adoption bodies are 400, never 500
+    const clientId = randomUUID();
+    const reg = await api(`${rs}/clients/${clientId}?protocol_version=2`, 'POST', bob);
+    expect(reg.status).toBe(200);
+    const adoptPath = `${rs}/clients/${clientId}/adoption?protocol_version=2`;
+    for (const raw of ['null', '"Falcon"', '123', 'true', '[]']) {
+      const r = await rawPost(adoptPath, bob, raw);
+      expect([raw, r.status]).toEqual([raw, 400]);
+    }
+    // F2: arrays and numbers are not coerced into UUIDs or decimals
+    const manifest = await api(`${rs}/repair-manifest?limit=1`, 'GET', bob);
+    const start = { request_id: randomUUID(), manifest_cursor: manifest.json.next_cursor, expected_checkpoint_revision: reg.json.checkpoint_revision };
+    expect((await api(adoptPath, 'POST', bob, { ...start, request_id: [start.request_id] })).status).toBe(400);
+    expect((await api(adoptPath, 'POST', bob, { ...start, manifest_cursor: [start.manifest_cursor] })).status).toBe(400);
+    expect((await api(adoptPath, 'POST', bob, { ...start, expected_checkpoint_revision: 0 })).status).toBe(400);
+    expect((await api(adoptPath, 'POST', bob, { cursor: [randomUUID()], inventory: [] })).status).toBe(400);
+    expect((await api(adoptPath, 'POST', bob, { cursor: randomUUID(), inventory: [{ family: ['message'], id: w.recordUuid, state: 'active', version: '1' }] })).status).toBe(400);
+    expect((await api(adoptPath, 'POST', bob, { cursor: randomUUID(), inventory: [{ family: 'message', id: w.recordUuid, state: 'active', version: 1 }] })).status).toBe(400);
+    expect((await api(adoptPath, 'POST', bob, { cursor: randomUUID(), repaired: [{ family: 'message', id: w.recordUuid, state: 'active', version: ['1'] }] })).status).toBe(400);
+    for (const version of [1, ['1']]) {
+      expect((await api(`${rs}/repair`, 'POST', bob, { records: [{ family: 'message', id: w.recordUuid, version }] })).status).toBe(400);
+    }
+    expect((await api(`${rs}/repair`, 'POST', bob, { records: [{ family: ['message'], id: w.recordUuid }] })).status).toBe(400);
+    // valid typed values still work
+    expect((await api(`${rs}/repair`, 'POST', bob, { records: [{ family: 'message', id: w.recordUuid, version: '1' }] })).status).toBe(200);
+    expect((await api(adoptPath, 'POST', bob, start)).status).toBe(200);
+  });
+
+  test('standard workspaces keep record-sync behaviour (bodies ignored, repair item extras tolerated)', async () => {
+    const owner = makeUser();
+    const std = await setupFlightDeckPgDevWorkspace({ towerServiceNpub: makeUser().npub, creatorNpub: owner.npub, workspaceName: 'Std record-sync', smokeScopeName: 'General', smokeChannelName: 'general' }, sql);
+    const rs = `${P}/workspaces/${std.workspace_id}/record-sync`;
+    const clientId = randomUUID();
+    expect((await rawPost(`${rs}/clients/${clientId}?protocol_version=2`, owner, '{"ignored":true}')).status).toBe(200);
+    expect((await api(`${rs}/repair`, 'POST', owner, { records: [{ family: 'channel', id: std.smoke.channel_id, hint: 'kept' }] })).status).toBe(200);
+    expect((await api(`${rs}/repair`, 'POST', owner, { records: [{ family: 'constructor', id: std.smoke.channel_id }] })).status).toBe(400);
+    // standard typed reads and adoption shapes are unaffected
+    expect((await api(`${rs}/repair-manifest?family=channel`, 'GET', owner)).status).toBe(200);
+    expect((await api(`${rs}/priority?family=channel`, 'GET', owner)).status).toBe(200);
+    expect((await api(`${rs}/repair-manifest?family=toString`, 'GET', owner)).status).toBe(400);
+    expect((await rawPost(`${rs}/clients/${clientId}/adoption?protocol_version=2`, owner, 'null')).status).toBe(400);
+  });
+});

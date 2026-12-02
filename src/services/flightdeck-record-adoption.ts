@@ -127,30 +127,34 @@ function repairResponse(row:any,state:AdoptionState,cursor:string) {
     repair_route:'/api/v4/flightdeck-pg/workspaces/{workspaceId}/record-sync/repair'};
 }
 
+// Regexes coerce non-strings (['<uuid>'] or 1 would pass), so type first.
+const isUuidString = (value: unknown): value is string => typeof value === 'string' && uuid.test(value);
+const isDecimalString = (value: unknown): value is string => typeof value === 'string' && decimal.test(value);
+
 function validateStart(body: any): asserts body is StartBody {
   if (!body || typeof body!=='object' || Array.isArray(body) || Object.keys(body).sort().join(',')!=='expected_checkpoint_revision,manifest_cursor,request_id'
-    || !uuid.test(body.request_id) || !uuid.test(body.manifest_cursor) || !decimal.test(body.expected_checkpoint_revision)) {
+    || !isUuidString(body.request_id) || !isUuidString(body.manifest_cursor) || !isDecimalString(body.expected_checkpoint_revision)) {
     throw new RecordSyncError(400,'invalid_adoption_request');
   }
 }
 
 function validateCursorBody(body:any): asserts body is InventoryBody|RepairBody {
-  if (!body || typeof body!=='object' || Array.isArray(body) || !uuid.test(body.cursor)) throw new RecordSyncError(400,'invalid_adoption_request');
+  if (!body || typeof body!=='object' || Array.isArray(body) || !isUuidString(body.cursor)) throw new RecordSyncError(400,'invalid_adoption_request');
   const keys=Object.keys(body).sort().join(',');
   if (keys!=='cursor,inventory' && keys!=='cursor,repaired') throw new RecordSyncError(400,'invalid_adoption_request');
   const rows = 'inventory' in body ? body.inventory : body.repaired;
   if (!Array.isArray(rows) || rows.length>RECORD_MAX_ROWS) throw new RecordSyncError(400,'invalid_adoption_request');
   for (const item of rows) {
-    if (!item || typeof item!=='object' || Array.isArray(item) || !(item.family in recordFamilies)
+    if (!item || typeof item!=='object' || Array.isArray(item) || typeof item.family!=='string' || !Object.hasOwn(recordFamilies, item.family)
       || typeof item.id!=='string' || !item.id || item.id.length>512) throw new RecordSyncError(400,'invalid_adoption_request');
     if ('inventory' in body) {
       const keys=Object.keys(item).sort().join(',');
       if (!['family,id,state','family,id,state,version'].includes(keys) || !['active','deleted','missing'].includes(item.state)
-        || (item.state==='missing' ? item.version!==undefined : !decimal.test(item.version))) {
+        || (item.state==='missing' ? item.version!==undefined : !isDecimalString(item.version))) {
         throw new RecordSyncError(400,'invalid_adoption_request');
       }
     } else if (Object.keys(item).sort().join(',')!=='family,id,state,version'
-      || !['active','deleted'].includes(item.state) || !decimal.test(item.version)) throw new RecordSyncError(400,'invalid_adoption_request');
+      || !['active','deleted'].includes(item.state) || !isDecimalString(item.version)) throw new RecordSyncError(400,'invalid_adoption_request');
   }
 }
 
@@ -253,8 +257,9 @@ async function settleRepairs(input:AdoptionInput,viewer:any,capturedHead:string,
 
 export async function adoptRecordCache(input:AdoptionInput,body:RecordAdoptionBody,db:Db=getDb()):Promise<any>{
   validateRecordClientId(input.clientId);
+  if(!body||typeof body!=='object'||Array.isArray(body))throw new RecordSyncError(400,'invalid_adoption_request');
   if(Buffer.byteLength(JSON.stringify(body))>RECORD_MAX_BYTES)throw new RecordSyncError(413,'adoption_request_too_large');
-  const isStart='request_id' in (body as any);
+  const isStart=Object.hasOwn(body,'request_id');
   if(isStart)validateStart(body);else validateCursorBody(body);
   return db.begin(async transaction=>{
     const sql=transaction as unknown as Db;const {viewer,clock}=await authority(input,sql);

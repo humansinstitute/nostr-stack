@@ -43,6 +43,12 @@ const FLIGHT_DECK_PG_E1_WRITE_ALLOWLIST: ReadonlyArray<readonly [string, RegExp]
   ['PUT', new RegExp(`^/channels/${ID}/grants/${ID}/${ID}$`)],
   ['PUT', new RegExp(`^/scopes/${ID}/grants$`)],
   ['POST', new RegExp(`^/agents/${ID}/rotate-identity$`)],
+  // Record-sync checkpoint metadata (handlers: UUID client/cursor, decimal revisions, family enum;
+  // nothing client-supplied is stored verbatim). Exact routes only.
+  ['POST', new RegExp(`^/record-sync/clients/${ID}$`)],
+  ['DELETE', new RegExp(`^/record-sync/clients/${ID}$`)],
+  ['POST', new RegExp(`^/record-sync/clients/${ID}/(ack|adoption)$`)],
+  ['POST', /^\/record-sync\/repair$/],
   // Read markers (versions only)
   ['PUT', new RegExp(`^/resource-view-states/${ID}/${ID}(/inbox)?$`)],
   ['POST', /^\/resource-view-states\/mark-viewed$/],

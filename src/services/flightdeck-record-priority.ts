@@ -58,7 +58,8 @@ function validateLimit(value?: number) {
 
 export function normalizePriorityFilters(input: Partial<PriorityFilters>): PriorityFilters {
   const families = [...new Set(input.families ?? [])].sort();
-  if (families.some(family => !(family in recordFamilies))) throw new RecordSyncError(400, 'invalid_family');
+  // Own keys of the exact enum only: inherited names (toString, constructor) are not families.
+  if (families.some(family => typeof family !== 'string' || !Object.hasOwn(recordFamilies, family))) throw new RecordSyncError(400, 'invalid_family');
   for (const value of [input.scopeId, input.channelId, input.threadId, input.taskId, input.documentId]) {
     if (value !== undefined && !uuid.test(value)) throw new RecordSyncError(400, 'invalid_context');
   }
@@ -241,7 +242,7 @@ export async function readContextClosure(input:ViewerInput&{resourceType:'channe
 
 export async function repairRecords(input:ViewerInput&{records:{family:string;id:string;version?:string}[]},db:Db=getDb()):Promise<FlightDeckRecordRepairPage>{
   if(!Array.isArray(input.records)||input.records.length<1||input.records.length>RECORD_MAX_ROWS)throw new RecordSyncError(400,'invalid_repair_request');
-  for(const item of input.records)if(!item||!(item.family in recordFamilies)||typeof item.id!=='string'||!item.id||item.id.length>512||(item.version!==undefined&&!version.test(item.version)))throw new RecordSyncError(400,'invalid_repair_request');
+  for(const item of input.records)if(!item||typeof item!=='object'||Array.isArray(item)||typeof item.family!=='string'||!Object.hasOwn(recordFamilies,item.family)||typeof item.id!=='string'||!item.id||item.id.length>512||(item.version!==undefined&&(typeof item.version!=='string'||!version.test(item.version))))throw new RecordSyncError(400,'invalid_repair_request');
   return db.begin('isolation level repeatable read',async transaction=>{
     const sql=transaction as unknown as Db;const {viewer,clock}=await viewerAndClock(input,sql);const visible=recordVisibility(input.workspaceId,input.actorId,viewer,sql);
     const changes:FlightDeckRecordChange[]=[];const unresolved:{family:string;id:string;reason:'not_available'}[]=[];
