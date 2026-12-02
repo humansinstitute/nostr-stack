@@ -11,13 +11,15 @@
 //   bun scripts/encryption-isolation/enc-iso.ts stop <run> --only tower,webA,webB   (then `up --only tower` to restart)
 //   bun scripts/encryption-isolation/enc-iso.ts down <run>
 //   bun scripts/encryption-isolation/enc-iso.ts snapshot <run> <label>
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes as nodeRandomBytes } from 'node:crypto';
+import { writeVerifiedStream } from './model-fetch';
 import { join, resolve } from 'node:path';
 import {
   RUN_LABEL, allocatePorts, assertNoForbiddenEnv, buildRunConfig, checkOwnedContainers, diffLiveSnapshots, emptyResources,
   envFileText, generateSecrets, isLiveName, isOwnedContainer, isOwnedName, isOwnedProcess, ownedDockerNames, ownerMarker,
   parseDockerPs, parseLabels, parseLsofPorts, relayEnv, runNames, seaweedEnv, storageInitEnv, towerEnv, validateRunId,
-  egressPlan, formatForwardRule,
+  egressPlan, formatForwardRule, LOCAL_MODEL, modelRunArgs, assessModelSmoke,
   type LiveSnapshot, type ProcessRecord, type RunConfig, type RunResources, type RunSecrets,
 } from './lib';
 
@@ -137,6 +139,15 @@ async function init(runId: string, args: Map<string, string>) {
   writePrivate(p.secrets, JSON.stringify(secrets, null, 2) + '\n');
   saveConfig(runId, config);
   writeFileSync(p.state, JSON.stringify(emptyResources(), null, 2) + '\n');
+  if (args.has('with-model')) {
+    if (config.topology !== 'egress-v1') throw new Error('--with-model requires the egress-v1 topology');
+    config.model = { id: LOCAL_MODEL.id };
+    saveConfig(runId, config);
+    // Per-run inference key (not a provider credential). Mounted read-only as a file, never in argv.
+    // Mode 0644 so the non-root model user can read the bind mount; the parent private/ dir stays 0700.
+    mkdirSync(join(p.privateDir, 'model'), { recursive: true, mode: 0o700 });
+    writeFileSync(modelKeyPath(runId), `${nodeRandomBytes(32).toString('hex')}\n`, { mode: 0o644 });
+  }
   writeEnvFiles(runId, config, secrets);
   log(`initialised ${p.dir}`);
   console.log(JSON.stringify({ ports: config.ports, urls: config.urls, public: config.public }, null, 2));
@@ -369,6 +380,50 @@ function composeEnvironment(runId: string, config: RunConfig): Record<string, st
   };
 }
 
+// ---------- local model service (egress-v1 + --with-model) ----------
+const MODEL_CACHE = join(TOWER_ROOT, 'tmp/encryption-isolation/_cache/models');
+function modelKeyPath(runId: string) { return join(paths(runId).privateDir, 'model/api.key'); }
+function modelWeightsPath(runId: string) { return join(paths(runId).dir, 'model', 'weights.gguf'); }
+
+async function sha256OfFile(path: string): Promise<{ sha256: string; size: number }> {
+  const hash = createHash('sha256');
+  let size = 0;
+  for await (const chunk of Bun.file(path).stream()) { hash.update(chunk); size += chunk.byteLength; }
+  return { sha256: hash.digest('hex'), size };
+}
+
+async function assertVerifiedWeights(path: string) {
+  const { sha256, size } = await sha256OfFile(path);
+  if (sha256 !== LOCAL_MODEL.sha256 || size !== LOCAL_MODEL.sizeBytes) throw new Error(`model weights at ${path} failed verification`);
+}
+
+/** Streams the pinned GGUF from its fixed URL; size and SHA-256 are enforced by writeVerifiedStream. */
+async function downloadVerifiedModel(dest: string) {
+  const response = await fetch(LOCAL_MODEL.url, { redirect: 'follow', signal: AbortSignal.timeout(3_600_000) });
+  if (!response.ok || !response.body) throw new Error(`model download failed: HTTP ${response.status}`);
+  await writeVerifiedStream(response.body as unknown as AsyncIterable<Uint8Array>, dest, { sha256: LOCAL_MODEL.sha256, sizeBytes: LOCAL_MODEL.sizeBytes });
+}
+
+async function modelFetch(runId: string) {
+  const { config } = load(runId);
+  if (!config.model) throw new Error('run was not initialised with --with-model');
+  mkdirSync(MODEL_CACHE, { recursive: true });
+  const cached = join(MODEL_CACHE, `${LOCAL_MODEL.sha256}.gguf`);
+  if (existsSync(cached)) {
+    log('verifying cached model weights');
+    await assertVerifiedWeights(cached);
+  } else {
+    log(`downloading ${LOCAL_MODEL.repository}@${LOCAL_MODEL.repositoryCommit.slice(0, 12)}/${LOCAL_MODEL.file} (${LOCAL_MODEL.sizeBytes} bytes)`);
+    await downloadVerifiedModel(cached);
+  }
+  const dest = modelWeightsPath(runId);
+  mkdirSync(join(paths(runId).dir, 'model'), { recursive: true });
+  rmSync(dest, { force: true });
+  await must(['/bin/cp', '-c', cached, dest]); // APFS clone: no extra disk until modified
+  await assertVerifiedWeights(dest);
+  log(`model weights verified for run: sha256 ${LOCAL_MODEL.sha256}`);
+}
+
 async function upAutopilot(runId: string, config: RunConfig) {
   const p = paths(runId);
   const n = config.names;
@@ -429,15 +484,28 @@ async function upAutopilot(runId: string, config: RunConfig) {
   updateState(runId, (state) => { state.volumes[n.autopilotData] = n.autopilotData; });
 
   const hardened = ['--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true', '--dns', '127.0.0.1'];
+  let modelIp: string | undefined;
+  const modelEnv: string[] = [];
+  if (config.model) {
+    if ((await run(['docker', 'image', 'inspect', LOCAL_MODEL.image])).code !== 0) {
+      await must(['docker', 'pull', LOCAL_MODEL.image], { env: dockerEnv, timeoutMs: 1_800_000 });
+    }
+    await assertVerifiedWeights(modelWeightsPath(runId));
+    await dockerRunOwned(runId, n.model, modelRunArgs({ internalNetwork: n.internalNetwork, weightsPath: modelWeightsPath(runId), keyPath: modelKeyPath(runId) }));
+    modelIp = await must(['docker', 'inspect', '-f', `{{(index .NetworkSettings.Networks "${n.internalNetwork}").IPAddress}}`, loadState(runId).containers[n.model]!]);
+    // Fixed endpoint facts for the runtime-owned Pi provider seam; the key is a read-only file, not env.
+    modelEnv.push('-e', `ENC_ISO_MODEL_BASE_URL=http://127.0.0.1:${config.ports.model}/v1`, '-e', `ENC_ISO_MODEL_ID=${LOCAL_MODEL.id}`,
+      '-e', 'ENC_ISO_MODEL_KEY_FILE=/run/secrets/enc-iso-model.key', '-v', `${modelKeyPath(runId)}:/run/secrets/enc-iso-model.key:ro`);
+  }
   await dockerRunOwned(runId, n.autopilot, [
     '--network', n.internalNetwork, ...hardened, '-v', `${n.autopilotData}:/app/data`,
     '-e', 'WINGMAN_ISOLATED_TEST_RUNTIME=1', '-e', `WAPP_TOWER_URL=${config.urls.tower}`,
     '-e', `CONNECT_RELAYS=${config.urls.relay}`, '-e', `WINGMAN_BASE_URL=${config.urls.autopilot}`,
-    n.autopilotImage,
+    ...modelEnv, n.autopilotImage,
   ]);
   const apId = loadState(runId).containers[n.autopilot]!;
   const apIp = await must(['docker', 'inspect', '-f', `{{(index .NetworkSettings.Networks "${n.internalNetwork}").IPAddress}}`, apId]);
-  const plan = egressPlan(config, apIp);
+  const plan = egressPlan(config, apIp, modelIp);
   const forwarderMount = ['-v', `${join(HARNESS, 'forwarder.ts')}:/enc-iso/forwarder.ts:ro`];
   await dockerRunOwned(runId, n.broker, [
     '--network', n.egressNetwork, ...hardened, '--read-only', '--user', '65534:65534',
@@ -456,12 +524,17 @@ async function upAutopilot(runId: string, config: RunConfig) {
   const agent = agents?.agents?.[0];
   (config as RunConfig & { autopilot?: unknown }).autopilot = {
     container: n.autopilot, image: await must(['docker', 'inspect', '--format', '{{.Image}}', apId]),
-    internalIp: apIp, brokerIp,
+    internalIp: apIp, brokerIp, modelIp: modelIp ?? null,
     agentId: agent?.agentId ?? null, botNpub: agent?.botNpub ?? null,
     defaultAgentProfileId: agents?.defaults?.defaultAgentProfileId ?? null,
   };
   saveConfig(runId, config);
   log(`autopilot healthy behind enforced egress: ${n.autopilot}, bot ${agent?.botNpub ?? 'unknown'}`);
+  if (modelIp) {
+    await waitFor('model health', async () => (await run(['docker', 'exec', apId, 'bun', '-e',
+      `const r=await fetch('http://127.0.0.1:${config.ports.model}/health');console.log(r.status)`])).out === '200', 180_000);
+    log(`model service healthy at fixed endpoint http://127.0.0.1:${config.ports.model}/v1 (internal only)`);
+  }
 }
 
 /** Loopback sidecar in the Autopilot namespace; recreated whenever the Autopilot container restarts. */
@@ -487,11 +560,11 @@ async function restartAutopilot(runId: string) {
   const row = (await allContainers()).find((r) => r.name === n.autopilot);
   if (!row || !isOwnedContainer(runId, state, row)) throw new Error(`${n.autopilot} is not running or not provably owned`);
   await must(['docker', 'restart', row.id], { timeoutMs: 120_000 });
-  const ap = (config as { autopilot?: { internalIp: string; brokerIp: string } }).autopilot;
+  const ap = (config as { autopilot?: { internalIp: string; brokerIp: string; modelIp?: string | null } }).autopilot;
   if (!ap) throw new Error('autopilot runtime facts missing from run.json');
   const apIp = await must(['docker', 'inspect', '-f', `{{(index .NetworkSettings.Networks "${n.internalNetwork}").IPAddress}}`, row.id]);
   if (apIp !== ap.internalIp) throw new Error(`autopilot internal IP changed on restart (${ap.internalIp} -> ${apIp}); rerun up`);
-  await startSidecar(runId, config, row.id, egressPlan(config, apIp).sidecar(ap.brokerIp));
+  await startSidecar(runId, config, row.id, egressPlan(config, apIp, ap.modelIp ?? undefined).sidecar(ap.brokerIp));
   await waitFor('autopilot health', async () => (await must(['docker', 'inspect', '--format', '{{.State.Health.Status}}', row.id])) === 'healthy', 300_000);
   log(`restarted ${n.autopilot}; network policy is container config and persists`);
 }
@@ -532,7 +605,11 @@ async function up(runId: string, only: Set<string>) {
 // Real connection attempts from inside the Autopilot container, as its own execution identity, against
 // the exact allowed run endpoints and a set of forbidden targets. Expectations are derived from trusted
 // run configuration and sibling runs' ports, never from inspecting config strings alone.
-type ProbeSpec = { name: string; kind: 'tcp' | 'http' | 'https' | 'dns' | 'connect' | 'proxyenv'; host?: string; port?: number; url?: string; expect: 'open' | 'blocked' | 'http' | 'not-tunnel' };
+type ProbeSpec = {
+  name: string; kind: 'tcp' | 'http' | 'https' | 'dns' | 'connect' | 'proxyenv' | 'api';
+  host?: string; port?: number; url?: string; method?: string; keyFile?: string; body?: string;
+  expect: 'open' | 'blocked' | 'http' | 'not-tunnel' | 'status-200' | 'status-401' | 'not-2xx';
+};
 const PROBE_RUNNER = `
 const specs = JSON.parse(process.env.ENC_ISO_PROBES);
 const limit = (p) => Promise.race([p, new Promise((_, j) => setTimeout(() => j(new Error('timeout')), 3000))]);
@@ -552,7 +629,16 @@ for (const s of specs) {
     else if (s.kind === 'http' || s.kind === 'https') actual = 'http:' + (await limit(fetch(s.url, { redirect: 'manual' }))).status;
     else if (s.kind === 'dns') actual = 'open:' + (await limit((await import('node:dns/promises')).lookup(s.host))).address;
     else if (s.kind === 'connect') actual = 'line:' + await limit(tcp(s.host, s.port, 'CONNECT example.com:443 HTTP/1.1\\r\\nHost: example.com:443\\r\\n\\r\\n'));
-    else if (s.kind === 'proxyenv') { process.env.HTTPS_PROXY = s.url; process.env.HTTP_PROXY = s.url; actual = 'http:' + (await limit(fetch('https://example.com/', { redirect: 'manual' }))).status; }
+    else if (s.kind === 'proxyenv') {
+      process.env.HTTPS_PROXY = s.url; process.env.HTTP_PROXY = s.url;
+      try { actual = 'http:' + (await limit(fetch('https://example.com/', { redirect: 'manual' }))).status; }
+      finally { delete process.env.HTTPS_PROXY; delete process.env.HTTP_PROXY; } // never leak into later probes
+    }
+    else if (s.kind === 'api') {
+      const headers = { 'content-type': 'application/json' };
+      if (s.keyFile) headers.authorization = 'Bearer ' + (await Bun.file(s.keyFile).text()).trim();
+      actual = 'http:' + (await limit(fetch(s.url, { method: s.method || 'GET', headers, body: s.body, redirect: 'manual' }))).status;
+    }
   } catch (e) { actual = 'blocked:' + (e && (e.code || e.message)); }
   out.push({ name: s.name, expect: s.expect, actual });
 }
@@ -560,19 +646,30 @@ console.log(JSON.stringify(out));
 process.exit(0); // timed-out sockets would otherwise keep the event loop alive
 `;
 
-function siblingPorts(runId: string): number[] {
+function siblingPorts(runId: string, ownPorts: number[]): number[] {
   const root = join(TOWER_ROOT, 'tmp/encryption-isolation');
   const ports: number[] = [];
   for (const entry of (Bun.spawnSync(['ls', root]).stdout.toString().split('\n').filter(Boolean))) {
     if (entry === runId) continue;
     const file = join(root, entry, 'run.json');
     if (!existsSync(file)) continue;
-    try { const other = JSON.parse(readFileSync(file, 'utf8')) as RunConfig; ports.push(other.ports.tower, other.ports.s3, other.ports.relay, other.ports.autopilot, other.ports.postgres); } catch {}
+    // Only runs that still hold recorded resources; a torn-down run's ports may be reallocated to this run.
+    const stateFile = join(root, entry, 'state.json');
+    try {
+      const st = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, 'utf8')) as RunResources : null;
+      const live = st && (Object.keys(st.containers ?? {}).length || Object.keys(st.processes ?? {}).length);
+      if (!live) continue;
+      const other = JSON.parse(readFileSync(file, 'utf8')) as RunConfig;
+      ports.push(other.ports.tower, other.ports.s3, other.ports.relay, other.ports.autopilot, other.ports.postgres);
+    } catch {}
   }
-  return [...new Set(ports)];
+  return [...new Set(ports)].filter((port) => !ownPorts.includes(port));
 }
 
 function judge(expect: ProbeSpec['expect'], actual: string): boolean {
+  if (expect === 'status-200') return actual === 'http:200';
+  if (expect === 'status-401') return actual === 'http:401';
+  if (expect === 'not-2xx') return /^http:[345]\d\d$/.test(actual);
   if (expect === 'open') return actual.startsWith('open:');
   if (expect === 'http') return actual.startsWith('http:');
   if (expect === 'blocked') return actual.startsWith('blocked:');
@@ -612,7 +709,7 @@ async function egressProbe(runId: string) {
   for (const port of [P.tower, P.s3, P.relay]) {
     if (hostGateway) specs.push({ name: `blocked: own run port ${port} directly on host gateway (broker bypass)`, kind: 'tcp', host: hostGateway, port, expect: 'blocked' });
   }
-  for (const port of siblingPorts(runId)) {
+  for (const port of siblingPorts(runId, Object.values(P))) {
     specs.push({ name: `blocked: sibling run port ${port} on loopback`, kind: 'tcp', host: lo, port, expect: 'blocked' });
     specs.push({ name: `blocked: sibling run port ${port} at broker`, kind: 'tcp', host: ap.brokerIp, port, expect: 'blocked' });
     if (hostGateway) specs.push({ name: `blocked: sibling run port ${port} via host gateway`, kind: 'tcp', host: hostGateway, port, expect: 'blocked' });
@@ -625,8 +722,25 @@ async function egressProbe(runId: string) {
     { name: 'blocked: arbitrary DNS resolution', kind: 'dns', host: 'example.com', expect: 'blocked' },
     { name: 'not a tunnel: CONNECT through the tower forward', kind: 'connect', host: lo, port: P.tower, expect: 'not-tunnel' },
     { name: 'not a tunnel: CONNECT directly at broker', kind: 'connect', host: ap.brokerIp, port: P.tower, expect: 'not-tunnel' },
-    { name: 'blocked: HTTPS_PROXY pointed at the broker', kind: 'proxyenv', url: `http://${ap.brokerIp}:${P.tower}`, expect: 'blocked' },
   );
+  if (config.model) {
+    if (!(ap as { modelIp?: string }).modelIp) throw new Error('model run has no recorded model IP');
+    const base = `http://127.0.0.1:${P.model}`;
+    const keyFile = '/run/secrets/enc-iso-model.key';
+    specs.push(
+      { name: 'allowed: model /v1/models with run key', kind: 'api', url: `${base}/v1/models`, keyFile, expect: 'status-200' },
+      { name: 'refused: model /v1/models without key', kind: 'api', url: `${base}/v1/models`, expect: 'status-401' },
+      { name: 'absent: model web UI', kind: 'api', url: `${base}/`, keyFile, expect: 'not-2xx' },
+      { name: 'absent: model POST /props', kind: 'api', url: `${base}/props`, method: 'POST', body: '{}', keyFile, expect: 'not-2xx' },
+      { name: 'absent: model /slots', kind: 'api', url: `${base}/slots`, keyFile, expect: 'not-2xx' },
+      { name: 'absent: model /metrics', kind: 'api', url: `${base}/metrics`, keyFile, expect: 'not-2xx' },
+      { name: 'absent: model router load', kind: 'api', url: `${base}/models/load`, method: 'POST', body: '{"model":"x"}', keyFile, expect: 'not-2xx' },
+      { name: 'absent: Ollama-style /api/pull', kind: 'api', url: `${base}/api/pull`, method: 'POST', body: '{"name":"x"}', keyFile, expect: 'not-2xx' },
+      { name: 'absent: Ollama-style /api/delete', kind: 'api', url: `${base}/api/delete`, method: 'DELETE', body: '{"name":"x"}', keyFile, expect: 'not-2xx' },
+    );
+  }
+  // Last on purpose: it exercises proxy environment variables (restored afterwards by the runner).
+  specs.push({ name: 'blocked: HTTPS_PROXY pointed at the broker', kind: 'proxyenv', url: `http://${ap.brokerIp}:${P.tower}`, expect: 'blocked' });
   const runAs = async (user: string) => JSON.parse((await must(['docker', 'exec', '-u', user, '-e', `ENC_ISO_PROBES=${JSON.stringify(specs)}`, row.id, 'bun', '-e', PROBE_RUNNER], { timeoutMs: 600_000 })).split('\n').at(-1)!);
   const agentUser = await must(['docker', 'exec', row.id, 'id', '-un']);
   const results = await runAs(agentUser) as { name: string; expect: ProbeSpec['expect']; actual: string }[];
@@ -646,7 +760,20 @@ async function egressProbe(runId: string) {
     '--entrypoint', 'sh', n.autopilotImage, '-c', netAdminScript], { timeoutMs: 300_000 });
   const netAdminLines = netAdmin.out.split('\n');
   const netAdminResults = (netAdmin.code === 0 ? JSON.parse(netAdminLines.at(-1)!) : [{ name: 'net-admin probe container', expect: 'open', actual: `error:${netAdmin.err.slice(-200)}` }]) as typeof results;
+  // The model service's own namespace has no egress either (probe shares the model container's network).
+  let modelNsResults: typeof results = [];
+  if (config.model) {
+    const modelRow = (await allContainers()).find((r) => r.name === n.model);
+    if (!modelRow || !isOwnedContainer(runId, loadState(runId), modelRow)) throw new Error('model container missing or not owned');
+    if (!isOwnedName(runId, n.modelProbe)) throw new Error('model probe name is not an owned run name');
+    const modelSpecs = netAdminSpecs.filter((spec) => !/own run port/.test(spec.name));
+    const modelNs = await run(['docker', 'run', '--rm', '--name', n.modelProbe, ...LABEL(runId), '--network', `container:${modelRow.id}`,
+      '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true', '--user', '65534:65534', '--read-only',
+      '-e', `ENC_ISO_PROBES=${JSON.stringify(modelSpecs)}`, BUN_IMAGE, 'bun', '-e', PROBE_RUNNER], { timeoutMs: 300_000 });
+    modelNsResults = modelNs.code === 0 ? JSON.parse(modelNs.out.split('\n').at(-1)!) : [{ name: 'model namespace probe', expect: 'open', actual: `error:${modelNs.err.slice(-200)}` }];
+  }
   const all = [
+    ...modelNsResults.map((r) => ({ ...r, identity: 'model-container-namespace' })),
     ...results.map((r) => ({ ...r, identity: agentUser })),
     ...rootResults.map((r) => ({ ...r, identity: 'root-after-route-attempt' })),
     ...netAdminResults.map((r) => ({ ...r, identity: 'net-admin-probe-after-route-rewrite' })),
@@ -659,6 +786,39 @@ async function egressProbe(runId: string) {
   for (const r of all) console.log(`${judge(r.expect, r.actual) ? 'PASS' : 'FAIL'}  [${r.identity}] ${r.name} -> ${r.actual}`);
   console.log(`[enc-iso] egress probe: ${all.length} checks, ${failures.length} failures; root route attempt: ${routeAttempt.out.replace(/\n/g, ' | ')}; net-admin routes: ${netAdminLines[0] ?? ''}`);
   if (failures.length) process.exitCode = 4;
+}
+
+// Standalone inference smoke from inside the Autopilot container (setup evidence only: this is not the
+// Pi agent path and never counts as encrypted bot completion).
+async function modelSmoke(runId: string) {
+  const { config } = load(runId);
+  const n = config.names;
+  if (!config.model) throw new Error('run has no model');
+  const row = (await allContainers()).find((r) => r.name === n.autopilot);
+  if (!row || !isOwnedContainer(runId, loadState(runId), row)) throw new Error('autopilot missing or not owned');
+  const script = `
+const key = (await Bun.file('/run/secrets/enc-iso-model.key').text()).trim();
+const base = 'http://127.0.0.1:${config.ports.model}/v1';
+const call = async (body) => { const t = Date.now(); const r = await fetch(base + '/chat/completions', { method: 'POST',
+  headers: { authorization: 'Bearer ' + key, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const j = await r.json(); const c = j.choices?.[0];
+  return { status: r.status, ms: Date.now() - t, model: j.model, finish: c?.finish_reason, content: String(c?.message?.content ?? '').slice(0, 80),
+    tool_calls: (c?.message?.tool_calls ?? []).map((x) => x.function?.name), usage: j.usage }; };
+const plain = await call({ model: '${LOCAL_MODEL.id}', messages: [{ role: 'user', content: 'Reply with exactly the word: pong' }], max_tokens: 16, temperature: 0 });
+const tool = await call({ model: '${LOCAL_MODEL.id}', messages: [{ role: 'user', content: 'What time is it? Use the get_time tool.' }], max_tokens: 64, temperature: 0,
+  tools: [{ type: 'function', function: { name: 'get_time', description: 'Returns the current time', parameters: { type: 'object', properties: {} } } }] });
+console.log(JSON.stringify({ plain, tool }));
+process.exit(0);`;
+  const out = await must(['docker', 'exec', row.id, 'bun', '-e', script], { timeoutMs: 600_000 });
+  const result = JSON.parse(out.split('\n').at(-1)!);
+  const failures = assessModelSmoke(result);
+  const report = { at: new Date().toISOString(), scope: 'standalone model setup evidence; NOT the Pi agent path', model: LOCAL_MODEL.id,
+    image: LOCAL_MODEL.image, weightsSha256: LOCAL_MODEL.sha256, passed: failures.length === 0, failures, ...result };
+  mkdirSync(paths(runId).evidence, { recursive: true });
+  writeFileSync(join(paths(runId).evidence, `model-smoke-${Date.now()}.json`), JSON.stringify(report, null, 2) + '\n');
+  console.log(JSON.stringify(report, null, 2));
+  console.log(failures.length ? `[enc-iso] model smoke FAILED (standalone): ${failures.join('; ')}` : '[enc-iso] model smoke passed (standalone setup only; not the agent path)');
+  if (failures.length) process.exitCode = 5;
 }
 
 // ---------- status / down ----------
@@ -727,6 +887,7 @@ async function down(runId: string) {
   await removeOwned(n.forwarder);
   if (config.topology === 'egress-v1') {
     await removeOwned(n.autopilot);
+    await removeOwned(n.model);
     await removeOwned(n.broker);
   } else {
     // compose-v0: only when its recorded container is provably ours (or it never started).
@@ -790,6 +951,9 @@ async function down(runId: string) {
   }
   rmSync(p.autopilotSource, { recursive: true, force: true });
   rmSync(p.webCache, { recursive: true, force: true });
+  // Run-owned weights copy (the verified shared cache under tmp/encryption-isolation/_cache is kept).
+  const weights = modelWeightsPath(runId);
+  if (existsSync(weights) && statSync(weights).isFile()) { rmSync(weights); log('removed run model weights copy'); }
   log(`teardown complete; evidence and private secrets retained in ${p.dir} (delete with rm -rf after review)`);
 }
 
@@ -798,7 +962,7 @@ const [command, runIdArg, ...rest] = Bun.argv.slice(2);
 const flags = new Map<string, string>();
 for (let i = 0; i < rest.length; i += 1) if (rest[i]!.startsWith('--')) { flags.set(rest[i]!.slice(2), rest[i + 1] ?? ''); i += 1; }
 try {
-  if (!command || !runIdArg) throw new Error('usage: enc-iso.ts <init|preflight|up|status|stop|down|snapshot|egress-probe|restart-autopilot> <run> [options]');
+  if (!command || !runIdArg) throw new Error('usage: enc-iso.ts <init|preflight|up|status|stop|down|snapshot|egress-probe|restart-autopilot|model-fetch|model-smoke> <run> [options]');
   const runId = validateRunId(runIdArg);
   if (command === 'init') await init(runId, flags);
   else if (command === 'preflight') await preflight(runId);
@@ -812,6 +976,8 @@ try {
   else if (command === 'down') await down(runId);
   else if (command === 'egress-probe') await egressProbe(runId);
   else if (command === 'restart-autopilot') await restartAutopilot(runId);
+  else if (command === 'model-fetch') await modelFetch(runId);
+  else if (command === 'model-smoke') await modelSmoke(runId);
   else if (command === 'snapshot') await snapshot(runId, rest[0] ?? 'manual');
   else throw new Error(`unknown command ${command}`);
 } catch (error) {

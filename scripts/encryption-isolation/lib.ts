@@ -6,7 +6,28 @@ import { generateSecretKey, getPublicKey, nip19 } from 'nostr-tools';
 export const RUN_PREFIX = 'enc-iso';
 export const RUN_LABEL = 'io.nstack.enc-iso.run';
 export const PORT_RANGE = { min: 47100, max: 47999 } as const;
-export const PORT_ROLES = ['postgres', 's3', 'relay', 'tower', 'autopilot', 'webA', 'webB'] as const;
+export const PORT_ROLES = ['postgres', 's3', 'relay', 'tower', 'autopilot', 'webA', 'webB', 'model'] as const;
+
+/**
+ * Pinned, credential-free local inference service for egress-v1 runs created with `--with-model`.
+ * Image: official llama.cpp server, pinned by OCI index digest (arm64 manifest recorded for evidence).
+ * Weights: official Qwen GGUF at an exact repository commit, verified by SHA-256 and byte size before use.
+ * Primary provenance: https://github.com/ggml-org/llama.cpp and https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF
+ */
+export const LOCAL_MODEL = Object.freeze({
+  id: 'qwen2.5-1.5b-instruct-q4_k_m',
+  image: 'ghcr.io/ggml-org/llama.cpp@sha256:7749304db2a3d77d469eaebd7c7d094a54e132ad3e060955531bca4cdcba0373',
+  imageArm64Manifest: 'sha256:f86f4dc5eddc307ca5f55299037269b2f6fb5dc8b90253d426e9e7ceb1d5b1a4',
+  repository: 'Qwen/Qwen2.5-1.5B-Instruct-GGUF',
+  repositoryCommit: '91cad51170dc346986eccefdc2dd33a9da36ead9',
+  file: 'qwen2.5-1.5b-instruct-q4_k_m.gguf',
+  url: 'https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/91cad51170dc346986eccefdc2dd33a9da36ead9/qwen2.5-1.5b-instruct-q4_k_m.gguf',
+  sha256: '6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e',
+  sizeBytes: 1117320736,
+  license: 'Apache-2.0',
+  containerPort: 8080,
+  limits: { memory: '3g', cpus: '3', pids: '256', threads: '3', ctx: '8192' },
+});
 export type PortRole = typeof PORT_ROLES[number];
 
 // Ports owned by the live platform on this host. The harness never allocates them even if idle.
@@ -46,6 +67,8 @@ export function runNames(runId: string) {
     autopilotData: `${base}-ap-data`,
     forwarder: `${base}-ap-fwd`,
     netAdminProbe: `${base}-netadmin-probe`,
+    model: `${base}-model`,
+    modelProbe: `${base}-model-probe`,
     // compose-v0 topology (runs created before egress-v1); kept so their teardown stays exact.
     autopilotProject: `${base}-ap`,
     autopilotContainer: `${base}-ap-autopilot-1`,
@@ -61,7 +84,7 @@ export function ownedDockerNames(runId: string): string[] {
   const n = runNames(runId);
   return [
     n.network, n.internalNetwork, n.egressNetwork,
-    n.postgres, n.s3, n.relay, n.broker, n.autopilot, n.forwarder, n.netAdminProbe, n.autopilotData,
+    n.postgres, n.s3, n.relay, n.broker, n.autopilot, n.forwarder, n.netAdminProbe, n.model, n.modelProbe, n.autopilotData,
     n.autopilotContainer, n.autopilotVolume,
   ];
 }
@@ -132,10 +155,12 @@ export function parseForwardRule(arg: string): ForwardRule {
  * API. There is deliberately no provider rule: the inference path stays disabled until a dedicated key
  * and exact upstream are configured and qualified (see docs/encryption-isolation.md).
  */
-export function egressPlan(config: Pick<RunConfig, 'ports'>, autopilotIp: string): { broker: ForwardRule[]; sidecar: (brokerIp: string) => ForwardRule[] } {
+export function egressPlan(config: Pick<RunConfig, 'ports'>, autopilotIp: string, modelIp?: string): { broker: ForwardRule[]; sidecar: (brokerIp: string) => ForwardRule[] } {
   if (!/^(?:\d{1,3}\.){3}\d{1,3}$/.test(autopilotIp)) throw new Error('autopilot IP must be an IPv4 literal');
+  if (modelIp !== undefined && !/^(?:\d{1,3}\.){3}\d{1,3}$/.test(modelIp)) throw new Error('model IP must be an IPv4 literal');
+  if (modelIp !== undefined && !config.ports.model) throw new Error('this run has no model port');
   const outbound = [config.ports.tower, config.ports.s3, config.ports.relay];
-  const all = [...outbound, config.ports.autopilot];
+  const all = [...outbound, config.ports.autopilot, ...(modelIp !== undefined ? [config.ports.model] : [])];
   if (new Set(all).size !== all.length) throw new Error('egress ports must be distinct');
   for (const port of all) {
     if (LIVE_PORTS.includes(port) || port < PORT_RANGE.min || port > PORT_RANGE.max) throw new Error(`egress port ${port} is not a run-owned port`);
@@ -150,6 +175,8 @@ export function egressPlan(config: Pick<RunConfig, 'ports'>, autopilotIp: string
       ...outbound.map((port) => ({ bind: '127.0.0.1', listen: port, host: brokerIp, port })),
       // The Autopilot's own canonical base URL resolves back to its local listener.
       { bind: '127.0.0.1', listen: config.ports.autopilot, host: '127.0.0.1', port: 3600 },
+      // Fixed local inference endpoint: the model container on the same --internal network.
+      ...(modelIp !== undefined ? [{ bind: '127.0.0.1', listen: config.ports.model, host: modelIp, port: LOCAL_MODEL.containerPort }] : []),
     ];
   };
   return { broker, sidecar };
@@ -227,6 +254,8 @@ export type RunConfig = {
   runId: string;
   /** Absent on runs created before the enforced egress boundary (compose-v0). */
   topology?: 'egress-v1';
+  /** Present only for runs initialised with `--with-model`. */
+  model?: { id: string };
   createdAt: string;
   names: ReturnType<typeof runNames>;
   ports: Record<PortRole, number>;
@@ -395,4 +424,46 @@ export function envFileText(env: Record<string, string>): string {
     if (/[\n\r]/.test(value)) throw new Error(`${key} contains a newline`);
     return `${key}=${value}`;
   }).join('\n') + '\n';
+}
+
+/**
+ * docker run arguments for the model service. The API key is passed only as a mounted file path
+ * (`--api-key-file`); key material never appears in argv. No download, router, props, slots, metrics,
+ * web UI or MCP proxy features are enabled, and no LLAMA_ARG_* environment is supplied.
+ */
+export function modelRunArgs(input: { internalNetwork: string; weightsPath: string; keyPath: string }): string[] {
+  for (const path of [input.weightsPath, input.keyPath]) {
+    if (!path.startsWith('/') || /[\s,]/.test(path)) throw new Error('model mounts must be absolute paths without whitespace or commas');
+  }
+  const l = LOCAL_MODEL.limits;
+  return [
+    '--network', input.internalNetwork, '--dns', '127.0.0.1',
+    '--read-only', '--tmpfs', '/tmp:size=64m', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true',
+    '--user', '65534:65534', '--memory', l.memory, '--memory-swap', l.memory, '--cpus', l.cpus, '--pids-limit', l.pids,
+    '-v', `${input.weightsPath}:/models/model.gguf:ro`, '-v', `${input.keyPath}:/run/secrets/model.key:ro`,
+    '--entrypoint', '/app/llama-server', LOCAL_MODEL.image,
+    '--model', '/models/model.gguf', '--alias', LOCAL_MODEL.id,
+    '--host', '0.0.0.0', '--port', String(LOCAL_MODEL.containerPort),
+    '--api-key-file', '/run/secrets/model.key',
+    '--jinja', '--no-webui', '--no-ui-mcp-proxy', '--no-slots',
+    '--threads', l.threads, '--ctx-size', l.ctx,
+  ];
+}
+
+export type ModelSmokeCall = { status: number; finish?: string; content?: string; tool_calls?: string[] };
+
+/**
+ * Assertions for the standalone model smoke (setup evidence only, never the agent path): the plain call
+ * must answer exactly "pong" and stop; the tool call must end with finish_reason=tool_calls naming get_time.
+ */
+export function assessModelSmoke(result: { plain: ModelSmokeCall; tool: ModelSmokeCall }): string[] {
+  const failures: string[] = [];
+  const { plain, tool } = result;
+  if (plain.status !== 200) failures.push(`plain: HTTP ${plain.status}`);
+  if (!/^\W*pong\W*$/i.test(String(plain.content ?? ''))) failures.push(`plain: expected "pong", got ${JSON.stringify(plain.content ?? '')}`);
+  if (plain.finish !== 'stop') failures.push(`plain: expected finish_reason stop, got ${plain.finish}`);
+  if (tool.status !== 200) failures.push(`tool: HTTP ${tool.status}`);
+  if (tool.finish !== 'tool_calls') failures.push(`tool: expected finish_reason tool_calls, got ${tool.finish}`);
+  if (!(tool.tool_calls ?? []).includes('get_time')) failures.push(`tool: expected a get_time call, got ${JSON.stringify(tool.tool_calls ?? [])}`);
+  return failures;
 }

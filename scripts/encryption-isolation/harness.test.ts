@@ -3,8 +3,12 @@ import {
   LIVE_PORTS, PORT_RANGE, PORT_ROLES, RUN_LABEL, allocatePorts, assertNoForbiddenEnv, buildRunConfig, checkOwnedContainers,
   diffLiveSnapshots, emptyResources, envFileText, generateSecrets, isLiveName, isOwnedContainer, isOwnedName, isOwnedProcess,
   ownedDockerNames, ownerMarker, parseDockerPs, parseLabels, parseLsofPorts, runNames, towerEnv, validateRunId, type LiveSnapshot,
-  egressPlan, formatForwardRule, parseForwardRule, providerEgressRule,
+  egressPlan, formatForwardRule, parseForwardRule, providerEgressRule, LOCAL_MODEL, modelRunArgs, assessModelSmoke,
 } from './lib';
+import { writeVerifiedStream } from './model-fetch';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 
 const sources = { tower: '/t', towerRevision: 'a', autopilot: '/a', autopilotRevision: 'b', web: '/w', webRevision: 'c' };
@@ -18,7 +22,7 @@ describe('run naming', () => {
   test('owned Docker names are an exact generated set that never matches live patterns', () => {
     const names = ownedDockerNames('rn1');
     expect(names).toEqual(['enc-iso-rn1-net', 'enc-iso-rn1-int', 'enc-iso-rn1-egress', 'enc-iso-rn1-pg', 'enc-iso-rn1-s3',
-      'enc-iso-rn1-relay', 'enc-iso-rn1-egress-broker', 'enc-iso-rn1-ap', 'enc-iso-rn1-ap-fwd', 'enc-iso-rn1-netadmin-probe', 'enc-iso-rn1-ap-data',
+      'enc-iso-rn1-relay', 'enc-iso-rn1-egress-broker', 'enc-iso-rn1-ap', 'enc-iso-rn1-ap-fwd', 'enc-iso-rn1-netadmin-probe', 'enc-iso-rn1-model', 'enc-iso-rn1-model-probe', 'enc-iso-rn1-ap-data',
       'enc-iso-rn1-ap-autopilot-1', 'enc-iso-rn1-ap_runtime-data']);
     for (const value of names) { expect(isOwnedName('rn1', value)).toBe(true); expect(isLiveName(value)).toBe(false); }
     expect(runNames('rn1').autopilotImage).toBe('autopilot-two-user-runtime:enc-iso-rn1');
@@ -203,5 +207,107 @@ describe('enforced egress plan (egress-v1)', () => {
     expect(isOwnedContainer('abc', state, { name: n.broker, id: 'f'.repeat(64), labels: `${RUN_LABEL}=abc-def` })).toBe(false);
     for (const name of [runNames('abc-def').internalNetwork, runNames('abc-def').broker, runNames('abc-def').autopilotData]) expect(isOwnedName('abc', name)).toBe(false);
     expect(buildRunConfig({ runId: 'abc', ports, secrets: generateSecrets(), createdAt: 'now', sources }).topology).toBe('egress-v1');
+  });
+});
+
+describe('local model service (pinned llama.cpp + Qwen GGUF)', () => {
+  test('pinned identities are exact digests, an exact repository commit and a fixed HTTPS URL', () => {
+    expect(LOCAL_MODEL.image).toMatch(/^ghcr\.io\/ggml-org\/llama\.cpp@sha256:[0-9a-f]{64}$/);
+    expect(LOCAL_MODEL.imageArm64Manifest).toMatch(/^sha256:[0-9a-f]{64}$/);
+    expect(LOCAL_MODEL.repositoryCommit).toMatch(/^[0-9a-f]{40}$/);
+    expect(LOCAL_MODEL.sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(LOCAL_MODEL.url).toBe(`https://huggingface.co/${LOCAL_MODEL.repository}/resolve/${LOCAL_MODEL.repositoryCommit}/${LOCAL_MODEL.file}`);
+    expect(LOCAL_MODEL.sizeBytes).toBeGreaterThan(1_000_000_000);
+  });
+  test('container args are hardened, file-keyed and expose no download/router/props/slots/metrics/UI/MCP features', () => {
+    const args = modelRunArgs({ internalNetwork: 'enc-iso-rn1-int', weightsPath: '/r/model/weights.gguf', keyPath: '/r/private/model/api.key' });
+    const joined = args.join(' ');
+    for (const required of ['--read-only', '--cap-drop ALL', 'no-new-privileges:true', '--user 65534:65534', '--dns 127.0.0.1', '--network enc-iso-rn1-int',
+      '--memory 3g', '--memory-swap 3g', '--pids-limit 256', '--api-key-file /run/secrets/model.key', '--no-webui', '--no-ui-mcp-proxy', '--no-slots',
+      '/r/model/weights.gguf:/models/model.gguf:ro', '/r/private/model/api.key:/run/secrets/model.key:ro', LOCAL_MODEL.image]) {
+      expect(joined).toContain(required);
+    }
+    for (const forbidden of ['--api-key ', '-hf', '--hf-repo', '--model-url', '-mu', '--models-dir', '--props', '--metrics', '--slot-save-path', '--path', '-p ', '--publish', 'LLAMA_ARG', '-e ']) {
+      expect(args).not.toContain(forbidden.trim());
+    }
+    expect(args.some((a) => /^[0-9a-f]{64}$/.test(a))).toBe(false); // no key material
+    expect(() => modelRunArgs({ internalNetwork: 'x', weightsPath: 'relative.gguf', keyPath: '/k' })).toThrow();
+    expect(() => modelRunArgs({ internalNetwork: 'x', weightsPath: '/a b.gguf', keyPath: '/k' })).toThrow();
+  });
+  test('egress plan adds only the fixed loopback model rule, never a broker or host route', () => {
+    const ports = allocatePorts('mdl', () => false);
+    const plan = egressPlan({ ports }, '10.9.0.2', '10.9.0.5');
+    expect(plan.broker.map((r) => r.listen)).not.toContain(ports.model);
+    expect(plan.sidecar('10.9.0.3').map(formatForwardRule)).toContain(`127.0.0.1:${ports.model}=10.9.0.5:${LOCAL_MODEL.containerPort}`);
+    expect(() => egressPlan({ ports }, '10.9.0.2', 'model.local')).toThrow(/IPv4/);
+    expect(() => egressPlan({ ports: { ...ports, model: ports.tower } }, '10.9.0.2', '10.9.0.5')).toThrow(/distinct/);
+    const { model: _m, ...legacy } = ports;
+    expect(() => egressPlan({ ports: legacy as typeof ports }, '10.9.0.2', '10.9.0.5')).toThrow(/no model port/);
+  });
+});
+
+describe('verified model download (concurrency-safe)', () => {
+  const content = new Uint8Array(200_000).map((_, i) => (i * 31) % 251);
+  const spec = { sha256: createHash('sha256').update(content).digest('hex'), sizeBytes: content.byteLength };
+  async function* chunks(data: Uint8Array, opts: { failAt?: number; delayMs?: number } = {}) {
+    for (let i = 0; i < data.byteLength; i += 16_384) {
+      if (opts.failAt !== undefined && i >= opts.failAt) throw new Error('simulated network failure');
+      if (opts.delayMs) await Bun.sleep(opts.delayMs);
+      yield data.subarray(i, i + 16_384);
+    }
+  }
+  const partials = (dir: string) => readdirSync(dir).filter((name) => name.endsWith('.partial'));
+
+  test('concurrent downloads use their own partials; a failing one removes only its own', async () => {
+    const dir = mkdtempSync(`${tmpdir()}/enc-iso-dl-`);
+    try {
+      const dest = `${dir}/weights.gguf`;
+      const observed: string[][] = [];
+      const watcher = setInterval(() => observed.push(partials(dir)), 2);
+      const results = await Promise.allSettled([
+        writeVerifiedStream(chunks(content, { delayMs: 3 }), dest, spec),
+        writeVerifiedStream(chunks(content, { delayMs: 2 }), dest, spec),
+        writeVerifiedStream(chunks(content, { delayMs: 2, failAt: 100_000 }), dest, spec),
+      ]);
+      clearInterval(watcher);
+      expect(results.map((r) => r.status)).toEqual(['fulfilled', 'fulfilled', 'rejected']);
+      // At some point all three partials coexisted under distinct names: no shared temp path.
+      expect(Math.max(...observed.map((list) => list.length))).toBe(3);
+      expect(new Set(observed.flat()).size).toBeGreaterThanOrEqual(3);
+      expect(createHash('sha256').update(readFileSync(dest)).digest('hex')).toBe(spec.sha256);
+      expect(partials(dir)).toEqual([]);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  test('wrong hash, oversize and stream errors never publish and clean up only their own partial', async () => {
+    const dir = mkdtempSync(`${tmpdir()}/enc-iso-dl-`);
+    try {
+      const dest = `${dir}/weights.gguf`;
+      const foreign = `${dir}/.weights.gguf.other-run.partial`;
+      writeFileSync(foreign, 'another download in progress');
+      const tampered = content.slice(); tampered[5] ^= 1;
+      await expect(writeVerifiedStream(chunks(tampered), dest, spec)).rejects.toThrow(/verification/);
+      await expect(writeVerifiedStream(chunks(new Uint8Array(spec.sizeBytes + 1)), dest, spec)).rejects.toThrow(/exceeded/);
+      await expect(writeVerifiedStream(chunks(content, { failAt: 50_000 }), dest, spec)).rejects.toThrow(/network failure/);
+      await expect(writeVerifiedStream(chunks(content.subarray(0, 1000)), dest, spec)).rejects.toThrow(/verification/);
+      expect(existsSync(dest)).toBe(false);
+      expect(partials(dir)).toEqual(['.weights.gguf.other-run.partial']);
+      expect(readFileSync(foreign, 'utf8')).toBe('another download in progress');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+describe('standalone model smoke assertions', () => {
+  const ok = { plain: { status: 200, finish: 'stop', content: 'pong', tool_calls: [] }, tool: { status: 200, finish: 'tool_calls', content: '', tool_calls: ['get_time'] } };
+  test('passes only for the exact expected outcome', () => {
+    expect(assessModelSmoke(ok)).toEqual([]);
+    expect(assessModelSmoke({ ...ok, plain: { ...ok.plain, content: 'Pong.' } })).toEqual([]);
+  });
+  test('HTTP 200 with wrong content, no tool call or wrong finish fails', () => {
+    expect(assessModelSmoke({ ...ok, plain: { ...ok.plain, content: '' } })).toHaveLength(1);
+    expect(assessModelSmoke({ ...ok, plain: { ...ok.plain, content: 'ping pong' } })).toHaveLength(1);
+    expect(assessModelSmoke({ ...ok, plain: { ...ok.plain, finish: 'length' } })).toHaveLength(1);
+    expect(assessModelSmoke({ ...ok, tool: { ...ok.tool, tool_calls: [] } })).toHaveLength(1);
+    expect(assessModelSmoke({ ...ok, tool: { ...ok.tool, finish: 'stop', tool_calls: ['other'] } })).toHaveLength(2);
+    expect(assessModelSmoke({ plain: { status: 500 }, tool: { status: 401 } }).length).toBeGreaterThanOrEqual(4);
   });
 });

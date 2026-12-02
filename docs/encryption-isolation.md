@@ -96,6 +96,35 @@ The policy is container network configuration, so it persists across restarts. `
 - **as root** in the Autopilot container, after a route change (refused: capabilities dropped).
 - **from an owned throwaway container with `NET_ADMIN`** after a successful route rewrite.
 
+### Local model service (`init <run> --with-model`)
+
+A credential-free inference endpoint for egress-v1 runs. Nothing about it is configurable at runtime.
+
+| Item | Pinned value |
+|---|---|
+| Image | `ghcr.io/ggml-org/llama.cpp@sha256:7749304db2a3d77d469eaebd7c7d094a54e132ad3e060955531bca4cdcba0373` (OCI index; arm64 manifest `sha256:f86f4dc5eddc307ca5f55299037269b2f6fb5dc8b90253d426e9e7ceb1d5b1a4`). Source: https://github.com/ggml-org/llama.cpp |
+| Weights | `Qwen/Qwen2.5-1.5B-Instruct-GGUF` at commit `91cad51170dc346986eccefdc2dd33a9da36ead9`, file `qwen2.5-1.5b-instruct-q4_k_m.gguf`, 1117320736 bytes, sha256 `6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e`, Apache-2.0 |
+
+1. **Bootstrap, separate from any agent connection.** `model-fetch <run>` streams the fixed URL on the host into a uniquely named partial file. The exact byte size is enforced while streaming and the SHA-256 at the end; only a verified file is atomically renamed into the cache. Any failure removes only that download's own partial, so concurrent runs cannot delete or replace each other's downloads. The hash is checked again after the file is cloned into the run. Verified weights are kept in `tmp/encryption-isolation/_cache/models/<sha256>.gguf` and APFS-cloned per run. The runtime never downloads anything.
+2. **Runtime.** `enc-iso-<run>-model` runs these server options: `--model` (fixed file), `--alias`, `--api-key-file`, `--jinja`, `--no-webui`, `--no-ui-mcp-proxy` and `--no-slots`. Property mutation (`--props`), metrics, slot-save, router, `-hf` and `--model-url` stay off. The container:
+   - joins only the run's `--internal` network;
+   - has a read-only root filesystem and read-only weights;
+   - drops all capabilities and sets `no-new-privileges`;
+   - runs as uid 65534 with a dead DNS resolver;
+   - is capped at 3 GB memory with no swap, 3 CPUs and 256 pids;
+   - gets no `LLAMA_ARG_*` environment.
+
+   The per-run key is a random file mounted read-only. It is not a provider credential and never appears in argv.
+3. **Fixed endpoint.** The sidecar maps `127.0.0.1:<model port>` inside the Autopilot to the model's internal IP. The Autopilot receives `ENC_ISO_MODEL_BASE_URL`, `ENC_ISO_MODEL_ID` and `ENC_ISO_MODEL_KEY_FILE` (a read-only mount) for the runtime-owned Pi provider seam. The model has no published port and no egress.
+4. **Proof.** `egress-probe` adds checks that:
+   - `/v1/models` returns 200 with the key and 401 without it;
+   - property mutation via `POST /props` is disabled (501); read-only `GET /props` remains available with the key and was not further restricted;
+   - the web UI, `/slots`, `/metrics`, router load and Ollama-style `/api/pull` / `/api/delete` all return non-2xx;
+   - a probe container sharing the model's network namespace finds the host, raw IPs, public HTTPS and DNS blocked.
+
+   `model-smoke <run>` sends a plain completion and a tool-call completion from inside the Autopilot. It fails unless the plain reply is exactly "pong" with finish reason `stop`, and the tool reply ends with `tool_calls` naming `get_time`. That is **standalone setup evidence only**. It is not the Pi agent path, and it never counts as encrypted-bot completion.
+5. **Teardown.** `down` removes the model container and the run's weights copy. The verified cache stays. Delete `tmp/encryption-isolation/_cache/models/` when no runs need it.
+
 ### Autopilot build-recipe overlay
 
 At Autopilot `3c4c46d`, the isolated-test build recipe has drifted from its source:
@@ -121,7 +150,9 @@ Workspace creation, the Agent Connect import of the Autopilot bot and the encryp
 
 ```bash
 bun test ./scripts/encryption-isolation/harness.test.ts
-bun scripts/encryption-isolation/enc-iso.ts init <run> && bun scripts/encryption-isolation/enc-iso.ts up <run>
+bun scripts/encryption-isolation/enc-iso.ts init <run> [--with-model] && bun scripts/encryption-isolation/enc-iso.ts model-fetch <run>   # model runs only
+bun scripts/encryption-isolation/enc-iso.ts up <run>
+bun scripts/encryption-isolation/enc-iso.ts model-smoke <run>   # model runs only; standalone setup evidence
 bun scripts/encryption-isolation/enc-iso.ts status <run>
 bun scripts/encryption-isolation/enc-iso.ts egress-probe <run>        # must report 0 failures
 bun scripts/encryption-isolation/enc-iso.ts restart-autopilot <run> && bun scripts/encryption-isolation/enc-iso.ts egress-probe <run>
