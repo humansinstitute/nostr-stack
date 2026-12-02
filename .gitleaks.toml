@@ -1,13 +1,44 @@
 [extend]
 useDefault = true
 
-[allowlist]
+[[allowlists]]
 description = "Documented non-secret deployment placeholders"
 regexTarget = "match"
 regexes = [
   '''GIT_OIDC_SIGNING_KEY=REPLACE_WITH_PKCS8_RSA_PRIVATE_KEY_PEM''',
   # Public request example: an idempotency UUID grants no authentication.
   '''idempotency_key":"6c5e818f-bf8a-4df8-9ffc-ed5753ce5891"''',
+]
+
+# Narrow, exact-match exceptions for the published E1 deterministic test vectors (generic-api-key
+# false positives). Each entry is AND-scoped to one rule and one file, and each regex must equal the
+# whole flagged match. Fixture values are public test-only key commitments and an HKDF output derived
+# from the fixture's published test keys; generator hits are identifier expressions, not literals.
+# Any new or changed value in these files still alerts.
+[[allowlists]]
+description = "E1 vector generator: object-spread identifier expressions, not literal secrets"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^scripts/generate-e1-vectors\.ts$''']
+regexTarget = "match"
+regexes = [
+  '''^prev_key_proof:\ evilE3WrongPrevProof\ $''',
+  '''^active_key_proof:\ p5UnchainedProof\ $''',
+  '''^active_key_proof:\ p1CompetingProof\ $''',
+]
+
+[[allowlists]]
+description = "E1 public test vectors: commitments and HKDF content key derived from published fixture test keys"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^docs/contract/fixtures/workspace-encryption-e1-vectors\.json$''']
+regexTarget = "match"
+regexes = [
+  '''^derived_key_hex":\ "99a3ffd37132c88dd9cf68745c2c53183d6f4a32337814d1cce2ab4f4e9d691f"$''',
+  '''^expected_oob_key_commitment":\ "KI33BHBbcQccWQSRL8\-drtvoBT4XIVVuDtUzbsapTlc"$''',
+  '''^key_commitment":\ "2LUcmah5xxbreroR1HKafdSE7IJrrVpSA6rACEoICT8"$''',
+  '''^key_commitment":\ "Efduq1_OY_tKO9adQzp70ekzSn_VW6wPrSeWiuF3Xnw"$''',
+  '''^key_commitment":\ "KI33BHBbcQccWQSRL8\-drtvoBT4XIVVuDtUzbsapTlc"$''',
 ]
 
 [[rules]]
