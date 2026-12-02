@@ -23,7 +23,7 @@ import { STEPS, UI, blockedSteps, checkSelectors, forcedRollProblems, postRevoca
 import { fingerprintDrift, guardRun, latestEgressProbeProblem, loadedSourceProblem, milestoneGateProblems, newestSourceMtime, observeFingerprint, parseGateManifest, type Component, type Fingerprint, type GateManifest, type Milestone } from './gates';
 import { SIGNER_KIND, dumpProfileLocal, keyMaterialFindings, openProfile, pageSurface, safeScreenshot, scanProfileRequests, writeProfileEvidence, type Profile } from './browser';
 import { ownedContainerId, scanServerSide } from './server-scan';
-import { $, STATUS_TEXT, Session, expectDocBody, expectTaskBody, createEncryptedWorkspace, rotateKey, sendThreadMention, sendThreadReply, startThread, verifiedCountBy, assertNoLocalPlaintext, backToWorkspace, connect, editDocumentBody, editTaskDescription, expectRendered, expectStatus, invite, login, removeMember, openPanel, sendMessage, syncAndAwaitState, verifiedRecord, visible, waitUntil } from './ui';
+import { $, STATUS_TEXT, Session, goDocs, goTasks, passAccessGate, expectDocBody, expectTaskBody, createEncryptedWorkspace, rotateKey, sendThreadMention, sendThreadReply, startThread, verifiedCountBy, assertNoLocalPlaintext, backToWorkspace, connect, editDocumentBody, editTaskDescription, expectRendered, expectStatus, invite, login, removeMember, openPanel, sendMessage, syncAndAwaitState, verifiedRecord, visible, waitUntil } from './ui';
 import { bootstrapIdentities, checkDurableIdentities, runSqlInRunPostgres } from './identities';
 import { towerQuery, apControl, apGet, apHasExecutable, apDailyLogs, apInspect, apSnapshot, emissionCounts, latestInstruction, threadDigestFromTower, windowAudits } from './ap';
 import { CONTROL_PATHS, heldSince, acceptInviteBody, activeSubscriptionProblems, nstackConnectBody, judgeEmissions, judgeThreadReadBinding, lockBody, parseInviteToken, restoreBody, tokenFromInviteLink, tokenMismatches } from './bot';
@@ -192,15 +192,15 @@ async function milestone1(runId: string, flags: Map<string, string>) {
     });
 
     await session.step('M1.2', async () => {
-      await backToWorkspace(A);
-      await $(A, 'newThread').first().click();
       await sendMessage(A, canaries.message);
       await expectRendered(A, canaries.message, A.npub);
+      await goTasks(A);
       await $(A, 'newTask').fill(canaries.taskTitle);
       await $(A, 'newTask').press('Enter');
       await expectRendered(A, canaries.taskTitle, A.npub);
       await editTaskDescription(A, canaries.taskTitle, canaries.taskBody);
       await expectTaskBody(A, canaries.taskTitle, canaries.taskBody);
+      await goDocs(A);
       await $(A, 'newDocument').first().click();
       await $(A, 'newDocTitle').first().fill(canaries.docTitle);
       await $(A, 'newDocSubmit').click();
@@ -232,7 +232,12 @@ async function milestone1(runId: string, flags: Map<string, string>) {
       if (!(await history.isChecked())) throw new Error('share-history is not checked by default');
       await row.locator(UI.confirmAccess.selector).click();
       await $(B, 'checkAccess').click();
-      for (const text of [canaries.message, canaries.taskTitle, canaries.docTitle]) await expectRendered(B, text, A.npub, 90_000);
+      await backToWorkspace(B);
+      await expectRendered(B, canaries.message, A.npub, 90_000);
+      await goTasks(B);
+      await expectRendered(B, canaries.taskTitle, A.npub, 90_000);
+      await goDocs(B);
+      await expectRendered(B, canaries.docTitle, A.npub, 90_000);
       await expectTaskBody(B, canaries.taskTitle, canaries.taskBody, 90_000);
       await expectDocBody(B, canaries.docTitle, canaries.docBody, 90_000);
       await shot(B, 'm1-4-history');
@@ -242,10 +247,12 @@ async function milestone1(runId: string, flags: Map<string, string>) {
       await backToWorkspace(B);
       await editTaskDescription(B, canaries.taskTitle, `${canaries.taskBody} ${canaries.editByB}`);
       await expectTaskBody(A, canaries.taskTitle, canaries.editByB, 90_000);
+      await goTasks(A);
       await expectRendered(A, canaries.taskTitle, B.npub, 90_000); // latest revision author is B
       await expectDocBody(B, canaries.docTitle, canaries.docBody, 90_000);
       await editDocumentBody(B, `${canaries.docBody} ${canaries.docEditByB}`);
       await expectDocBody(A, canaries.docTitle, canaries.docEditByB, 90_000);
+      await goDocs(A);
       await expectRendered(A, canaries.docTitle, B.npub, 90_000);
     });
 
@@ -322,13 +329,15 @@ async function milestone1(runId: string, flags: Map<string, string>) {
       const A2 = await open('A2', 'webA', ids.userA);
       await login(A2);
       await connect(A2, connectUrl ?? A2.origin);
-      await $(A2, 'workspaceRow').first().click();
-      await openPanel(A2);
+      await selectWorkspaceRow(A2, workspaceId);
       await $(A2, 'backupPassphrase').fill(passphrase);
       await $(A2, 'restoreText').fill(backup);
       await $(A2, 'restoreBackup').click();
       await expectStatus(A2, STATUS_TEXT.unlocked);
-      for (const text of [canaries.message, canaries.taskTitle]) await expectRendered(A2, text, A.npub, 90_000);
+      await backToWorkspace(A2);
+      await expectRendered(A2, canaries.message, A.npub, 90_000);
+      await goTasks(A2);
+      await expectRendered(A2, canaries.taskTitle, A.npub, 90_000);
       await expectTaskBody(A2, canaries.taskTitle, canaries.editByB, 90_000);
       await expectDocBody(A2, canaries.docTitle, canaries.docEditByB, 90_000);
     });
@@ -488,6 +497,16 @@ export function staleAdmissionProblem(row: { status: string } | null): string | 
 export function anyClaimProblem(claims: readonly { instruction_uuid: string; state: string }[], instructionUuid: string): string | null {
   const claim = claims.find((c) => c.instruction_uuid === instructionUuid);
   return claim ? `the refused instruction was claimed (state ${claim.state})` : null;
+}
+
+/** Opens exactly this run's workspace by its UUID row attribute (never the visual first row), passes the access gate, and checks the encryption card names the same UUID. */
+async function selectWorkspaceRow(profile: Profile, workspaceId: string) {
+  if (!/^[0-9a-f-]{36}$/i.test(workspaceId)) throw new Error('selectWorkspaceRow needs the workspace UUID');
+  await profile.page.locator(`${UI.workspaceRow.selector}[data-workspace-id="${workspaceId}"]`).click();
+  await passAccessGate(profile, 30_000);
+  await openPanel(profile);
+  const shown = await $(profile, 'accessCard').getAttribute('data-workspace-id');
+  if (shown !== workspaceId) throw new Error(`encryption card shows workspace ${shown ?? 'none'}, expected ${workspaceId}`);
 }
 
 /** The run Postgres clock (Tower row timestamps come from it, never from the host clock). */
@@ -719,8 +738,7 @@ async function milestone2(runId: string, flags: Map<string, string>) {
       profiles.push(A2);
       await login(A2);
       await connect(A2, connectUrl ?? A2.origin);
-      await $(A2, 'workspaceRow').first().click();
-      await openPanel(A2);
+      await selectWorkspaceRow(A2, workspaceId);
       await $(A2, 'backupPassphrase').fill(passphrase);
       await $(A2, 'restoreText').fill(backup);
       await $(A2, 'restoreBackup').click();

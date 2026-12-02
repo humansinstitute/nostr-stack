@@ -84,7 +84,26 @@ export async function openManageWorkspace(profile: Profile) {
 }
 
 /** Settings > Encryption, reached through the normal Manage Workspace path. */
+/**
+ * The normal post-create/join gate ("You've been added… Continue to load the workspace data"): click
+ * Continue and wait until it closes. Its error step ("could not be loaded") fails clearly instead of retrying.
+ */
+export async function passAccessGate(profile: Profile, appearTimeout = 0) {
+  const gate = profile.page.locator(`${UI.accessGate.selector}:visible`);
+  if (appearTimeout) await gate.first().waitFor({ state: 'visible', timeout: appearTimeout }).catch(() => {});
+  if (!(await gate.count())) return;
+  const error = profile.page.locator(`${UI.accessGate.selector} h2:visible`).filter({ hasText: 'could not be loaded' });
+  if (await error.count()) throw new Error('workspace access gate: workspace data could not be loaded');
+  const proceed = profile.page.locator(UI.accessGateContinue.selector).first();
+  if (await proceed.count()) await proceed.click();
+  await gate.first().waitFor({ state: 'hidden', timeout: 120_000 }).catch(async () => {
+    if (await error.count()) throw new Error('workspace access gate: workspace data could not be loaded');
+    throw new Error('workspace access gate did not close');
+  });
+}
+
 export async function openPanel(profile: Profile) {
+  await passAccessGate(profile);
   if (!(await $(profile, 'accessCard').isVisible())) {
     if (!(await $(profile, 'settingsTabEncryption').isVisible())) await openManageWorkspace(profile);
     await $(profile, 'settingsTabEncryption').click();
@@ -93,13 +112,30 @@ export async function openPanel(profile: Profile) {
 }
 
 
-/** Back from Settings to the conversation view through the sidebar Chat button. */
+/** Deck home (where New thread lives): passes the access gate, then the Deck nav (Chat nav is often disabled). */
 export async function backToWorkspace(profile: Profile) {
-  if (await $(profile, 'composer').first().isVisible()) return;
-  await $(profile, 'navChat').first().click();
-  await $(profile, 'composer').first().waitFor({ state: 'visible', timeout: 15_000 }).catch(() => {
-    throw new Error('the conversation composer did not return after the sidebar Chat button');
+  await passAccessGate(profile);
+  if (await $(profile, 'newThread').first().isVisible()) return;
+  await $(profile, 'navDeck').first().click();
+  await $(profile, 'newThread').first().waitFor({ state: 'visible', timeout: 30_000 }).catch(() => {
+    throw new Error('the Deck (New thread) did not appear after the Deck nav button');
   });
+}
+
+/** Tasks view (task create bar and task rows). */
+export async function goTasks(profile: Profile) {
+  await passAccessGate(profile);
+  if (await $(profile, 'newTask').first().isVisible()) return;
+  await $(profile, 'navTasks').first().click();
+  await $(profile, 'newTask').first().waitFor({ state: 'visible', timeout: 30_000 });
+}
+
+/** Artefacts view (documents). */
+export async function goDocs(profile: Profile) {
+  await passAccessGate(profile);
+  if (await $(profile, 'newDocument').first().isVisible()) return;
+  await $(profile, 'navDocs').first().click();
+  await $(profile, 'newDocument').first().waitFor({ state: 'visible', timeout: 30_000 });
 }
 
 /** Bounded wait on an observable condition (never a fixed sleep on a race window). */
@@ -148,24 +184,32 @@ export async function removeMember(profile: Profile, memberNpub: string) {
 
 /** Task description as rendered in the task detail (opened through the task row). */
 export async function expectTaskBody(profile: Profile, taskTitle: string, text: string, timeout = 60_000) {
+  await goTasks(profile);
   await verifiedRecord(profile, taskTitle).first().click();
   await profile.page.locator('.task-description-section').filter({ hasText: text }).first().waitFor({ state: 'visible', timeout });
 }
 
 /** Document body as rendered in the open document (viewer or editor), opened through the document row. */
 export async function expectDocBody(profile: Profile, docTitle: string, text: string, timeout = 60_000) {
+  await goDocs(profile);
   await verifiedRecord(profile, docTitle).first().click();
   await profile.page.locator('[data-testid="doc-body-input"], .doc-preview-surface, .doc-rich-editor').filter({ hasText: text }).first().waitFor({ state: 'visible', timeout });
 }
 
 export async function sendMessage(profile: Profile, text: string) {
   await backToWorkspace(profile);
+  // A message is a new Deck thread unless a composer is already open.
+  if (!(await $(profile, 'composer').first().isVisible())) {
+    await $(profile, 'newThread').first().click();
+    await $(profile, 'composer').first().waitFor({ state: 'visible', timeout: 30_000 });
+  }
   await $(profile, 'composer').first().fill(text);
   await $(profile, 'composer').first().press('Enter');
 }
 
 /** Task description: Edit description -> type -> Save (no blur/Enter commit). */
 export async function editTaskDescription(profile: Profile, taskTitle: string, text: string) {
+  await goTasks(profile);
   await verifiedRecord(profile, taskTitle).first().click();
   await $(profile, 'taskDescriptionEdit').click();
   await $(profile, 'taskDescriptionEditor').first().fill(text);
@@ -229,6 +273,7 @@ export async function createEncryptedWorkspace(profile: Profile, connectUrl: str
   await connect(profile, connectUrl);
   await $(profile, 'createEncrypted').locator('input[type="checkbox"]').check();
   await $(profile, 'createSubmit').click();
+  await passAccessGate(profile, 60_000);
   await openPanel(profile);
   await expectStatus(profile, STATUS_TEXT.unlocked);
   const workspaceId = (await $(profile, 'accessCard').getAttribute('data-workspace-id')) ?? '';
@@ -238,8 +283,6 @@ export async function createEncryptedWorkspace(profile: Profile, connectUrl: str
 
 /** Starts a thread with a root message and opens it (replies then go to the thread composer). */
 export async function startThread(profile: Profile, rootText: string) {
-  await backToWorkspace(profile);
-  await $(profile, 'newThread').first().click();
   await sendMessage(profile, rootText);
   await expectRendered(profile, rootText, profile.npub);
   await verifiedRecord(profile, rootText).first().click();

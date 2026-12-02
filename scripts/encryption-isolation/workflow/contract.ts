@@ -31,7 +31,9 @@ export const UI = {
   connectSubmit: { selector: 'form.connect-manual-form button[type="submit"]', marker: 'connect-manual-form', purpose: 'connect to NStack' },
   connectConfirm: { selector: 'button:text-is("Confirm and verify workspace")', marker: 'Confirm and verify workspace', purpose: 'confirm previewed workspace' },
   createSubmit: { selector: 'footer.connect-modal-actions button.connect-primary-action', marker: 'connect-modal-actions', purpose: 'PG Connect footer primary (Create workspace at step 2; encrypted creates directly)', unique: true },
-  workspaceRow: testid('connect-pg-workspace-row', 'select an existing workspace after connect'),
+  workspaceRow: testid('connect-pg-workspace-row', 'select an existing workspace after connect (exact data-workspace-id UUID)'),
+  accessGate: { selector: '.workspace-access-modal', marker: 'workspace-access-modal', purpose: 'post-create/join gate: "You\'ve been added" -> Continue loads workspace data' },
+  accessGateContinue: { selector: '.workspace-access-modal .workspace-access-review:visible button.connect-primary-action', marker: 'continueWorkspaceAccessGate()', purpose: 'Continue (review) or Try again (error) on the access gate' },
   threadComposer: { selector: '[data-chat-composer="thread"][contenteditable="true"]:visible', marker: 'data-chat-composer="thread"', purpose: 'reply inside the open thread (Enter sends)' },
   mentionResult: { selector: '.mention-result-item', marker: 'mention-result-item', purpose: 'structured mention picker result (adds the canonical body tag)' },
   composer: { selector: '[data-chat-composer][contenteditable="true"]:visible', marker: 'data-chat-composer=', purpose: 'message composer (Enter sends)' },
@@ -46,7 +48,10 @@ export const UI = {
   taskSave: testid('task-save', 'commit task edits (no blur/Enter commit)'),
   manageWorkspace: testid('manage-workspace-open', 'open workspace settings (avatar menu or sidebar)'),
   avatarMenu: { selector: '[aria-controls="profile-avatar-menu"]', marker: 'aria-controls="profile-avatar-menu"', purpose: 'open the profile/workspace avatar menu' },
-  navChat: { selector: 'button.sol-nav-button[aria-label="Chat"]', marker: 'aria-label="Chat"', purpose: 'back from Settings to the conversation view' },
+  navChat: { selector: 'button.sol-nav-button[aria-label="Chat"]', marker: 'aria-label="Chat"', purpose: 'chat view (only when chat navigation is enabled)' },
+  navDeck: { selector: 'button.sol-nav-button[aria-label="Deck"]', marker: 'class="sol-nav-button" aria-label="Deck"', purpose: 'Deck home (threads; New thread)' },
+  navTasks: { selector: 'button.sol-nav-button[aria-label="Tasks"]', marker: 'class="sol-nav-button" aria-label="Tasks"', purpose: 'Tasks view (task create bar, task rows)' },
+  navDocs: { selector: 'button.sol-nav-button[aria-label="Artefacts"]', marker: 'class="sol-nav-button" aria-label="Artefacts"', purpose: 'Artefacts view (documents)' },
   groupsMembersTab: { selector: 'button:text-is("Groups & Members")', marker: 'Groups &amp; Members', purpose: 'Settings tab holding the members list (admins)' },
   membersTab: { selector: '#access-tab-members', marker: 'access-tab-members', purpose: 'members sub-tab' },
   memberRemovePreview: { selector: '[data-testid="workspace-member-admin"] button:text-is("Preview removal")', marker: 'Preview removal', purpose: 'preview affected access before removal' },
@@ -119,7 +124,7 @@ export type StepSpec = { id: string; milestone: 1 | 2 | 3; title: string; needs:
 
 // Milestone 3 = deliberate failure scenarios after the happy flow.
 export const STEPS: readonly StepSpec[] = [
-  { id: 'M1.1', milestone: 1, title: 'A creates new encrypted workspace through Connect', needs: ['loginExtension', 'connectExisting', 'connectByoSummary', 'connectUrl', 'connectSubmit', 'createEncrypted', 'createSubmit', 'manageWorkspace', 'settingsTabEncryption', 'accessCard', 'status', 'workspaceIdAttr'], assertion: 'status unlocked; server workspace name neutral; canaries absent server-side' },
+  { id: 'M1.1', milestone: 1, title: 'A creates new encrypted workspace through Connect', needs: ['loginExtension', 'connectExisting', 'connectByoSummary', 'connectUrl', 'connectSubmit', 'createEncrypted', 'createSubmit', 'accessGate', 'accessGateContinue', 'manageWorkspace', 'settingsTabEncryption', 'accessCard', 'status', 'workspaceIdAttr'], assertion: 'status unlocked; server workspace name neutral; canaries absent server-side' },
   { id: 'M1.2', after: ['M1.1'], milestone: 1, title: 'A sends message, creates task and doc with private canaries', needs: ['newThread', 'composer', 'newTask', 'taskDescriptionEdit', 'taskDescriptionEditor', 'taskSave', 'newDocument', 'newDocTitle', 'newDocSubmit', 'docModeChip', 'docEditor', 'recordRow'], assertion: 'rendered content equals canaries; verified author A' },
   { id: 'M1.3', after: ['M1.2'], milestone: 1, title: 'A invites B; B opens link and stays locked', needs: ['inviteNpub', 'inviteSubmit', 'inviteLink', 'joinBanner', 'acceptInvite', 'composerLocked'], assertion: 'B composers disabled; no canary in B DOM or storage' },
   { id: 'M1.4', after: ['M1.3'], milestone: 1, title: 'A confirms B with history; B unlocks and reads history', needs: ['refreshPending', 'pendingItem', 'shareHistory', 'confirmAccess', 'checkAccess', 'recordRow'], assertion: 'B renders all earlier canaries with verified author A' },
