@@ -226,8 +226,10 @@ async function milestone1(runId: string, flags: Map<string, string>) {
       await $(A, 'newDocTitle').first().fill(canaries.docTitle);
       await completeNewDocContextIfNeeded(A);
       await $(A, 'newDocSubmit').click();
-      await editDocumentBody(A, canaries.docBody);
+      // H43: the submit click returns while the create is still pending ("Creating…", M1-31); edit only after the new document is open:
+      // verified header (author A, record id) and exact title. editDocumentBody then pins that selected document.
       docId = await expectDocRendered(A, canaries.docTitle, A.npub);
+      await editDocumentBody(A, canaries.docBody);
       await expectDocBody(A, canaries.docTitle, canaries.docBody, 60_000, docId, A.npub);
       await shot(A, 'm1-2-records');
       return `message ${messageId}, doc ${docId}`;
