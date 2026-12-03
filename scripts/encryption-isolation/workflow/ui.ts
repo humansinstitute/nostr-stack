@@ -1338,6 +1338,18 @@ export async function rotateKey(profile: Profile, timeout = 30_000): Promise<Rot
   }
 }
 
+/**
+ * Recovery backup (Harness 48): opens the Encryption panel normally, then the card's native "Recovery backup" disclosure with ONE summary click only if
+ * it is closed (web index.html details.e1-recovery, closed by default), and requires the passphrase input visible. No force, unhide or store writes.
+ */
+export async function openRecoveryBackup(profile: Profile, timeout = 10_000) {
+  await openPanel(profile);
+  const summary = $(profile, 'recoveryBackupSummary');
+  if ((await summary.count()) !== 1) throw new Error(`recovery backup: expected one Recovery backup disclosure in the Encryption card, found ${await summary.count()}`);
+  if (!(await summary.evaluate((el) => (el.parentElement as HTMLDetailsElement).open))) await summary.click();
+  await visible(profile, 'backupPassphrase', timeout);
+}
+
 /** Verified rows authored by `npub` (count), e.g. bot replies. */
 export async function verifiedCountBy(profile: Profile, npub: string): Promise<number> {
   return profile.page.locator(`[data-e1-state="verified"][data-author-npub="${npub}"]`).count();

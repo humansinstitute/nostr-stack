@@ -23,7 +23,7 @@ import { STEPS, UI, blockedSteps, checkSelectors, forcedRollProblems, postRevoca
 import { fingerprintDrift, guardRun, latestEgressProbeProblem, loadedSourceProblem, milestoneGateProblems, newestSourceMtime, observeFingerprint, parseGateManifest, type Component, type Fingerprint, type GateManifest, type Milestone } from './gates';
 import { SIGNER_KIND, dumpProfileLocal, keyMaterialFindings, openProfile, pageSurface, safeScreenshot, scanProfileRequests, writeProfileEvidence, type Profile } from './browser';
 import { ownedContainerId, scanServerSide } from './server-scan';
-import { $, STATUS_TEXT, Session, expandCollapsedTaskLanes, visibleProblems, completeWriteContextIfShown, completeNewDocContextIfNeeded, goDocs, goTasks, expectDocBody, expectTaskBody, createEncryptedWorkspace, rotateKey, sendThreadMention, sendThreadReply, startThread, verifiedCountBy, assertNoLocalPlaintext, backToWorkspace, editDocumentBody, editTaskDescription, expectRendered, expectDocRendered, expectOriginalMessage, openRecentConversation, visibleVerifiedRecord, expectStatus, invite, login, revealInviteLanding, trustInviteForConnect, openExactWorkspace, expectNewThreadComposerLocked, checkAccessAfterGrant, confirmPendingAccess, clickSyncControl, removeMember, openPanel, sendMessage, syncAndAwaitState, verifiedRecord, visible, waitUntil, logout, passAccessGate, finishManualSync, openReturningMemberWorkspace } from './ui';
+import { $, STATUS_TEXT, Session, openRecoveryBackup, expandCollapsedTaskLanes, visibleProblems, completeWriteContextIfShown, completeNewDocContextIfNeeded, goDocs, goTasks, expectDocBody, expectTaskBody, createEncryptedWorkspace, rotateKey, sendThreadMention, sendThreadReply, startThread, verifiedCountBy, assertNoLocalPlaintext, backToWorkspace, editDocumentBody, editTaskDescription, expectRendered, expectDocRendered, expectOriginalMessage, openRecentConversation, visibleVerifiedRecord, expectStatus, invite, login, revealInviteLanding, trustInviteForConnect, openExactWorkspace, expectNewThreadComposerLocked, checkAccessAfterGrant, confirmPendingAccess, clickSyncControl, removeMember, openPanel, sendMessage, syncAndAwaitState, verifiedRecord, visible, waitUntil, logout, passAccessGate, finishManualSync, openReturningMemberWorkspace } from './ui';
 import { bootstrapIdentities, checkDurableIdentities, runSqlInRunPostgres } from './identities';
 import { towerQuery, apControl, apGet, apHasExecutable, apDailyLogs, apInspect, apSnapshot, emissionCounts, latestInstruction, threadDigestFromTower, windowAudits } from './ap';
 import { BOT_QUESTION, BOT_QUESTION_MODE, CONTROL_PATHS, heldSince, acceptInviteBody, activeSubscriptionProblems, nstackConnectBody, judgeEmissions, judgeThreadReadBinding, lockBody, parseInviteToken, restoreBody, tokenFromInviteLink, tokenMismatches } from './bot';
@@ -373,7 +373,7 @@ async function milestone1(runId: string, flags: Map<string, string>) {
     await session.step('M1.9', async () => {
       const passphrase = randomBytes(18).toString('base64url');
       session.secretsInMemory.push(passphrase);
-      await openPanel(A);
+      await openRecoveryBackup(A);
       await $(A, 'backupPassphrase').fill(passphrase);
       await $(A, 'exportBackup').click();
       await visible(A, 'backupText');
@@ -382,6 +382,7 @@ async function milestone1(runId: string, flags: Map<string, string>) {
       const A2 = await open('A2', 'webA', ids.userA);
       await login(A2);
       await openExactWorkspace(A2, connectUrl ?? A2.origin, workspaceId);
+      await openRecoveryBackup(A2);
       await $(A2, 'backupPassphrase').fill(passphrase);
       await $(A2, 'restoreText').fill(backup);
       await $(A2, 'restoreBackup').click();
@@ -816,7 +817,7 @@ async function milestone2(runId: string, flags: Map<string, string>) {
       // A2: a second device of the same identity (recovery backup), so its roll still grants the bot (G3).
       const passphrase = randomBytes(18).toString('base64url');
       session.secretsInMemory.push(passphrase);
-      await openPanel(A);
+      await openRecoveryBackup(A);
       await $(A, 'backupPassphrase').fill(passphrase);
       await $(A, 'exportBackup').click();
       await visible(A, 'backupText');
@@ -826,6 +827,7 @@ async function milestone2(runId: string, flags: Map<string, string>) {
       profiles.push(A2);
       await login(A2);
       await openExactWorkspace(A2, connectUrl ?? A2.origin, workspaceId);
+      await openRecoveryBackup(A2);
       await $(A2, 'backupPassphrase').fill(passphrase);
       await $(A2, 'restoreText').fill(backup);
       await $(A2, 'restoreBackup').click();
