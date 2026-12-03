@@ -21,7 +21,7 @@ import { LOGIN_SETTLE_MS, Session, expectDocRendered, expectSignedInAs, login, r
 import { chromium } from 'playwright';
 import { heldSince, acceptInviteBody, activeSubscriptionProblems, nstackConnectBody, judgeEmissions, judgeThreadReadBinding, lockBody, parseBrokerAudits, parseInviteToken, parseToolAudits, recordsDigest, restoreBody, splitEmissionQueries, tokenFromInviteLink, tokenMismatches, type ClaimRow, type ToolAudit } from './workflow/bot';
 import { assertNpub, bootstrapIdentities, bootstrapSql, durableIdentityQuery, parseBootstrapOutput, parseDurableRows } from './workflow/identities';
-import { e1ExecutorEnv } from './lib';
+import { e1ExecutorEnv, toolPolicyEnvProblem } from './lib';
 import { attachSigner, secretOf } from './web-contexts';
 
 const COMMIT = 'a'.repeat(40);
@@ -475,11 +475,22 @@ describe('durable identity precondition', () => {
 });
 
 describe('restricted executor env', () => {
-  test('only the mode flag, and only for egress-v1 model runs', () => {
+  test('the mode flag and the isolated tool policy (H64), only for egress-v1 model runs', () => {
     expect(e1ExecutorEnv({ topology: 'egress-v1', model: { id: 'm' } })).toEqual([]);
-    expect(e1ExecutorEnv({ topology: 'egress-v1', model: { id: 'm' }, e1Executor: true })).toEqual(['-e', 'WINGMAN_E1_RESTRICTED_EXECUTOR_HOST=1']);
+    expect(e1ExecutorEnv({ topology: 'egress-v1', model: { id: 'm' }, e1Executor: true })).toEqual(['-e', 'WINGMAN_E1_RESTRICTED_EXECUTOR_HOST=1', '-e', 'ENC_ISO_PI_TOOL_POLICY=first_request_required']);
     expect(() => e1ExecutorEnv({ topology: 'egress-v1', e1Executor: true })).toThrow();
     expect(() => e1ExecutorEnv({ model: { id: 'm' }, e1Executor: true })).toThrow();
+  });
+  test('H64 M2.0 gate: exactly one ENC_ISO_PI_TOOL_POLICY entry with the expected value', () => {
+    const base = ['WINGMAN_E1_RESTRICTED_EXECUTOR_HOST=1', 'ENC_ISO_MODEL_ID=m'];
+    expect(toolPolicyEnvProblem([...base, 'ENC_ISO_PI_TOOL_POLICY=first_request_required'])).toBeNull();
+    expect(toolPolicyEnvProblem(base)).toContain('found 0'); // stale / non-recreated AP: default tool mode
+    expect(toolPolicyEnvProblem([...base, 'ENC_ISO_PI_TOOL_POLICY=first_required'])).toContain('unexpected value');
+    expect(toolPolicyEnvProblem([...base, 'ENC_ISO_PI_TOOL_POLICY=first_request_required', 'ENC_ISO_PI_TOOL_POLICY=first_request_required'])).toContain('found 2');
+    expect(toolPolicyEnvProblem([...base, 'ENC_ISO_PI_TOOL_POLICY='])).toContain('unexpected value');
+    // The env the harness gives e1Executor containers passes the gate.
+    const flags = e1ExecutorEnv({ topology: 'egress-v1', model: { id: 'm' }, e1Executor: true }).filter((_, i) => i % 2 === 1);
+    expect(toolPolicyEnvProblem(flags)).toBeNull();
   });
 });
 

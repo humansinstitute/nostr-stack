@@ -297,7 +297,11 @@ describe('verified model download (concurrency-safe)', () => {
 });
 
 describe('standalone model smoke assertions', () => {
-  const ok = { plain: { status: 200, finish: 'stop', content: 'pong', tool_calls: [] }, tool: { status: 200, finish: 'tool_calls', content: '', tool_calls: ['get_time'] } };
+  const ok = {
+    plain: { status: 200, finish: 'stop', content: 'pong', tool_calls: [] },
+    tool: { status: 200, finish: 'tool_calls', content: '', tool_calls: ['get_time'] },
+    required: { status: 200, finish: 'tool_calls', content: '', tool_calls: ['get_time'] },
+  };
   test('passes only for the exact expected outcome', () => {
     expect(assessModelSmoke(ok)).toEqual([]);
     expect(assessModelSmoke({ ...ok, plain: { ...ok.plain, content: 'Pong.' } })).toEqual([]);
@@ -308,6 +312,14 @@ describe('standalone model smoke assertions', () => {
     expect(assessModelSmoke({ ...ok, plain: { ...ok.plain, finish: 'length' } })).toHaveLength(1);
     expect(assessModelSmoke({ ...ok, tool: { ...ok.tool, tool_calls: [] } })).toHaveLength(1);
     expect(assessModelSmoke({ ...ok, tool: { ...ok.tool, finish: 'stop', tool_calls: ['other'] } })).toHaveLength(2);
-    expect(assessModelSmoke({ plain: { status: 500 }, tool: { status: 401 } }).length).toBeGreaterThanOrEqual(4);
+    expect(assessModelSmoke({ plain: { status: 500 }, tool: { status: 401 }, required: { status: 400 } }).length).toBeGreaterThanOrEqual(7);
+  });
+  test('H64: tool_choice "required" must be honoured even for a prompt that needs no tool', () => {
+    // A server that ignores "required" answers the pong prompt directly.
+    expect(assessModelSmoke({ ...ok, required: { status: 200, finish: 'stop', content: 'pong', tool_calls: [] } })).toEqual([
+      'required: expected finish_reason tool_calls, got stop', 'required: expected a get_time call, got []',
+    ]);
+    // A server that rejects the parameter.
+    expect(assessModelSmoke({ ...ok, required: { status: 400 } })).toContain('required: HTTP 400');
   });
 });

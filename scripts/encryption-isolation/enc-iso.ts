@@ -872,7 +872,9 @@ const call = async (body) => { const t = Date.now(); const r = await fetch(base 
 const plain = await call({ model: '${LOCAL_MODEL.id}', messages: [{ role: 'user', content: 'Reply with exactly the word: pong' }], max_tokens: 16, temperature: 0 });
 const tool = await call({ model: '${LOCAL_MODEL.id}', messages: [{ role: 'user', content: 'What time is it? Use the get_time tool.' }], max_tokens: 64, temperature: 0,
   tools: [{ type: 'function', function: { name: 'get_time', description: 'Returns the current time', parameters: { type: 'object', properties: {} } } }] });
-console.log(JSON.stringify({ plain, tool }));
+const required = await call({ model: '${LOCAL_MODEL.id}', messages: [{ role: 'user', content: 'Reply with exactly the word: pong' }], max_tokens: 64, temperature: 0, tool_choice: 'required',
+  tools: [{ type: 'function', function: { name: 'get_time', description: 'Returns the current time', parameters: { type: 'object', properties: {} } } }] });
+console.log(JSON.stringify({ plain, tool, required }));
 process.exit(0);`;
   const out = await must(['docker', 'exec', row.id, 'bun', '-e', script], { timeoutMs: 600_000 });
   const result = JSON.parse(out.split('\n').at(-1)!);
