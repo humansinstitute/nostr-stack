@@ -343,15 +343,26 @@ export async function editTaskDescription(profile: Profile, taskTitle: string, t
 
 /** Document body: mode chip (enter edit, takes the lease) -> type -> mode chip (save and exit). */
 /**
- * Document body edit through the normal mode chip, state-aware: the chip is clicked only when the document is not
- * already editing (a new document opens editing, so a first chip click would save and exit). Then wait for the held
+ * Document body edit through the normal mode chip, state-aware: wait for a terminal access state (never decide while
+ * 'acquiring'); the chip is clicked only from 'ready' (a new or resumed document is already editing, and a chip click
+ * there would save and exit). Then wait for the held
  * edit state AND an editable mode ('rich' or 'block'; the 'preview' surface and its placeholder are not ready).
  * Rich: fill the editor. Block: the "Start writing…" placeholder (empty doc) or its single existing block (several ->
  * fail), type into the block textarea and commit (Ctrl+Enter). Then the chip saves and exits.
  */
 export async function editDocumentBody(profile: Profile, text: string) {
   const docState = () => profile.page.evaluate(() => { const c: any = (window as any).Alpine?.store?.('chat'); return { access: c?.docEditAccessState ?? null, mode: c?.docEditorMode ?? null }; });
-  if ((await docState()).access !== 'editing') await $(profile, 'docModeChip').first().click();
+  // Decide only on a TERMINAL access state: the chip is disabled while 'acquiring' and Playwright's click waits for it to
+  // enable, so clicking during an in-flight acquire would land in the 'editing' branch (save and exit).
+  await profile.page.waitForFunction(() => (window as any).Alpine?.store?.('chat')?.docEditAccessState !== 'acquiring', null, { timeout: 30_000 })
+    .catch(() => { throw new Error('document edit access still acquiring after 30s'); });
+  const first = await docState();
+  const alreadyEditable = first.access === 'editing' && (first.mode === 'rich' || first.mode === 'block');
+  if (!alreadyEditable) {
+    if (first.access === 'editing') { /* editing but still preview: wait below for the mode, never click (would save and exit) */ }
+    else if (first.access === 'ready') await $(profile, 'docModeChip').first().click();
+    else throw new Error(`document not editable from access state ${first.access} (mode ${first.mode})`);
+  }
   await profile.page.waitForFunction(() => { const c: any = (window as any).Alpine?.store?.('chat');
     return c?.docEditAccessState === 'editing' && (c?.docEditorMode === 'rich' || c?.docEditorMode === 'block'); }, null, { timeout: 30_000 })
     .catch(async () => { const st = await docState().catch(() => null); throw new Error(`document not editable (edit lease not held or editor not ready): ${JSON.stringify(st)}`); });

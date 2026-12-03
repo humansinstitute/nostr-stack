@@ -347,6 +347,14 @@ describe('selector contract and step logic', () => {
     for (const key of ['docBlockPlaceholder', 'docBlock', 'docBlockEditor'] as const) expect(checkSelectors(html).present).toContain(key);
   });
 
+  test('document edit entry never decides while acquiring (chip click would wait for enable and save/exit)', () => {
+    const src = readFileSync(new URL('./workflow/ui.ts', import.meta.url), 'utf8');
+    const fn = src.slice(src.indexOf('export async function editDocumentBody'), src.indexOf('export async function expectStatus'));
+    expect(fn.indexOf("!== 'acquiring'")).toBeGreaterThan(-1);
+    expect(fn.indexOf("!== 'acquiring'")).toBeLessThan(fn.indexOf("$(profile, 'docModeChip').first().click()"));
+    expect(fn).toContain("first.access === 'ready'");
+  });
+
   test('thread view close: M1.2 needs it and its marker is the thread close button class', () => {
     expect(STEPS.find((s) => s.id === 'M1.2')!.needs).toContain('threadClose');
     expect(checkSelectors('<button class="thread-close-btn"></button>').present).toContain('threadClose');
