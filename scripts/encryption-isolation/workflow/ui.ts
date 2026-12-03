@@ -261,6 +261,46 @@ export async function expectNewThreadComposerLocked(profile: Profile, timeout = 
   await closeOpenThread(profile);
 }
 
+/** The app's own result after a holder confirms a recipient (web e1-workspace-manager confirmE1PendingAccess). */
+export const ACCESS_SHARED_NOTICE = 'Access shared. They can open the workspace after their device verifies it.';
+
+/**
+ * The holder's normal "Confirm and share" for exactly one pending recipient of exactly this workspace, awaited to the app's
+ * own completion (M1-24: a recipient Check access sent right after the click ran before the grant existed). Done only when
+ * the recipient's row is gone, the card shows the Access shared notice, the panel is no longer busy (Refresh enabled) and
+ * this holder saw Tower answer this workspace's grant POST with 2xx after the click. A visible card error fails at once,
+ * leaving the row for evidence; nothing is retried. Only then may the recipient run its single Check access.
+ */
+export async function confirmPendingAccess(holder: Profile, recipientNpub: string, workspaceId: string, timeout = 60_000): Promise<string> {
+  const card = $(holder, 'accessCard').first();
+  const shown = await card.getAttribute('data-workspace-id');
+  if (shown !== workspaceId) throw new Error(`encryption card shows workspace ${shown ?? 'none'}, expected ${workspaceId}`);
+  const row = card.locator(`${UI.pendingItem.selector}[data-recipient-npub="${recipientNpub}"]`);
+  const rows = await row.count();
+  if (rows !== 1) throw new Error(`pending access: expected exactly one row for ${recipientNpub.slice(0, 16)}…, found ${rows}`);
+  const before = await visibleAccessError(card);
+  if (before) throw new Error(`encryption card shows an error before confirming: ${before}`);
+  const notice = card.locator(UI.notice.selector);
+  const refresh = card.locator(UI.refreshPending.selector);
+  const clickedAt = new Date().toISOString();
+  await row.locator(UI.confirmAccess.selector).click();
+  let error = '';
+  await waitUntil(async () => {
+    error = await visibleAccessError(card);
+    if (error) return true;
+    if ((await row.count()) !== 0 || !(await notice.isVisible())) return false;
+    return ((await notice.textContent()) ?? '').trim() === ACCESS_SHARED_NOTICE && (await refresh.isEnabled());
+  }, timeout, `the holder confirmation for ${recipientNpub.slice(0, 16)}…`)
+    .catch(() => { throw new Error('holder confirmation did not complete within the bound (row, notice or busy state unchanged)'); });
+  if (error) throw new Error(`holder confirmation reported: ${error}`);
+  const path = `/api/v4/flightdeck-pg/workspaces/${workspaceId}/encryption/grants`;
+  const grants = holder.responses.filter((r) => r.at >= clickedAt && r.method === 'POST' && new URL(r.url).pathname === path);
+  if (!grants.length || grants.some((r) => r.status < 200 || r.status >= 300)) {
+    throw new Error(`holder confirmation was not acknowledged by Tower (grant POST statuses: ${grants.map((r) => r.status).join(',') || 'none'})`);
+  }
+  return `holder confirmed ${recipientNpub.slice(0, 16)}… (${grants.length} grant POST 2xx)`;
+}
+
 /**
  * After a holder confirms: the join banner's Check access while it is still shown (pending invite in this tab),
  * otherwise Settings > Encryption Check access for the selected workspace. Both are normal controls.

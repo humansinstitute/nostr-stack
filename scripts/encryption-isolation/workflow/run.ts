@@ -23,7 +23,7 @@ import { STEPS, UI, blockedSteps, checkSelectors, forcedRollProblems, postRevoca
 import { fingerprintDrift, guardRun, latestEgressProbeProblem, loadedSourceProblem, milestoneGateProblems, newestSourceMtime, observeFingerprint, parseGateManifest, type Component, type Fingerprint, type GateManifest, type Milestone } from './gates';
 import { SIGNER_KIND, dumpProfileLocal, keyMaterialFindings, openProfile, pageSurface, safeScreenshot, scanProfileRequests, writeProfileEvidence, type Profile } from './browser';
 import { ownedContainerId, scanServerSide } from './server-scan';
-import { $, STATUS_TEXT, Session, expandCollapsedTaskLanes, visibleProblems, completeWriteContextIfShown, completeNewDocContextIfNeeded, goDocs, goTasks, expectDocBody, expectTaskBody, createEncryptedWorkspace, rotateKey, sendThreadMention, sendThreadReply, startThread, verifiedCountBy, assertNoLocalPlaintext, backToWorkspace, editDocumentBody, editTaskDescription, expectRendered, expectDocRendered, expectOriginalMessage, openRecentConversation, visibleVerifiedRecord, expectStatus, invite, login, revealInviteLanding, trustInviteForConnect, openExactWorkspace, expectNewThreadComposerLocked, checkAccessAfterGrant, clickSyncControl, removeMember, openPanel, sendMessage, syncAndAwaitState, verifiedRecord, visible, waitUntil } from './ui';
+import { $, STATUS_TEXT, Session, expandCollapsedTaskLanes, visibleProblems, completeWriteContextIfShown, completeNewDocContextIfNeeded, goDocs, goTasks, expectDocBody, expectTaskBody, createEncryptedWorkspace, rotateKey, sendThreadMention, sendThreadReply, startThread, verifiedCountBy, assertNoLocalPlaintext, backToWorkspace, editDocumentBody, editTaskDescription, expectRendered, expectDocRendered, expectOriginalMessage, openRecentConversation, visibleVerifiedRecord, expectStatus, invite, login, revealInviteLanding, trustInviteForConnect, openExactWorkspace, expectNewThreadComposerLocked, checkAccessAfterGrant, confirmPendingAccess, clickSyncControl, removeMember, openPanel, sendMessage, syncAndAwaitState, verifiedRecord, visible, waitUntil } from './ui';
 import { bootstrapIdentities, checkDurableIdentities, runSqlInRunPostgres } from './identities';
 import { towerQuery, apControl, apGet, apHasExecutable, apDailyLogs, apInspect, apSnapshot, emissionCounts, latestInstruction, threadDigestFromTower, windowAudits } from './ap';
 import { BOT_QUESTION, BOT_QUESTION_MODE, CONTROL_PATHS, heldSince, acceptInviteBody, activeSubscriptionProblems, nstackConnectBody, judgeEmissions, judgeThreadReadBinding, lockBody, parseInviteToken, restoreBody, tokenFromInviteLink, tokenMismatches } from './bot';
@@ -262,7 +262,8 @@ async function milestone1(runId: string, flags: Map<string, string>) {
       await row.waitFor({ state: 'visible', timeout: 60_000 });
       const history = $(A, 'shareHistory');
       if (!(await history.isChecked())) throw new Error('share-history is not checked by default');
-      await row.locator(UI.confirmAccess.selector).click();
+      // H37: B's single Check access runs only after A's confirmation completed (M1-24 race).
+      const confirmed = await confirmPendingAccess(A, B.npub, workspaceId);
       const access = await checkAccessAfterGrant(B);
       // Check access is what turns B's status to 'Key held' (it reads 'Locked' after a boot); require it before any B step.
       await openPanel(B);
@@ -273,7 +274,7 @@ async function milestone1(runId: string, flags: Map<string, string>) {
       await expectTaskBody(B, canaries.taskTitle, canaries.taskBody, 90_000);
       await expectDocBody(B, canaries.docTitle, canaries.docBody, 90_000, docId, A.npub);
       await shot(B, 'm1-4-history');
-      return `access checked via ${access}; original message via ${via}; doc ${docId}`;
+      return `${confirmed}; access checked via ${access}; original message via ${via}; doc ${docId}`;
     });
 
     await session.step('M1.5', async () => {
@@ -989,7 +990,7 @@ async function failures(runId: string, flags: Map<string, string>) {
       await $(A, 'refreshPending').click();
       const row = $(A, 'pendingItem').and(A.page.locator(`[data-recipient-npub="${B.npub}"]`));
       await row.waitFor({ state: 'visible', timeout: 60_000 });
-      await row.locator(UI.confirmAccess.selector).click();
+      await confirmPendingAccess(A, B.npub, workspaceId);
       await clickSyncControl(B, 'checkAccess');
       await expectRendered(B, canaries.message, A.npub, 90_000);
       const results: Record<string, string> = {};
