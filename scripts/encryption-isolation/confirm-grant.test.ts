@@ -221,7 +221,10 @@ describe('call sites and contract', () => {
     expect(m14.indexOf('checkAccessAfterGrant(B)')).toBeGreaterThan(m14.indexOf('confirmPendingAccess(A, B.npub, workspaceId)'));
     expect(m14.match(/checkAccessAfterGrant\(B\)/g)).toHaveLength(1);
     const f1 = run.slice(run.indexOf("session.step('F.1'"), run.indexOf('for (const variant of TAMPER_VARIANTS)'));
-    expect(f1.indexOf("clickSyncControl(B, 'checkAccess')")).toBeGreaterThan(f1.indexOf('confirmPendingAccess(A, B.npub, workspaceId)'));
+    // H51: F.1 uses the same single Check access as M1.4 (checkAccessAfterGrant) after the barrier.
+    expect(f1.indexOf('checkAccessAfterGrant(B)')).toBeGreaterThan(f1.indexOf('confirmPendingAccess(A, B.npub, workspaceId)'));
+    expect(f1.match(/checkAccessAfterGrant\(B\)/g)).toHaveLength(1);
+    expect(f1).not.toContain("clickSyncControl(B, 'checkAccess')");
     for (const block of [m14, f1]) expect(block).not.toContain('UI.confirmAccess.selector');
   });
   test('steps using the barrier need its selectors', () => {

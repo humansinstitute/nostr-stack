@@ -23,7 +23,7 @@ import { STEPS, UI, blockedSteps, checkSelectors, forcedRollProblems, postRevoca
 import { fingerprintDrift, guardRun, latestEgressProbeProblem, loadedSourceProblem, milestoneGateProblems, newestSourceMtime, observeFingerprint, parseGateManifest, type Component, type Fingerprint, type GateManifest, type Milestone } from './gates';
 import { SIGNER_KIND, dumpProfileLocal, keyMaterialFindings, openProfile, pageSurface, safeScreenshot, scanProfileRequests, writeProfileEvidence, type Profile } from './browser';
 import { ownedContainerId, scanServerSide } from './server-scan';
-import { $, STATUS_TEXT, Session, openRecoveryBackup, expandCollapsedTaskLanes, visibleProblems, completeWriteContextIfShown, completeNewDocContextIfNeeded, goDocs, goTasks, expectDocBody, expectTaskBody, createEncryptedWorkspace, rotateKey, sendThreadMention, sendThreadReply, startThread, verifiedCountBy, assertNoLocalPlaintext, backToWorkspace, editDocumentBody, editTaskDescription, expectRendered, expectDocRendered, expectOriginalMessage, openRecentConversation, visibleVerifiedRecord, expectStatus, invite, login, revealInviteLanding, trustInviteForConnect, openExactWorkspace, expectNewThreadComposerLocked, checkAccessAfterGrant, confirmPendingAccess, clickSyncControl, removeMember, openPanel, sendMessage, syncAndAwaitState, verifiedRecord, visible, waitUntil, logout, passAccessGate, finishManualSync, openReturningMemberWorkspace } from './ui';
+import { $, STATUS_TEXT, Session, openRecoveryBackup, openInboxConversation, returnAfterReload, expandCollapsedTaskLanes, visibleProblems, completeWriteContextIfShown, completeNewDocContextIfNeeded, goDocs, goTasks, expectDocBody, expectTaskBody, createEncryptedWorkspace, rotateKey, sendThreadMention, sendThreadReply, startThread, verifiedCountBy, assertNoLocalPlaintext, backToWorkspace, editDocumentBody, editTaskDescription, expectRendered, expectDocRendered, expectOriginalMessage, openRecentConversation, visibleVerifiedRecord, expectStatus, invite, login, revealInviteLanding, trustInviteForConnect, openExactWorkspace, expectNewThreadComposerLocked, checkAccessAfterGrant, confirmPendingAccess, clickSyncControl, removeMember, openPanel, sendMessage, syncAndAwaitState, verifiedRecord, visible, waitUntil, logout, passAccessGate, finishManualSync, openReturningMemberWorkspace } from './ui';
 import { bootstrapIdentities, checkDurableIdentities, runSqlInRunPostgres } from './identities';
 import { towerQuery, apControl, apGet, apHasExecutable, apDailyLogs, apInspect, apSnapshot, emissionCounts, latestInstruction, threadDigestFromTower, windowAudits } from './ap';
 import { BOT_QUESTION, BOT_QUESTION_MODE, CONTROL_PATHS, heldSince, acceptInviteBody, activeSubscriptionProblems, nstackConnectBody, judgeEmissions, judgeThreadReadBinding, lockBody, parseInviteToken, restoreBody, tokenFromInviteLink, tokenMismatches } from './bot';
@@ -1003,38 +1003,58 @@ async function failures(runId: string, flags: Map<string, string>) {
       // that modal first and intercepted sendMessage's own click (failures-1 F.1).
       await sendMessage(A, canaries.message);
       await expectRendered(A, canaries.message, A.npub);
+      // H51: the original message's record id (as M1.2); every B render and tamper check below is bound to it.
+      const messageId = (await visibleVerifiedRecord(A, canaries.message, A.npub).first().getAttribute('data-record-id')) ?? '';
+      if (!/^[0-9a-f-]{36}$/i.test(messageId)) throw new Error('verified message row exposes no record id');
+      // H51: B joins through the proven M1.3 path; B only reads here, so no writer grant.
       await login(B);
-      await invite(A, B, B.npub, session.secretsInMemory, { workspaceId, inviterHex: ids.userA.pubkeyHex, trustedTowerOrigin: connectUrl ?? A.origin });
+      const link = await invite(A, B, B.npub, session.secretsInMemory, { workspaceId, inviterHex: ids.userA.pubkeyHex, trustedTowerOrigin: connectUrl ?? A.origin });
+      trustInviteForConnect(link, { workspaceId, inviterHex: ids.userA.pubkeyHex, trustedTowerOrigin: connectUrl ?? A.origin });
       await login(B);
+      await visible(B, 'joinBanner');
+      await revealInviteLanding(B);
       await $(B, 'acceptInvite').click();
+      await visible(B, 'checkAccess');
+      await openExactWorkspace(B, connectUrl ?? B.origin, workspaceId);
+      // M1.4: the holder confirms; then B's single Check access, Key held, and the original message bound to its record id.
       await openPanel(A);
       await $(A, 'refreshPending').click();
       const row = $(A, 'pendingItem').and(A.page.locator(`[data-recipient-npub="${B.npub}"]`));
       await row.waitFor({ state: 'visible', timeout: 60_000 });
       await confirmPendingAccess(A, B.npub, workspaceId);
-      await clickSyncControl(B, 'checkAccess');
-      await expectRendered(B, canaries.message, A.npub, 90_000);
+      await checkAccessAfterGrant(B);
+      await openPanel(B);
+      await expectStatus(B, STATUS_TEXT.unlocked, 60_000);
+      await expectOriginalMessage(B, messageId, canaries.message, A.npub);
       const results: Record<string, string> = {};
+      const returns: string[] = [];
       for (const variant of TAMPER_VARIANTS) {
+        // H51: reload, then the normal return (exact gate/UUID, Unlock + required manual sync as needed) BEFORE the tamper starts, so the strict
+        // no-write window covers only the tampered pull; the pull is triggered by the normal Inbox open of the original conversation.
+        await B.page.reload({ waitUntil: 'domcontentloaded' });
+        returns.push(await returnAfterReload(B, workspaceId));
         const seen: string[] = [];
         const stop = await tamperPulls(B.context, /\/api\/v4\/flightdeck-pg\/workspaces\/[^/]+\/channels\/[^/]+\/messages/, variant, extra.userC.pubkeyHex, seen);
-        const writesBefore = B.requests.filter((q) => q.method !== 'GET').length;
-        await B.page.reload({ waitUntil: 'domcontentloaded' });
-        await login(B);
-        await waitUntil(() => seen.length > 0, 60_000, `a pulled E1 row to tamper (${variant})`);
-        const tampered = B.page.locator(`[data-record-id="${seen[0]}"]`);
-        await waitUntil(async () => (await tampered.count()) === 0 || (await tampered.first().getAttribute('data-e1-state')) !== 'verified', 30_000, `tampered row not verified (${variant})`)
-          .catch(() => { throw new Error(`tampered row rendered as verified (${variant})`); });
-        if (await verifiedRecord(B, canaries.message).count()) throw new Error(`tampered message canary rendered as verified (${variant})`);
-        if (B.requests.filter((q) => q.method !== 'GET').length !== writesBefore) throw new Error(`B wrote after a tampered pull (${variant})`);
-        await stop();
-        results[variant] = (await tampered.count()) ? String(await tampered.first().getAttribute('data-e1-state')) : 'not rendered';
+        try {
+          const writesBefore = B.requests.filter((q) => q.method !== 'GET').length;
+          await openInboxConversation(B, canaries.message);
+          await waitUntil(() => seen.length > 0, 60_000, `a pulled E1 row to tamper (${variant})`);
+          if (seen[0] !== messageId) throw new Error(`the tampered pulled row is not the original message (${variant})`);
+          const tampered = B.page.locator(`[data-record-id="${messageId}"]`);
+          await waitUntil(async () => (await tampered.count()) === 0 || (await tampered.first().getAttribute('data-e1-state')) !== 'verified', 30_000, `tampered row not verified (${variant})`)
+            .catch(() => { throw new Error(`tampered row rendered as verified (${variant})`); });
+          if (await verifiedRecord(B, canaries.message).count()) throw new Error(`tampered message canary rendered as verified (${variant})`);
+          if (B.requests.filter((q) => q.method !== 'GET').length !== writesBefore) throw new Error(`B wrote after a tampered pull (${variant})`);
+          results[variant] = (await tampered.count()) ? String(await tampered.first().getAttribute('data-e1-state')) : 'not rendered';
+        } finally {
+          await stop();
+        }
       }
       await B.page.reload({ waitUntil: 'domcontentloaded' });
-      await login(B);
-      await expectRendered(B, canaries.message, A.npub, 90_000);
-      injections.F1 = { kind: 'harness response tamper on B pulls', results };
-      return `tampered rows: ${JSON.stringify(results)}; clean pull verified again`;
+      returns.push(await returnAfterReload(B, workspaceId));
+      await expectOriginalMessage(B, messageId, canaries.message, A.npub);
+      injections.F1 = { kind: 'harness response tamper on B pulls', results, returns };
+      return `tampered rows: ${JSON.stringify(results)}; returns ${returns.join(',')}; clean pull verified again`;
     });
 
     await session.step('F.2', async () => {
