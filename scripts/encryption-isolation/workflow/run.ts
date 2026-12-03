@@ -176,7 +176,7 @@ async function milestone1(runId: string, flags: Map<string, string>) {
   const profiles: Profile[] = [];
   session.onFailure = (id) => captureFailure(session, profiles, evidence, id);
   const open = async (name: string, role: 'webA' | 'webB', identity: Identity) => {
-    const profile = await openProfile({ name, origin: run.config.urls[role], identity, profileDir: join(run.dir, 'browsers', `workflow-${name}-${stamp()}`), towerOrigin, headed });
+    const profile = await openProfile({ name, origin: run.config.urls[role], identity, profileDir: join(run.dir, 'browsers', `workflow-${name}-${stamp()}`), towerOrigin, headed, extraAllowed: [run.config.urls.relay] });
     profiles.push(profile);
     return profile;
   };
@@ -661,7 +661,7 @@ async function milestone2(runId: string, flags: Map<string, string>) {
       return `AP ${inspect.image.slice(0, 19)} started ${inspect.startedAt}; restricted executor, pinned model env, private tmpfs, no swap`;
     });
 
-    const A = await openProfile({ name: 'A', origin: run.config.urls.webA, identity: ids.userA, profileDir: join(run.dir, 'browsers', `workflow2-A-${stamp()}`), towerOrigin: run.config.urls.tower, headed: flags.has('headed') });
+    const A = await openProfile({ name: 'A', origin: run.config.urls.webA, identity: ids.userA, profileDir: join(run.dir, 'browsers', `workflow2-A-${stamp()}`), towerOrigin: run.config.urls.tower, headed: flags.has('headed'), extraAllowed: [run.config.urls.relay] });
     profiles.push(A);
 
     await session.step('M2.1', async () => {
@@ -781,7 +781,7 @@ async function milestone2(runId: string, flags: Map<string, string>) {
       await visible(A, 'backupText');
       const backup = await $(A, 'backupText').inputValue();
       session.secretsInMemory.push(backup);
-      const A2 = await openProfile({ name: 'A2', origin: run.config.urls.webA, identity: ids.userA, profileDir: join(run.dir, 'browsers', `workflow2-A2-${stamp()}`), towerOrigin: run.config.urls.tower, headed: flags.has('headed') });
+      const A2 = await openProfile({ name: 'A2', origin: run.config.urls.webA, identity: ids.userA, profileDir: join(run.dir, 'browsers', `workflow2-A2-${stamp()}`), towerOrigin: run.config.urls.tower, headed: flags.has('headed'), extraAllowed: [run.config.urls.relay] });
       profiles.push(A2);
       await login(A2);
       await openExactWorkspace(A2, connectUrl ?? A2.origin, workspaceId);
@@ -936,7 +936,7 @@ async function failures(runId: string, flags: Map<string, string>) {
   const injections: Record<string, unknown> = {};
   const dirA = join(run.dir, 'browsers', `workflow-f-A-${stamp()}`);
   const open = async (name: string, role: 'webA' | 'webB', identity: Identity, profileDir: string) => {
-    const profile = await openProfile({ name, origin: run.config.urls[role], identity, profileDir, towerOrigin: run.config.urls.tower, headed });
+    const profile = await openProfile({ name, origin: run.config.urls[role], identity, profileDir, towerOrigin: run.config.urls.tower, headed, extraAllowed: [run.config.urls.relay] });
     profiles.push(profile);
     return profile;
   };

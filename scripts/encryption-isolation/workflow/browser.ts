@@ -9,6 +9,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { chromium, type BrowserContext, type Page, type Request, type Response } from 'playwright';
 import { attachSigner, secretOf } from '../web-contexts';
+import { egressLaunchOptions, installEgressBoundary, startDenyProxy, type EgressAudit } from './egress';
 import type { Identity } from '../lib';
 import { SENSITIVE_SELECTORS } from './contract';
 import type { CanaryHit, CanaryScanner } from './canaries';
@@ -33,18 +34,29 @@ export type Profile = {
   /** Models a user switching accounts inside the same signer provider. */
   switchIdentity: (identity: Identity) => void;
   signerCalls: { op: string; kind?: number; allowed: boolean }[];
+  /** Browser egress boundary counts (allowed total; blocked by scheme://host:port only). */
+  egress: EgressAudit;
 };
 
 export async function openProfile(input: {
   name: string; origin: string; identity: Identity; profileDir: string; towerOrigin: string; headed?: boolean;
+  /** Further exact run-owned origins the browser may reach (e.g. the isolated relay); everything else is denied. */
+  extraAllowed?: readonly string[];
 }): Promise<Profile> {
   mkdirSync(input.profileDir, { recursive: true });
+  // Egress boundary before any navigation: deny proxy at launch, then the route layer while only about:blank exists.
+  const egress: EgressAudit = { allowed: 0, blocked: {} };
+  const allowed = [input.origin, input.towerOrigin, ...(input.extraAllowed ?? [])];
+  const proxy = await startDenyProxy(egress);
   const context = await chromium.launchPersistentContext(input.profileDir, {
     channel: process.env.ENC_ISO_BROWSER_CHANNEL || 'chrome', headless: !input.headed, viewport: { width: 1280, height: 860 },
-  });
+    ...egressLaunchOptions(allowed, proxy),
+  }).catch(async (error) => { await proxy.close(); throw error; });
+  context.on('close', () => void proxy.close());
+  await installEgressBoundary(context, allowed, egress);
   let current = input.identity;
   const profile: Profile = {
-    name: input.name, origin: input.origin, npub: current.npub, context, page: null as unknown as Page, requests: [], responses: [], frames: [], stateBodies: [], signerCalls: [],
+    name: input.name, origin: input.origin, npub: current.npub, context, page: null as unknown as Page, requests: [], responses: [], frames: [], stateBodies: [], signerCalls: [], egress,
     switchIdentity: (identity) => { current = identity; profile.npub = identity.npub; },
   };
   await attachSigner(context, () => secretOf(current.nsec), input.origin, (entry) => profile.signerCalls.push(entry));
@@ -192,4 +204,5 @@ export function writeProfileEvidence(dir: string, profile: Profile) {
   writeFileSync(join(dir, `requests-${profile.name}.json`), JSON.stringify(profile.requests, null, 2) + '\n');
   writeFileSync(join(dir, `responses-${profile.name}.json`), JSON.stringify(profile.responses, null, 2) + '\n');
   writeFileSync(join(dir, `ws-frames-${profile.name}.json`), JSON.stringify(profile.frames, null, 2) + '\n');
+  writeFileSync(join(dir, `egress-${profile.name}.json`), JSON.stringify(profile.egress, null, 2) + '\n');
 }
