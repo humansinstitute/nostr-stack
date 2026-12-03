@@ -11,16 +11,21 @@
 //   bun scripts/encryption-isolation/enc-iso.ts stop <run> --only tower,webA,webB   (then `up --only tower` to restart)
 //   bun scripts/encryption-isolation/enc-iso.ts down <run>
 //   bun scripts/encryption-isolation/enc-iso.ts snapshot <run> <label>
+//   bun scripts/encryption-isolation/enc-iso.ts replace-autopilot <run> prepare --revision <40-hex Autopilot commit> --expect-files src/a.ts[,...]
+//   bun scripts/encryption-isolation/enc-iso.ts replace-autopilot <run> activate --image <sha256:id> [--recover] --confirm-quiesced
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createHash, randomBytes as nodeRandomBytes } from 'node:crypto';
 import { writeVerifiedStream } from './model-fetch';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import {
   RUN_LABEL, allocatePorts, assertNoForbiddenEnv, buildRunConfig, checkOwnedContainers, diffLiveSnapshots, emptyResources,
   envFileText, generateSecrets, isLiveName, isOwnedContainer, isOwnedName, isOwnedProcess, ownedDockerNames, ownerMarker,
   parseDockerPs, parseLabels, parseLsofPorts, relayEnv, runNames, seaweedEnv, storageInitEnv, towerEnv, validateRunId,
   egressPlan, formatForwardRule, LOCAL_MODEL, modelRunArgs, assessModelSmoke, canonicalWebRoot, parseWebDefines, webEnvText, e1ExecutorEnv,
-  MODEL_HOLD_PORT, modelHoldRunArgs, parseHoldLog, e1ExecutorLaunchArgs,
+  MODEL_HOLD_PORT, modelHoldRunArgs, parseHoldLog,
+  autopilotContainerArgs, autopilotOverlayFiles, autopilotOverlayDockerfile, assertReplacementImage, replacementIpCheck,
+  assertExpectedOverlayFiles, replaceAutopilotMode,
+  type AutopilotImageFacts,
   type LiveSnapshot, type ProcessRecord, type RunConfig, type RunResources, type RunSecrets,
 } from './lib';
 
@@ -433,14 +438,14 @@ async function modelFetch(runId: string) {
 }
 
 /** Numeric runtime uid/gid of the built Autopilot image (restricted executor tmpfs ownership). */
-async function imageRuntimeUser(runId: string, config: RunConfig): Promise<{ uid: number; gid: number } | null> {
+async function imageRuntimeUser(runId: string, config: RunConfig, image: string = config.names.autopilotImage): Promise<{ uid: number; gid: number } | null> {
   if (!config.e1Executor) return null;
   const n = config.names;
   if (!isOwnedName(runId, n.uidProbe)) throw new Error('uid probe name is not an owned run name');
   const out = await must(['docker', 'run', '--rm', '--name', n.uidProbe, ...LABEL(runId), '--network', 'none', '--cap-drop', 'ALL',
-    '--security-opt', 'no-new-privileges:true', '--read-only', '--entrypoint', 'id', n.autopilotImage, '-u'], { timeoutMs: 60_000 });
+    '--security-opt', 'no-new-privileges:true', '--read-only', '--entrypoint', 'id', image, '-u'], { timeoutMs: 60_000 });
   const gid = await must(['docker', 'run', '--rm', '--name', n.uidProbe, ...LABEL(runId), '--network', 'none', '--cap-drop', 'ALL',
-    '--security-opt', 'no-new-privileges:true', '--read-only', '--entrypoint', 'id', n.autopilotImage, '-g'], { timeoutMs: 60_000 });
+    '--security-opt', 'no-new-privileges:true', '--read-only', '--entrypoint', 'id', image, '-g'], { timeoutMs: 60_000 });
   return { uid: Number(out), gid: Number(gid) };
 }
 
@@ -528,7 +533,6 @@ async function upAutopilot(runId: string, config: RunConfig) {
   const hardened = ['--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true', '--dns', '127.0.0.1'];
   let modelIp: string | undefined;
   let modelGateIp: string | undefined;
-  const modelEnv: string[] = [];
   if (config.model) {
     if ((await run(['docker', 'image', 'inspect', LOCAL_MODEL.image])).code !== 0) {
       await must(['docker', 'pull', LOCAL_MODEL.image], { env: dockerEnv, timeoutMs: 1_800_000 });
@@ -542,16 +546,10 @@ async function upAutopilot(runId: string, config: RunConfig) {
     const gateId = loadState(runId).containers[n.modelHold]!;
     await must(['docker', 'network', 'connect', n.internalNetwork, gateId]);
     modelGateIp = await must(['docker', 'inspect', '-f', `{{(index .NetworkSettings.Networks "${n.internalNetwork}").IPAddress}}`, gateId]);
-    // Fixed endpoint facts for the runtime-owned Pi provider seam; the key is a read-only file, not env.
-    modelEnv.push('-e', `ENC_ISO_MODEL_BASE_URL=http://127.0.0.1:${config.ports.model}/v1`, '-e', `ENC_ISO_MODEL_ID=${LOCAL_MODEL.id}`,
-      '-e', 'ENC_ISO_MODEL_KEY_FILE=/run/secrets/enc-iso-model.key', '-v', `${modelKeyPath(runId)}:/run/secrets/enc-iso-model.key:ro`);
   }
-  await dockerRunOwned(runId, n.autopilot, [
-    '--network', n.internalNetwork, ...hardened, '-v', `${n.autopilotData}:/app/data`,
-    '-e', 'WINGMAN_ISOLATED_TEST_RUNTIME=1', '-e', `WAPP_TOWER_URL=${config.urls.tower}`,
-    '-e', `CONNECT_RELAYS=${config.urls.relay}`, '-e', `WINGMAN_BASE_URL=${config.urls.autopilot}`,
-    ...modelEnv, ...e1ExecutorEnv(config), ...e1ExecutorLaunchArgs(config, await imageRuntimeUser(runId, config)), n.autopilotImage,
-  ]);
+  await dockerRunOwned(runId, n.autopilot, autopilotContainerArgs({
+    config, modelKeyPath: modelKeyPath(runId), runtimeUser: await imageRuntimeUser(runId, config), image: n.autopilotImage,
+  }));
   const apId = loadState(runId).containers[n.autopilot]!;
   const apIp = await must(['docker', 'inspect', '-f', `{{(index .NetworkSettings.Networks "${n.internalNetwork}").IPAddress}}`, apId]);
   const plan = egressPlan(config, apIp, modelGateIp, MODEL_HOLD_PORT);
@@ -998,6 +996,14 @@ async function down(runId: string) {
       log(`removed image tag ${state.image.tag}`);
     } else if (id.code === 0) skipped.push(state.image.tag);
   }
+  // replace-autopilot candidate/backup tags: removed only while they still name the recorded image id.
+  for (const [tag, imageId] of Object.entries(state.extraImages ?? {})) {
+    const id = await run(['docker', 'image', 'inspect', '--format', '{{.Id}}', tag]);
+    if (id.code === 0 && id.out === imageId && tag.startsWith(`${n.autopilotImage}-`)) {
+      await must(['docker', 'image', 'rm', tag]);
+      log(`removed image tag ${tag}`);
+    } else if (id.code === 0) skipped.push(tag);
+  }
 
   const remaining = (await allContainers()).filter((row) => Object.values(loadState(runId).containers).includes(row.id));
   updateState(runId, (next) => {
@@ -1006,6 +1012,7 @@ async function down(runId: string) {
     next.networks = Object.fromEntries(Object.entries(next.networks ?? {}).filter(([name]) => skipped.includes(name)));
     next.volumes = Object.fromEntries(Object.entries(next.volumes ?? {}).filter(([name]) => skipped.includes(name)));
     if (next.image && !skipped.includes(next.image.tag)) next.image = null;
+    next.extraImages = Object.fromEntries(Object.entries(next.extraImages ?? {}).filter(([tag]) => skipped.includes(tag)));
   });
   if (skipped.length) { log(`identity mismatch, left untouched: ${skipped.join(', ')}`); process.exitCode = 3; }
 
@@ -1025,6 +1032,192 @@ async function down(runId: string) {
   log(`teardown complete; evidence and private secrets retained in ${p.dir} (delete with rm -rf after review)`);
 }
 
+// ---------- replace-autopilot (H52) ----------
+// Activates a reviewed Autopilot source change on an existing run without `up`/`down`: the new image is the exact current
+// run image plus the changed runtime files (built with no network), and only the owned Autopilot container and its sidecar
+// are replaced. Networks, volumes, broker, model, gate, Tower, web and the data volume are never touched.
+
+type AutopilotFacts = { image?: string; internalIp: string; brokerIp: string; modelIp?: string | null; modelGateIp?: string | null };
+type ReplaceConfig = RunConfig & { autopilot?: AutopilotFacts; autopilotActivations?: Array<Record<string, string>> };
+
+async function gitShowBytes(repo: string, revision: string, file: string): Promise<Uint8Array> {
+  const proc = Bun.spawn(['git', '-C', repo, 'show', `${revision}:${file}`], { stdout: 'pipe', stderr: 'pipe' });
+  const [bytes, code] = await Promise.all([new Response(proc.stdout).arrayBuffer(), proc.exited]);
+  if (code !== 0) throw new Error(`git show ${revision}:${file} failed`);
+  return new Uint8Array(bytes);
+}
+
+/** Network-none, read-only probe in an image (owned probe name, no mounts, no env from the run). */
+async function imageProbe(runId: string, config: RunConfig, image: string, entrypoint: string, args: string[], env: string[] = []) {
+  const n = config.names;
+  if (!isOwnedName(runId, n.uidProbe)) throw new Error('probe name is not an owned run name');
+  return must(['docker', 'run', '--rm', '--name', n.uidProbe, ...LABEL(runId), '--network', 'none', '--cap-drop', 'ALL',
+    '--security-opt', 'no-new-privileges:true', '--read-only', '--tmpfs', '/tmp:size=16m', ...env, '--entrypoint', entrypoint, image, ...args], { timeoutMs: 60_000 });
+}
+
+async function autopilotImageFacts(runId: string, config: RunConfig, image: string): Promise<AutopilotImageFacts> {
+  const raw = JSON.parse(await must(['docker', 'image', 'inspect', image]))[0] as { Id: string; Config?: Record<string, any> };
+  const c = raw.Config ?? {};
+  const user = await imageRuntimeUser(runId, { ...config, e1Executor: true }, image);
+  return {
+    id: raw.Id, user: String(c.User ?? ''), uid: user!.uid, gid: user!.gid,
+    revision: String(c.Labels?.['org.opencontainers.image.revision'] ?? ''),
+    pi: await imageProbe(runId, config, image, '/usr/local/bin/pi', ['--version'], ['-e', 'PI_OFFLINE=1', '-e', 'PI_TELEMETRY=0', '-e', 'HOME=/tmp']),
+    node: await imageProbe(runId, config, image, 'node', ['--version']),
+    cmd: JSON.stringify(c.Cmd ?? null), entrypoint: JSON.stringify(c.Entrypoint ?? null), healthcheck: JSON.stringify(c.Healthcheck ?? null),
+    workdir: String(c.WorkingDir ?? ''), env: JSON.stringify([...(c.Env ?? [])].sort()),
+  };
+}
+
+/** Builds and verifies a candidate image (new owned tag); nothing running changes. */
+async function replaceAutopilotPrepare(runId: string, revision: string, expectFiles: string[] | null) {
+  const { config } = load(runId) as { config: ReplaceConfig };
+  const n = config.names;
+  const p = paths(runId);
+  if (config.topology !== 'egress-v1') throw new Error('replace-autopilot requires an egress-v1 run');
+  if (!/^[0-9a-f]{40}$/.test(revision)) throw new Error('--revision must be a full 40-hex Autopilot commit');
+  const state = loadState(runId);
+  if (!state.image || config.autopilot?.image !== state.image.id) throw new Error('recorded run image and recorded running Autopilot image differ; refusing');
+  const repo = config.sources.autopilot;
+  const active = config.sources.autopilotRevision;
+  if (revision === active) throw new Error('revision is already the active Autopilot revision');
+  if ((await run(['git', '-C', repo, 'merge-base', '--is-ancestor', active, revision])).code !== 0) throw new Error(`${revision} does not descend from the active revision ${active}`);
+  const changes = (await must(['git', '-C', repo, 'diff', '--no-renames', '--name-status', active, revision])).split('\n').filter(Boolean)
+    .map((line) => { const [status = '', path = ''] = line.split('\t'); return { status, path }; });
+  const files = autopilotOverlayFiles(changes);
+  assertExpectedOverlayFiles(files, expectFiles);
+  const added = new Set(changes.filter((change) => change.status === 'A').map((change) => change.path));
+  const context = join(p.dir, `autopilot-overlay-${revision.slice(0, 12)}`);
+  rmSync(context, { recursive: true, force: true });
+  mkdirSync(context, { recursive: true });
+  const digests: Record<string, string> = {};
+  for (const file of files) {
+    const bytes = await gitShowBytes(repo, revision, file);
+    mkdirSync(dirname(join(context, file)), { recursive: true });
+    writeFileSync(join(context, file), bytes, { mode: 0o644 });
+    digests[file] = createHash('sha256').update(bytes).digest('hex');
+  }
+  writeFileSync(join(context, 'Dockerfile'), autopilotOverlayDockerfile({ baseImageId: state.image.id, files, revision, runId }));
+  writeFileSync(join(context, '.dockerignore'), '**\n!Dockerfile\n!src/**\n');
+  const tag = `${n.autopilotImage}-candidate-${revision.slice(0, 12)}`;
+  log(`building overlay image ${tag} (FROM ${state.image.id}, ${files.length} runtime file(s), no network)`);
+  await must(['docker', 'build', '--network', 'none', '--pull=false', '-f', join(context, 'Dockerfile'), '-t', tag, context],
+    { env: composeEnvironment(runId, config), timeoutMs: 600_000 });
+  const candidate = await must(['docker', 'image', 'inspect', '--format', '{{.Id}}', tag]);
+  updateState(runId, (next) => { next.extraImages = { ...(next.extraImages ?? {}), [tag]: candidate }; });
+  const current = await autopilotImageFacts(runId, config, state.image.id);
+  const facts = await autopilotImageFacts(runId, config, candidate);
+  assertReplacementImage(current, facts, revision);
+  for (const file of files) {
+    const sum = (await imageProbe(runId, config, candidate, 'sha256sum', [`/app/${file}`])).split(/\s+/)[0];
+    if (sum !== digests[file]) throw new Error(`overlay file ${file} in the candidate does not match ${revision}`);
+    const owner = await imageProbe(runId, config, candidate, 'stat', ['-c', '%U:%G %a', `/app/${file}`]);
+    // A modified file must keep the run image's owner/mode; an added file gets the original build's root-owned 644.
+    const was = added.has(file) ? 'root:root 644' : await imageProbe(runId, config, state.image.id, 'stat', ['-c', '%U:%G %a', `/app/${file}`]);
+    if (owner !== was) throw new Error(`overlay file ${file} owner/mode ${owner} differs from the run image (${was})`);
+  }
+  const record = { at: new Date().toISOString(), runId, activeRevision: active, revision, baseImage: state.image.id, candidate, tag, files: digests, current, facts };
+  writeFileSync(join(p.evidence, `replace-autopilot-prepare-${revision.slice(0, 12)}.json`), JSON.stringify(record, null, 2) + '\n');
+  log(`candidate ${candidate} verified (revision, user ${facts.user} ${facts.uid}:${facts.gid}, pi, node, files); activate with: replace-autopilot ${runId} activate --image ${candidate} --confirm-quiesced`);
+}
+
+/**
+ * Replaces exactly the owned Autopilot container and its sidecar with a prepared (or backed-up) run image, or with --recover
+ * brings the Autopilot back on the recorded run image after a failed activation (run tag and recorded revision unchanged).
+ */
+async function replaceAutopilotActivate(runId: string, image: string, quiesced: boolean, recover: boolean) {
+  if (!quiesced) throw new Error('activate requires --confirm-quiesced: workflow/browser runs terminal and old bot work quarantined');
+  const { config } = load(runId) as { config: ReplaceConfig };
+  const n = config.names;
+  const p = paths(runId);
+  if (config.topology !== 'egress-v1') throw new Error('replace-autopilot requires an egress-v1 run');
+  const ap = config.autopilot;
+  if (!ap?.internalIp || !ap.brokerIp) throw new Error('autopilot runtime facts missing from run.json');
+  if (config.model && !ap.modelGateIp) throw new Error('model run has no recorded model hold gate');
+  const state = loadState(runId);
+  if (!state.image) throw new Error('no recorded run image');
+  const recorded = state.image.id;
+  const known = Object.values(state.extraImages ?? {});
+  const mode = replaceAutopilotMode({ image, recorded, known, recover });
+  const current = await autopilotImageFacts(runId, config, recorded);
+  const target = mode === 'replace' ? await autopilotImageFacts(runId, config, image) : current;
+  if (mode === 'replace') assertReplacementImage(current, target, target.revision);
+  else if (current.revision !== config.sources.autopilotRevision) throw new Error('recorded run image revision differs from run.json; refusing recovery');
+  const rows = await allContainers();
+  const apRow = rows.find((row) => row.name === n.autopilot);
+  const fwdRow = rows.find((row) => row.name === n.forwarder);
+  if (apRow && !isOwnedContainer(runId, state, apRow)) throw new Error(`${n.autopilot} exists but is not provably owned`);
+  if (!apRow && mode === 'replace') throw new Error(`${n.autopilot} is not present; use --recover with the recorded run image first`);
+  if (fwdRow && !isOwnedContainer(runId, state, fwdRow)) throw new Error(`${n.forwarder} exists but is not provably owned`);
+  if (apRow) {
+    const running = await must(['docker', 'inspect', '--format', '{{.Image}}', apRow.id]);
+    if (running !== recorded && !known.includes(running)) throw new Error('the Autopilot container runs an image this run did not record');
+  }
+  const recoverHint = `recover with: replace-autopilot ${runId} activate --image ${recorded} --recover --confirm-quiesced`;
+
+  // Backups before any change: config, state and (replace) a tag on the current image (kept for rollback).
+  const backupDir = join(p.privateDir, 'backups', `${new Date().toISOString().replace(/[:.]/g, '-')}-replace-autopilot`);
+  mkdirSync(backupDir, { recursive: true, mode: 0o700 });
+  writePrivate(join(backupDir, 'run.json'), readFileSync(p.config, 'utf8'));
+  writePrivate(join(backupDir, 'state.json'), readFileSync(p.state, 'utf8'));
+  const backupTag = `${n.autopilotImage}-backup-${recorded.slice(7, 19)}`;
+  if (mode === 'replace') {
+    await must(['docker', 'tag', recorded, backupTag]);
+    updateState(runId, (next) => { next.extraImages = { ...(next.extraImages ?? {}), [backupTag]: recorded }; });
+  }
+
+  // Replace exactly the Autopilot (never -v: the named data volume stays) and its sidecar (its namespace goes with it).
+  if (apRow) {
+    await must(['docker', 'stop', '-t', '30', apRow.id], { timeoutMs: 120_000 });
+    await must(['docker', 'rm', apRow.id]);
+  }
+  if (fwdRow) await must(['docker', 'rm', '-fv', fwdRow.id]);
+  updateState(runId, (next) => { delete next.containers[n.autopilot]; delete next.containers[n.forwarder]; });
+  await dockerRunOwned(runId, n.autopilot, autopilotContainerArgs({
+    config, modelKeyPath: modelKeyPath(runId), runtimeUser: config.e1Executor ? { uid: target.uid, gid: target.gid } : null, image,
+  }));
+  const apId = loadState(runId).containers[n.autopilot]!;
+  try {
+    const apIp = await must(['docker', 'inspect', '-f', `{{(index .NetworkSettings.Networks "${n.internalNetwork}").IPAddress}}`, apId]);
+    const ipCheck = replacementIpCheck(ap.internalIp, apIp);
+    if (!ipCheck.ok) throw new Error(`${ipCheck.reason}; the broker forwards to the recorded IP and was not touched`);
+    await startSidecar(runId, config, apId, egressPlan(config, apIp, ap.modelGateIp ?? undefined, MODEL_HOLD_PORT).sidecar(ap.brokerIp));
+    await waitFor('autopilot health', async () => (await must(['docker', 'inspect', '--format', '{{.State.Health.Status}}', apId])) === 'healthy', 300_000);
+    const probe = await must(['docker', 'exec', apId, 'bun', '-e', `const r=await fetch('${config.urls.tower}/health');console.log(r.status)`]);
+    if (probe !== '200') throw new Error(`replacement cannot reach run tower (${probe})`);
+    if (config.e1Executor) {
+      const tools = await run(['docker', 'exec', apId, 'sh', '-c', 'test -x "${WINGMAN_E1_PI_CLI:-/usr/local/bin/pi}" && command -v "${WINGMAN_E1_NODE:-node}"']);
+      if (tools.code !== 0) throw new Error('restricted E1 executor: pi or node not found in the replacement');
+    }
+    if (config.model) {
+      await waitFor('model health', async () => (await run(['docker', 'exec', apId, 'bun', '-e',
+        `const r=await fetch('http://127.0.0.1:${config.ports.model}/health');console.log(r.status)`])).out === '200', 180_000);
+    }
+  } catch (error) {
+    // Any failed check: stop the unqualified replacement and its sidecar (fail closed); the run tag, state image and run.json still
+    // name the recorded image, so --recover is reachable.
+    const sidecarId = loadState(runId).containers[n.forwarder];
+    if (sidecarId) await run(['docker', 'stop', '-t', '5', sidecarId], { timeoutMs: 60_000 });
+    await run(['docker', 'stop', '-t', '10', apId], { timeoutMs: 60_000 });
+    throw new Error(`${(error as Error).message}: replacement stopped; run image and run.json unchanged; ${recoverHint}`);
+  }
+
+  // Valid start. replace: the run tag now names the new image; record identity and revision. recover: nothing moves.
+  const saved = load(runId).config as ReplaceConfig;
+  const entry = { at: new Date().toISOString(), mode, fromRevision: saved.sources.autopilotRevision, fromImage: recorded, toRevision: target.revision, toImage: image };
+  if (mode === 'replace') {
+    await must(['docker', 'tag', image, n.autopilotImage]);
+    updateState(runId, (next) => { next.image = { tag: n.autopilotImage, id: image }; });
+    saved.sources.autopilotRevision = target.revision;
+    saved.autopilot = { ...saved.autopilot!, image };
+  }
+  saved.autopilotActivations = [...(saved.autopilotActivations ?? []), mode === 'replace' ? { ...entry, backupTag } : entry];
+  saveConfig(runId, saved);
+  log(mode === 'replace'
+    ? `replaced ${n.autopilot} with ${image} (revision ${target.revision}); sidecar recreated; previous image kept as ${backupTag}`
+    : `recovered ${n.autopilot} on the recorded run image ${image}; sidecar recreated`);
+}
+
 // ---------- main ----------
 const [command, runIdArg, ...rest] = Bun.argv.slice(2);
 const flags = new Map<string, string>();
@@ -1035,7 +1228,7 @@ for (let i = 0; i < rest.length; i += 1) {
   if (next !== undefined && !next.startsWith('--')) { flags.set(rest[i]!.slice(2), next); i += 1; } else flags.set(rest[i]!.slice(2), '');
 }
 try {
-  if (!command || !runIdArg) throw new Error('usage: enc-iso.ts <init|preflight|up|status|stop|down|snapshot|egress-probe|restart-autopilot|model-fetch|model-smoke|model-hold> <run> [options]');
+  if (!command || !runIdArg) throw new Error('usage: enc-iso.ts <init|preflight|up|status|stop|down|snapshot|egress-probe|restart-autopilot|replace-autopilot|model-fetch|model-smoke|model-hold> <run> [options]');
   const runId = validateRunId(runIdArg);
   if (command === 'init') await init(runId, flags);
   else if (command === 'preflight') await preflight(runId);
@@ -1049,6 +1242,13 @@ try {
   else if (command === 'down') await down(runId);
   else if (command === 'egress-probe') await egressProbe(runId);
   else if (command === 'restart-autopilot') await restartAutopilot(runId);
+  else if (command === 'replace-autopilot') {
+    if (rest[0] === 'prepare') {
+      const expect = flags.get('expect-files');
+      await replaceAutopilotPrepare(runId, flags.get('revision') ?? '', expect === undefined ? null : expect.split(',').filter(Boolean));
+    } else if (rest[0] === 'activate') await replaceAutopilotActivate(runId, flags.get('image') ?? '', flags.has('confirm-quiesced'), flags.has('recover'));
+    else throw new Error('replace-autopilot needs prepare --revision <commit> --expect-files <src files> or activate --image <sha256:id> [--recover] --confirm-quiesced');
+  }
   else if (command === 'model-fetch') await modelFetch(runId);
   else if (command === 'model-smoke') await modelSmoke(runId);
   else if (command === 'model-hold') await modelHold(runId, rest[0] ?? 'status');

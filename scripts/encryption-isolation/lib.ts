@@ -121,6 +121,8 @@ export type RunResources = {
   volumes: Record<string, string>;
   image: { tag: string; id: string } | null;
   processes: Record<string, ProcessRecord[]>;
+  /** Further owned Autopilot image tags (replace-autopilot candidate and backup tags), tag -> image id. */
+  extraImages?: Record<string, string>;
 };
 export type ProcessRecord = { pid: number; startedAt: string; marker: string };
 export const emptyResources = (): RunResources => ({ containers: {}, network: null, networks: {}, volumes: {}, image: null, processes: {} });
@@ -575,4 +577,117 @@ export function e1ExecutorLaunchArgs(config: Pick<RunConfig, 'e1Executor'>, runt
     '--tmpfs', `/app/data/workspace-e1-executor:rw,noexec,nosuid,nodev,size=16m,mode=0700,uid=${runtimeUser.uid},gid=${runtimeUser.gid}`,
     '--memory', '4g', '--memory-swap', '4g',
   ];
+}
+
+// ---------- replace-autopilot (H52): activate a reviewed Autopilot source change on an existing run ----------
+
+/**
+ * Exact Autopilot container arguments after `docker run -d --name <ap> --restart no <label>`. Shared by `up` and
+ * `replace-autopilot activate` so a replacement runs with the identical boundary, mounts, env, executor tmpfs and limits.
+ */
+export function autopilotContainerArgs(input: {
+  config: Pick<RunConfig, 'urls' | 'ports' | 'model' | 'topology' | 'e1Executor'> & { names: Pick<RunConfig['names'], 'internalNetwork' | 'autopilotData'> };
+  modelKeyPath: string;
+  runtimeUser: { uid: number; gid: number } | null;
+  image: string;
+}): string[] {
+  const { config } = input;
+  const n = config.names;
+  const hardened = ['--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true', '--dns', '127.0.0.1'];
+  // Fixed endpoint facts for the runtime-owned Pi provider seam; the key is a read-only file, not env.
+  const modelEnv = config.model ? ['-e', `ENC_ISO_MODEL_BASE_URL=http://127.0.0.1:${config.ports.model}/v1`, '-e', `ENC_ISO_MODEL_ID=${LOCAL_MODEL.id}`,
+    '-e', 'ENC_ISO_MODEL_KEY_FILE=/run/secrets/enc-iso-model.key', '-v', `${input.modelKeyPath}:/run/secrets/enc-iso-model.key:ro`] : [];
+  return [
+    '--network', n.internalNetwork, ...hardened, '-v', `${n.autopilotData}:/app/data`,
+    '-e', 'WINGMAN_ISOLATED_TEST_RUNTIME=1', '-e', `WAPP_TOWER_URL=${config.urls.tower}`,
+    '-e', `CONNECT_RELAYS=${config.urls.relay}`, '-e', `WINGMAN_BASE_URL=${config.urls.autopilot}`,
+    ...modelEnv, ...e1ExecutorEnv(config), ...e1ExecutorLaunchArgs(config, input.runtimeUser), input.image,
+  ];
+}
+
+const OVERLAY_SAFE_PATH = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/;
+const OVERLAY_NOT_RUNTIME = /(?:^|\/)__tests__\/|\.test\.[cm]?[jt]sx?$|\.test-helper\.[cm]?[jt]s$/;
+
+/**
+ * Autopilot files an image overlay may carry for `git diff --no-renames --name-status <active> <revision>`: modified or
+ * added runtime sources under src/ (.ts/.js). Tests and docs are not copied. Anything else (dependencies, lockfile, patches,
+ * the image recipe, scripts/clis/public/config/vendor, deletions, renames) needs a full image build and is refused.
+ */
+export function autopilotOverlayFiles(changes: readonly { status: string; path: string }[]): string[] {
+  const runtime: string[] = [];
+  const refused: string[] = [];
+  for (const { status, path } of changes) {
+    if (!OVERLAY_SAFE_PATH.test(path) || path.split('/').some((part) => part === '.' || part === '..')) { refused.push(`${status} ${path}`); continue; }
+    if (OVERLAY_NOT_RUNTIME.test(path) || path.startsWith('docs/') || /^[^/]+\.md$/.test(path)) continue;
+    if ((status === 'M' || status === 'A') && path.startsWith('src/') && /\.(?:ts|js)$/.test(path)) { runtime.push(path); continue; }
+    refused.push(`${status} ${path}`);
+  }
+  if (refused.length) throw new Error(`changes need a full Autopilot image build, not an overlay: ${refused.join(', ')}`);
+  if (!runtime.length) throw new Error('no runtime source change between the active revision and the requested revision');
+  return runtime.sort();
+}
+
+/** Overlay recipe: the exact current run image plus the reviewed runtime files (root-owned like the original COPY src) and labels. */
+export function autopilotOverlayDockerfile(input: { baseImageId: string; files: readonly string[]; revision: string; runId: string }): string {
+  if (!/^sha256:[0-9a-f]{64}$/.test(input.baseImageId)) throw new Error('overlay base must be an exact image id (sha256:...)');
+  if (!/^[0-9a-f]{40}$/.test(input.revision)) throw new Error('overlay revision must be a full 40-hex commit');
+  const runId = validateRunId(input.runId);
+  if (!input.files.length) throw new Error('overlay needs at least one runtime file');
+  for (const file of input.files) {
+    if (!file.startsWith('src/') || !OVERLAY_SAFE_PATH.test(file) || file.split('/').some((part) => part === '.' || part === '..')) throw new Error(`unsafe overlay path ${file}`);
+  }
+  return [
+    `# replace-autopilot overlay: runtime files of ${input.revision} on the exact run image (no RUN, no network).`,
+    `FROM ${input.baseImageId}`,
+    ...input.files.map((file) => `COPY ${file} /app/${file}`),
+    `LABEL org.opencontainers.image.revision=${input.revision} ${RUN_LABEL}=${runId}`,
+    '',
+  ].join('\n');
+}
+
+/** Facts compared before a replacement image may run (config from `docker image inspect`, the rest from network-none probes). */
+export type AutopilotImageFacts = {
+  id: string; user: string; uid: number; gid: number; revision: string; pi: string; node: string;
+  cmd: string; entrypoint: string; healthcheck: string; workdir: string; env: string;
+};
+
+/** The replacement must be another image with the expected revision and the same non-root user, Pi/Node, command, health check, workdir and env. */
+export function assertReplacementImage(current: AutopilotImageFacts, candidate: AutopilotImageFacts, expectedRevision: string): void {
+  const problems: string[] = [];
+  if (!/^[0-9a-f]{40}$/.test(expectedRevision)) problems.push('expected revision is not a full commit');
+  if (candidate.id === current.id) problems.push('candidate is the running image');
+  if (candidate.revision !== expectedRevision) problems.push(`revision label ${candidate.revision || '(none)'} != ${expectedRevision}`);
+  if (!Number.isInteger(candidate.uid) || !Number.isInteger(candidate.gid) || candidate.uid < 1 || candidate.gid < 1) problems.push('candidate runs as root or an unknown user');
+  for (const key of ['user', 'uid', 'gid', 'pi', 'node', 'cmd', 'entrypoint', 'healthcheck', 'workdir', 'env'] as const) {
+    if (candidate[key] !== current[key]) problems.push(`${key} differs`);
+  }
+  if (!candidate.pi || !candidate.node) problems.push('pi or node missing');
+  if (problems.length) throw new Error(`replacement image refused: ${problems.join('; ')}`);
+}
+
+/** The broker forwards to the recorded Autopilot internal IP, so a replacement must come back on exactly that IP. */
+export function replacementIpCheck(recorded: string, actual: string): { ok: true } | { ok: false; reason: string } {
+  return recorded && actual === recorded ? { ok: true } : { ok: false, reason: `autopilot internal IP changed on replacement (${recorded || 'unrecorded'} -> ${actual || 'none'})` };
+}
+
+/** `prepare --expect-files a,b` (required): the overlay must carry exactly the reviewed runtime files; any other runtime file is refused. */
+export function assertExpectedOverlayFiles(actual: readonly string[], expected: readonly string[] | null): void {
+  if (!expected || !expected.length) throw new Error('prepare requires --expect-files with the exact reviewed runtime file paths');
+  const want = [...expected].sort();
+  if (JSON.stringify([...actual].sort()) !== JSON.stringify(want)) throw new Error(`overlay files ${actual.join(', ') || '(none)'} differ from the expected ${want.join(', ') || '(none)'}`);
+}
+
+/**
+ * activate mode. `replace`: another prepared or backed-up image of the run. `recover` (explicit --recover): bring the Autopilot
+ * back on the recorded run image after a failed activation, without moving the run tag or the recorded revision.
+ */
+export function replaceAutopilotMode(input: { image: string; recorded: string; known: readonly string[]; recover: boolean }): 'replace' | 'recover' {
+  if (!/^sha256:[0-9a-f]{64}$/.test(input.image)) throw new Error('--image must be an exact image id (sha256:...)');
+  if (input.recover) {
+    if (input.image !== input.recorded) throw new Error('--recover restores only the recorded run image; activate another image without --recover');
+    return 'recover';
+  }
+  if (input.image === input.recorded) throw new Error('image is already the active run image; after a failed activation bring the Autopilot back with --recover');
+  if (!input.known.includes(input.image)) throw new Error('image is not a prepared or backed-up image of this run');
+  return 'replace';
 }
