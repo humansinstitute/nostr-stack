@@ -5,11 +5,14 @@
 //     Playwright adds <-loopback>): everything the route layer cannot see (dedicated-worker WebSockets, browser
 //     background traffic, other loopback ports, hostnames, so no local DNS) reaches only this proxy, which reads the
 //     request line, counts host:port and answers 403. It never forwards. WebRTC is limited to proxied UDP (none).
-// Only scheme and host:port are ever recorded; no path, query, header or body. Allowed traffic is untouched.
+// Only scheme and host:port are ever recorded; no path, query, header or body. Allowed traffic is untouched. Exception (Harness 49): an optional
+// in-memory WebSocket open log keeps the full socket URL so M1.10 can judge it; evidence writes it redacted (no query values).
 import { createServer, type Socket } from 'node:net';
 import type { BrowserContext } from 'playwright';
 
 export type EgressAudit = { allowed: number; blocked: Record<string, number> };
+/** Harness 49: every WebSocket open the route layer sees (full URL in memory only; evidence is written redacted). */
+export type SocketOpen = { at: string; url: string; allowed: boolean };
 
 /** Loopback IPv4 with an explicit port is the only accepted allowlist form (no names, so no DNS/alias widening). */
 export function egressAllowlist(origins: readonly string[]): ReadonlySet<string> {
@@ -61,7 +64,7 @@ export function isEgressAllowed(target: string, allow: ReadonlySet<string>): boo
  * Installs the boundary on a context. Must run before the first navigation of any page in the context
  * (openProfile/openClients call it straight after launch, while the only page is about:blank).
  */
-export async function installEgressBoundary(context: BrowserContext, origins: readonly string[], audit: EgressAudit = { allowed: 0, blocked: {} }): Promise<EgressAudit> {
+export async function installEgressBoundary(context: BrowserContext, origins: readonly string[], audit: EgressAudit = { allowed: 0, blocked: {} }, socketOpens?: SocketOpen[]): Promise<EgressAudit> {
   const allow = egressAllowlist(origins);
   const block = (target: string) => { const label = egressLabel(target); audit.blocked[label] = (audit.blocked[label] ?? 0) + 1; };
   await context.route(() => true, async (route) => {
@@ -71,7 +74,9 @@ export async function installEgressBoundary(context: BrowserContext, origins: re
     return route.abort('blockedbyclient');
   });
   await context.routeWebSocket(() => true, (ws) => {
-    if (isEgressAllowed(ws.url(), allow)) { audit.allowed += 1; ws.connectToServer(); return; }
+    const allowedSocket = isEgressAllowed(ws.url(), allow);
+    socketOpens?.push({ at: new Date().toISOString(), url: ws.url(), allowed: allowedSocket });
+    if (allowedSocket) { audit.allowed += 1; ws.connectToServer(); return; }
     block(ws.url());
     ws.close({ code: 1008, reason: 'egress denied' });
   });

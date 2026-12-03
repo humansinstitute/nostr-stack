@@ -9,9 +9,9 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { chromium, type BrowserContext, type Page, type Request, type Response } from 'playwright';
 import { attachSigner, secretOf } from '../web-contexts';
-import { egressLaunchOptions, installEgressBoundary, startDenyProxy, type EgressAudit } from './egress';
+import { egressLaunchOptions, installEgressBoundary, startDenyProxy, type EgressAudit, type SocketOpen } from './egress';
 import type { Identity } from '../lib';
-import { SENSITIVE_SELECTORS } from './contract';
+import { SENSITIVE_SELECTORS, redactSocketUrl } from './contract';
 import type { CanaryHit, CanaryScanner } from './canaries';
 
 export const SIGNER_KIND = 'injected-test-nip07-provider (not a qualified wallet extension)';
@@ -29,6 +29,8 @@ export type Profile = {
   requests: CapturedRequest[];
   responses: CapturedResponse[];
   frames: CapturedFrame[];
+  /** Harness 49: every WebSocket open seen by the route layer from before the first navigation (allowed and denied). */
+  socketOpens: SocketOpen[];
   /** Bodies of encryption-state responses (policy generation / epoch evidence). */
   stateBodies: CapturedStateBody[];
   /** Models a user switching accounts inside the same signer provider. */
@@ -53,10 +55,11 @@ export async function openProfile(input: {
     ...egressLaunchOptions(allowed, proxy),
   }).catch(async (error) => { await proxy.close(); throw error; });
   context.on('close', () => void proxy.close());
-  await installEgressBoundary(context, allowed, egress);
+  const socketOpens: SocketOpen[] = [];
+  await installEgressBoundary(context, allowed, egress, socketOpens);
   let current = input.identity;
   const profile: Profile = {
-    name: input.name, origin: input.origin, npub: current.npub, context, page: null as unknown as Page, requests: [], responses: [], frames: [], stateBodies: [], signerCalls: [], egress,
+    name: input.name, origin: input.origin, npub: current.npub, context, page: null as unknown as Page, requests: [], responses: [], frames: [], socketOpens, stateBodies: [], signerCalls: [], egress,
     switchIdentity: (identity) => { current = identity; profile.npub = identity.npub; },
   };
   await attachSigner(context, () => secretOf(current.nsec), input.origin, (entry) => profile.signerCalls.push(entry));
@@ -203,6 +206,7 @@ export function writeProfileEvidence(dir: string, profile: Profile) {
   // Request bodies are ciphertext when the client is correct; kept only in the ignored run evidence.
   writeFileSync(join(dir, `requests-${profile.name}.json`), JSON.stringify(profile.requests, null, 2) + '\n');
   writeFileSync(join(dir, `responses-${profile.name}.json`), JSON.stringify(profile.responses, null, 2) + '\n');
-  writeFileSync(join(dir, `ws-frames-${profile.name}.json`), JSON.stringify(profile.frames, null, 2) + '\n');
+  writeFileSync(join(dir, `ws-frames-${profile.name}.json`), JSON.stringify(profile.frames.map((frame) => ({ ...frame, url: redactSocketUrl(frame.url) })), null, 2) + '\n');
+  writeFileSync(join(dir, `ws-opens-${profile.name}.json`), JSON.stringify(profile.socketOpens.map((open) => ({ ...open, url: redactSocketUrl(open.url) })), null, 2) + '\n');
   writeFileSync(join(dir, `egress-${profile.name}.json`), JSON.stringify(profile.egress, null, 2) + '\n');
 }
