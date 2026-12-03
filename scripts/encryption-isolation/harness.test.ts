@@ -3,7 +3,7 @@ import {
   LIVE_PORTS, PORT_RANGE, PORT_ROLES, RUN_LABEL, allocatePorts, assertNoForbiddenEnv, buildRunConfig, checkOwnedContainers,
   diffLiveSnapshots, emptyResources, envFileText, generateSecrets, isLiveName, isOwnedContainer, isOwnedName, isOwnedProcess,
   ownedDockerNames, ownerMarker, parseDockerPs, parseLabels, parseLsofPorts, runNames, towerEnv, validateRunId, type LiveSnapshot,
-  egressPlan, formatForwardRule, parseForwardRule, providerEgressRule, LOCAL_MODEL, modelRunArgs, assessModelSmoke,
+  egressPlan, formatForwardRule, parseForwardRule, providerEgressRule, LOCAL_MODEL, modelRunArgs, assessModelSmoke, classifyRequiredAdversarial,
 } from './lib';
 import { writeVerifiedStream } from './model-fetch';
 import { createHash } from 'node:crypto';
@@ -297,14 +297,20 @@ describe('verified model download (concurrency-safe)', () => {
 });
 
 describe('standalone model smoke assertions', () => {
+  const called = { status: 200, finish: 'tool_calls', content: '', tool_calls: ['get_time'] };
+  // Recorded 2026-12-03T23:09:50Z (model-smoke-1796339390292, llama.cpp b12921): pong prompt + tool_choice "required",
+  // 64/64 tokens of permitted pre-call text, no call. The same shape came back from root's named-function probe.
+  const recordedLength = { status: 200, finish: 'length', content: 'Pong. How can I assist you further? I am not able to call any functions. I am ju', tool_calls: [] as string[] };
   const ok = {
     plain: { status: 200, finish: 'stop', content: 'pong', tool_calls: [] },
-    tool: { status: 200, finish: 'tool_calls', content: '', tool_calls: ['get_time'] },
-    required: { status: 200, finish: 'tool_calls', content: '', tool_calls: ['get_time'] },
+    tool: called,
+    required: called,
+    requiredAdversarial: recordedLength,
   };
-  test('passes only for the exact expected outcome', () => {
+  test('passes for the expected outcome; the adversarial no-tool prompt may call or stop at the budget', () => {
     expect(assessModelSmoke(ok)).toEqual([]);
     expect(assessModelSmoke({ ...ok, plain: { ...ok.plain, content: 'Pong.' } })).toEqual([]);
+    expect(assessModelSmoke({ ...ok, requiredAdversarial: called })).toEqual([]);
   });
   test('HTTP 200 with wrong content, no tool call or wrong finish fails', () => {
     expect(assessModelSmoke({ ...ok, plain: { ...ok.plain, content: '' } })).toHaveLength(1);
@@ -312,14 +318,27 @@ describe('standalone model smoke assertions', () => {
     expect(assessModelSmoke({ ...ok, plain: { ...ok.plain, finish: 'length' } })).toHaveLength(1);
     expect(assessModelSmoke({ ...ok, tool: { ...ok.tool, tool_calls: [] } })).toHaveLength(1);
     expect(assessModelSmoke({ ...ok, tool: { ...ok.tool, finish: 'stop', tool_calls: ['other'] } })).toHaveLength(2);
-    expect(assessModelSmoke({ plain: { status: 500 }, tool: { status: 401 }, required: { status: 400 } }).length).toBeGreaterThanOrEqual(7);
+    expect(assessModelSmoke({ plain: { status: 500 }, tool: { status: 401 }, required: { status: 400 }, requiredAdversarial: { status: 400 } }).length).toBeGreaterThanOrEqual(8);
   });
-  test('H64: tool_choice "required" must be honoured even for a prompt that needs no tool', () => {
-    // A server that ignores "required" answers the pong prompt directly.
-    expect(assessModelSmoke({ ...ok, required: { status: 200, finish: 'stop', content: 'pong', tool_calls: [] } })).toEqual([
+  test('H64 functional: the realistic tool prompt under "required" must return the structured get_time call (no fallback)', () => {
+    // The recorded budget stop is NOT a functional pass on the realistic prompt.
+    expect(assessModelSmoke({ ...ok, required: recordedLength })).toEqual([
+      'required: expected finish_reason tool_calls, got length', 'required: expected a get_time call, got []',
+    ]);
+    expect(assessModelSmoke({ ...ok, required: { status: 200, finish: 'stop', content: 'It is noon.', tool_calls: [] } })).toEqual([
       'required: expected finish_reason tool_calls, got stop', 'required: expected a get_time call, got []',
     ]);
-    // A server that rejects the parameter.
     expect(assessModelSmoke({ ...ok, required: { status: 400 } })).toContain('required: HTTP 400');
+  });
+  test('H64 adversarial: only a text-only stop (required not enforced), an error or an odd result fails', () => {
+    expect(classifyRequiredAdversarial(recordedLength)).toBe('budget_stop_no_call');
+    expect(classifyRequiredAdversarial(called)).toBe('called');
+    const textOnly = { status: 200, finish: 'stop', content: 'pong', tool_calls: [] };
+    expect(classifyRequiredAdversarial(textOnly)).toBe('text_only_stop');
+    expect(assessModelSmoke({ ...ok, requiredAdversarial: textOnly })).toEqual(['requiredAdversarial: text_only_stop (finish stop, HTTP 200)']);
+    expect(classifyRequiredAdversarial({ status: 400 })).toBe('http_error');
+    expect(classifyRequiredAdversarial(undefined)).toBe('http_error');
+    expect(classifyRequiredAdversarial({ status: 200, finish: 'tool_calls', tool_calls: ['other'] })).toBe('other');
+    expect(assessModelSmoke({ ...ok, requiredAdversarial: { status: 200, finish: 'tool_calls', tool_calls: ['other'] } })[0]).toContain('requiredAdversarial: other');
   });
 });

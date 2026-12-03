@@ -496,19 +496,42 @@ export type ModelSmokeCall = { status: number; finish?: string; content?: string
  * Assertions for the standalone model smoke (setup evidence only, never the agent path): the plain call
  * must answer exactly "pong" and stop; the tool call must end with finish_reason=tool_calls naming get_time.
  */
-export function assessModelSmoke(result: { plain: ModelSmokeCall; tool: ModelSmokeCall; required: ModelSmokeCall }): string[] {
+/**
+ * H64 rev5: what the backend did under tool_choice "required" on a prompt that needs no tool. In llama.cpp b12921 (08dc1cea)
+ * REQUIRED is a non-lazy grammar with a mandatory tool section, but free text may precede it, so the backend cannot stop
+ * normally with text only; it either calls, or hits the token budget (`budget_stop_no_call`). A text-only `stop` would mean
+ * "required" is not enforced. Backend-only evidence: `budget_stop_no_call` is NOT a functional pass and NOT an executor or
+ * agent fail-closed guarantee (a budget-stopped text prefix can still reach the agent path).
+ */
+export type RequiredAdversarialOutcome = 'called' | 'budget_stop_no_call' | 'text_only_stop' | 'http_error' | 'other';
+export function classifyRequiredAdversarial(call: ModelSmokeCall | undefined): RequiredAdversarialOutcome {
+  if (!call || call.status !== 200) return 'http_error';
+  const called = (call.tool_calls ?? []).includes('get_time');
+  if (call.finish === 'tool_calls' && called) return 'called';
+  if (call.finish === 'length' && !called) return 'budget_stop_no_call';
+  if (call.finish === 'stop' && !called) return 'text_only_stop';
+  return 'other';
+}
+
+export function assessModelSmoke(result: { plain: ModelSmokeCall; tool: ModelSmokeCall; required: ModelSmokeCall; requiredAdversarial: ModelSmokeCall }): string[] {
   const failures: string[] = [];
-  const { plain, tool, required } = result;
+  const { plain, tool, required, requiredAdversarial } = result;
   if (plain.status !== 200) failures.push(`plain: HTTP ${plain.status}`);
   if (!/^\W*pong\W*$/i.test(String(plain.content ?? ''))) failures.push(`plain: expected "pong", got ${JSON.stringify(plain.content ?? '')}`);
   if (plain.finish !== 'stop') failures.push(`plain: expected finish_reason stop, got ${plain.finish}`);
   if (tool.status !== 200) failures.push(`tool: HTTP ${tool.status}`);
   if (tool.finish !== 'tool_calls') failures.push(`tool: expected finish_reason tool_calls, got ${tool.finish}`);
   if (!(tool.tool_calls ?? []).includes('get_time')) failures.push(`tool: expected a get_time call, got ${JSON.stringify(tool.tool_calls ?? [])}`);
-  // H64: the server must honour tool_choice "required" (the E1 executor's first-request policy) even for a prompt that needs no tool.
+  // H64 rev4 functional check: under tool_choice "required" (the E1 executor's first-request policy) a realistic tool
+  // prompt must produce the structured get_time call within the same budget. No fallback.
   if (required?.status !== 200) failures.push(`required: HTTP ${required?.status}`);
   if (required?.finish !== 'tool_calls') failures.push(`required: expected finish_reason tool_calls, got ${required?.finish}`);
   if (!(required?.tool_calls ?? []).includes('get_time')) failures.push(`required: expected a get_time call, got ${JSON.stringify(required?.tool_calls ?? [])}`);
+  // Separate adversarial check (no-tool prompt): only a text-only stop (or an error / odd result) fails. A token-budget
+  // stop without a call shows only that the backend did not stop normally with text under "required"; it is NOT a
+  // functional pass and NOT an executor/agent fail-closed guarantee.
+  const adversarial = classifyRequiredAdversarial(requiredAdversarial);
+  if (adversarial !== 'called' && adversarial !== 'budget_stop_no_call') failures.push(`requiredAdversarial: ${adversarial} (finish ${requiredAdversarial?.finish}, HTTP ${requiredAdversarial?.status})`);
   return failures;
 }
 
