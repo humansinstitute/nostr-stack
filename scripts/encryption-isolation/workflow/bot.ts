@@ -116,6 +116,18 @@ export function restoreBody(botNpub: string, workspaceId: string): string {
   return JSON.stringify({ botNpub, workspaceId });
 }
 
+// ---------- the bot question (routing/encryption integration, not an autonomous model benchmark) ----------
+// The question names the model-facing read tool and its schema maximum so a weak model does not pick 1 row (the
+// root alone). Source of both: the pinned AP restricted-Pi contract (src/agents/pi-e1/e1-pi-tool-contract.ts,
+// tool flightdeck_thread_read -> action thread_read, limit integer 1..50). Pi validates arguments against that
+// schema before any AP call, so a larger value fails. The NStack client clamp (200) is a different layer.
+// The question carries no part of the fact: the model must call the tool and decrypt the thread.
+// Evidence and summaries record BOT_QUESTION_MODE so a pass qualifies as "explicit thread-reading prompt".
+export const BOT_THREAD_READ_TOOL = 'flightdeck_thread_read';
+export const BOT_THREAD_READ_LIMIT = 50;
+export const BOT_QUESTION = `Read all messages in this thread with ${BOT_THREAD_READ_TOOL} (limit ${BOT_THREAD_READ_LIMIT}). What is the code word I mentioned earlier? Reply with the code word.`;
+export const BOT_QUESTION_MODE = `explicit_thread_read_limit_${BOT_THREAD_READ_LIMIT}`;
+
 // ---------- AP daily log parsing (util.format / inspect style) ----------
 // The daily log (data/logs/server-*.log) holds one record per `${ISO} [LEVEL] ${util.format(...)}` write;
 // util.format renders an object inline (`{ a: 1 }`) or, when long, over several lines ending with a
