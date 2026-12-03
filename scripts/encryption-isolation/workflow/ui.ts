@@ -771,6 +771,9 @@ export async function editTaskDescription(profile: Profile, taskTitle: string, t
  */
 export async function editDocumentBody(profile: Profile, text: string) {
   const docState = () => profile.page.evaluate(() => { const c: any = (window as any).Alpine?.store?.('chat'); return { access: c?.docEditAccessState ?? null, mode: c?.docEditorMode ?? null }; });
+  // Harness 42: the open document is pinned before any chip click; every later wait requires the same selected document.
+  const docId = await selectedDocId(profile);
+  if (!docId) throw new Error('document edit: no selected document id');
   // Decide only on a TERMINAL access state: the chip is disabled while 'acquiring' and Playwright's click waits for it to
   // enable, so clicking during an in-flight acquire would land in the 'editing' branch (save and exit).
   await profile.page.waitForFunction(() => (window as any).Alpine?.store?.('chat')?.docEditAccessState !== 'acquiring', null, { timeout: 30_000 })
@@ -809,7 +812,79 @@ export async function editDocumentBody(profile: Profile, text: string) {
     await editor.press('Control+Enter');
     await editor.waitFor({ state: 'hidden', timeout: 15_000 });
   }
+  await awaitDocInputRegistered(profile, docId, mode, text);
+  const clickedAt = new Date().toISOString();
   await $(profile, 'docModeChip').first().click();
+  await awaitDocSaveExit(profile, docId, clickedAt);
+}
+
+const selectedDocId = async (profile: Profile): Promise<string | null> => {
+  const id = await profile.page.evaluate(() => (window as any).Alpine?.store?.('chat')?.selectedDocId ?? null);
+  return typeof id === 'string' && UUID_RE.test(id) ? id : null;
+};
+
+/** Read-only document save state (Alpine store 'chat'; web be922b7 docs-manager saveAndExitSelectedDocEditMode). Enums/booleans only, never content. */
+type DocSaveModel = { docId: string | null; access: string | null; autosave: string | null; localDraft: boolean; dirty: boolean; draftChoice: boolean; readSaved: boolean; recovery: boolean; error: boolean; accessMessage: boolean };
+const docSaveModel = (profile: Profile): Promise<DocSaveModel> => profile.page.evaluate(() => {
+  const c: any = (window as any).Alpine?.store?.('chat');
+  const en = (v: unknown) => (typeof v === 'string' && /^[a-z_:-]{0,32}$/i.test(v) ? v : null);
+  return { docId: typeof c?.selectedDocId === 'string' ? c.selectedDocId : null, access: en(c?.docEditAccessState), autosave: en(c?.docAutosaveState),
+    localDraft: Boolean(c?.docLocalDraft), dirty: Boolean(c?.docEditDraftDirty), draftChoice: Boolean(c?.docDraftChoice), readSaved: Boolean(c?.docDraftReadSaved),
+    recovery: Boolean(c?.docRecovery), error: Boolean(c?.error), accessMessage: Boolean(c?.docEditAccessMessage) };
+});
+
+/**
+ * Before the save chip: the typed body must be registered by the app for the pinned document (draft dirty; rich: the visible editor holds
+ * exactly the text; block: a visible block holds it). Bounded; booleans only in the error.
+ */
+async function awaitDocInputRegistered(profile: Profile, docId: string, mode: string | null, text: string, timeout = 15_000) {
+  let guards: Record<string, boolean> = {};
+  await waitUntil(async () => {
+    const m = await docSaveModel(profile);
+    const shown = mode === 'rich'
+      ? ((await profile.page.locator(`${UI.docEditor.selector}:visible`).first().textContent().catch(() => '')) ?? '').trim() === text.trim()
+      : (await profile.page.locator(`${UI.docBlock.selector}:visible`).filter({ hasText: text }).count()) === 1;
+    guards = { sameDoc: m.docId === docId, editing: m.access === 'editing', dirty: m.dirty, textShown: shown };
+    return Object.values(guards).every(Boolean);
+  }, timeout, 'the document input').catch(() => { throw new Error(`document edit: input not registered before save ${JSON.stringify(guards)}`); });
+}
+
+/**
+ * The save chip's click returns before saveAndExitSelectedDocEditMode finishes (persist draft -> save/PATCH -> release lease -> access 'ready').
+ * M1-30: the caller navigated while that was pending. Settled (bounded 15 s, as the warm rev3 probe) only when, after the click: a 2xx PATCH of
+ * exactly this document, then a 2xx lease release in this workspace at/after that PATCH, the same document still selected, access 'ready',
+ * autosave 'saved', no local draft, not dirty, no draft choice / read-saved / recovery, and the chip visible and enabled. Fails at once on any
+ * non-2xx for this document, storage or edit leases, a store error, autosave 'error', recovery, a draft choice, a blocked/conflict/recovery/
+ * offline access state, an access message, or another document selected. No retry, force, state write or draft dismissal.
+ */
+export async function awaitDocSaveExit(profile: Profile, docId: string, clickedAt: string, timeout = 15_000) {
+  const ok = (r: { status: number }) => r.status >= 200 && r.status < 300;
+  const path = (r: { url: string }) => new URL(r.url).pathname;
+  const isDocPatch = (r: { method: string; url: string }) => r.method === 'PATCH' && path(r).endsWith(`/docs/${docId}`);
+  const relevant = (r: { url: string }) => path(r).includes(`/docs/${docId}`) || path(r).includes('/storage/') || path(r).includes('/edit-leases');
+  const redact = (r: { url: string }) => path(r).replace(/[0-9a-f]{8}-[0-9a-f-]{27}/gi, ':id').replace(/^.*\/workspaces\/:id/, '');
+  const chip = $(profile, 'docModeChip').filter({ visible: true });
+  const deadline = Date.now() + timeout;
+  let last: Record<string, unknown> = {};
+  while (Date.now() < deadline) {
+    const after = profile.responses.filter((r) => r.at >= clickedAt);
+    const bad = after.filter((r) => relevant(r) && !ok(r));
+    if (bad.length) throw new Error(`document save failed: ${bad.map((r) => `${r.status} ${r.method} ${redact(r)}`).join(', ')}`);
+    const m = await docSaveModel(profile);
+    if (m.docId !== docId) throw new Error('document save: another document was selected before the save completed');
+    if (m.draftChoice || m.readSaved) throw new Error('document save: a local draft choice is shown (the body was not saved)');
+    if (m.error || m.autosave === 'error' || m.recovery) throw new Error('document save: save error or recovery state shown');
+    if (['blocked', 'conflict', 'recovery', 'recovery_available', 'offline'].includes(m.access ?? '')) throw new Error(`document save: edit access ${m.access}`);
+    if (m.accessMessage) throw new Error('document save: edit access message shown (blocked or unsaved)');
+    const patch = after.find((r) => isDocPatch(r) && ok(r));
+    const workspace = patch ? path(patch).split('/docs/')[0] : null;
+    const release = patch ? after.find((r) => r.at >= patch.at && r.method === 'POST' && ok(r) && path(r).startsWith(`${workspace}/edit-leases/`) && path(r).endsWith('/release')) : undefined;
+    const chipReady = (await chip.count()) === 1 && (await chip.first().isEnabled().catch(() => false));
+    last = { patch: Boolean(patch), release: Boolean(release), access: m.access, autosave: m.autosave, localDraft: m.localDraft, dirty: m.dirty, chipReady };
+    if (patch && release && m.access === 'ready' && m.autosave === 'saved' && !m.localDraft && !m.dirty && chipReady) return;
+    await profile.page.waitForTimeout(250);
+  }
+  throw new Error(`document save-and-exit did not complete within ${Math.round(timeout / 1000)}s ${JSON.stringify(last)}`);
 }
 
 export async function expectStatus(profile: Profile, text: string, timeout = 60_000) {
