@@ -34,7 +34,7 @@ import { addMemberToReservedGroup, effectiveWriterPermissions, onlyChannelId, re
 import { TAMPER_VARIANTS, loseFirstAcceptedResponse, tamperPulls } from './inject';
 import { directAllowlist, fetchAllowedDirect, upstreamErrorCode } from './direct-transport';
 import { classifySyncAck, observeSyncPages, recordSyncPagePath } from './sync-ack';
-import { TRANSCRIPT_ROW_REJECTION, judgeRouteRetention, readDomFingerprint, readRootFingerprint, readRootRowStates, routeRowOutcome, serverRootFingerprint, type DomFingerprint, type RootFingerprint } from './route-retention';
+import { TRANSCRIPT_ROW_REJECTION, fingerprintFields, judgeRouteRetention, readDomFingerprint, readRootFingerprint, readRootRowStates, routeRowOutcome, serverRootFingerprint, type DomFingerprint, type RootFingerprint } from './route-retention';
 
 const HARNESS = resolve(import.meta.dir, '..');
 const TOWER_ROOT = resolve(HARNESS, '../..');
@@ -1165,15 +1165,16 @@ async function failures(runId: string, flags: Map<string, string>) {
         if (routePre) {
           // H60: "fresh" rejection = absent after the reload (no banner carried over from the pre-capture), then seen after THIS fault.
           routePre.rejectionBefore = await rejectionVisible();
-          step.routePre = { cacheMatchesServer: routePre.fp.containerSha === serverFp.containerSha && routePre.fp.revisionSha === serverFp.revisionSha, verifiedRows: routePre.dom.verifiedRows, rejectionBefore: routePre.rejectionBefore };
+          step.routePre = { cacheMatchesServer: routePre.fp.containerSha === serverFp.containerSha && routePre.fp.revisionSha === serverFp.revisionSha, fields: fingerprintFields(serverFp, routePre.fp), verifiedRows: routePre.dom.verifiedRows, rejectionBefore: routePre.rejectionBefore };
         }
         // The fresh rejection is the one observed after THIS fault (recorded once); the later re-check still requires identical cache + render.
         let rejectionSeenAfterFault = false;
         const retainedAuthentic = async () => {
           rejectionSeenAfterFault = rejectionSeenAfterFault || await rejectionVisible();
-          const verdict = judgeRouteRetention({ server: serverFp, pre: routePre!.fp, post: await readRootFingerprint(B.page, fpInput), domPre: routePre!.dom,
+          const post = await readRootFingerprint(B.page, fpInput);
+          const verdict = judgeRouteRetention({ server: serverFp, pre: routePre!.fp, post, domPre: routePre!.dom,
             domPost: await readDomFingerprint(B.page, messageId), rejectionBefore: routePre!.rejectionBefore, rejectionAfter: rejectionSeenAfterFault });
-          step.routeRetention = verdict;
+          step.routeRetention = { ...verdict, postFields: fingerprintFields(serverFp, post) };
           return verdict;
         };
         const seen: string[] = [];
