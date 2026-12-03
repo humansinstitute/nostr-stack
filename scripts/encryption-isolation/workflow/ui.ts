@@ -525,13 +525,27 @@ export async function expectDocRendered(profile: Profile, docTitle: string, npub
   return recordId;
 }
 
-/** Opens the document through its single visible Docs list row with the exact title (normal click), THEN verifies the header id/author, title and body. */
+/**
+ * Opens the document through its Docs list row (normal click), THEN verifies the header id/author, the exact title and body.
+ * With a known document id the row is selected by its public identity (type document + exact record id): an encrypted
+ * document's list title is decrypted only once it is opened, so it cannot be the selector. The list row is never trusted for
+ * content; only the opened, verified header, title and body count. Without an id, the single row with the exact title.
+ */
 export async function expectDocBody(profile: Profile, docTitle: string, text: string, timeout = 60_000, expectedDocId?: string, npub?: string) {
   await goDocs(profile);
-  const rows = profile.page.locator(`${UI.docListItem.selector}:visible`).filter({ hasText: docTitle });
-  await rows.first().waitFor({ state: 'visible', timeout });
+  let rows;
+  if (expectedDocId) {
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(expectedDocId)) throw new Error('expectDocBody needs the document UUID');
+    rows = profile.page.locator(`${UI.docListRow.selector}[data-doc-row-id="${expectedDocId}"]`).filter({ visible: true });
+    await rows.first().waitFor({ state: 'visible', timeout }).catch(async () => {
+      throw new Error(`document list: no visible document row ${expectedDocId} (${await profile.page.locator(UI.docListRow.selector).filter({ visible: true }).count()} document rows visible)`);
+    });
+  } else {
+    rows = profile.page.locator(`${UI.docListItem.selector}:visible`).filter({ hasText: docTitle });
+    await rows.first().waitFor({ state: 'visible', timeout });
+  }
   const count = await rows.count();
-  if (count !== 1) throw new Error(`document list: expected exactly one visible row for the title, found ${count}`);
+  if (count !== 1) throw new Error(`document list: expected exactly one visible row for the ${expectedDocId ? `document ${expectedDocId}` : 'title'}, found ${count}`);
   await rows.first().click();
   await expectDocRendered(profile, docTitle, npub, timeout, expectedDocId);
   await profile.page.locator('[data-testid="doc-body-input"], .doc-preview-surface, .doc-rich-editor').filter({ hasText: text }).first().waitFor({ state: 'visible', timeout });

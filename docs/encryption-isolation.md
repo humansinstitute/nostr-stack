@@ -194,6 +194,10 @@ bun scripts/encryption-isolation/enc-iso.ts model-hold <run> hold|release|status
   4. **After the grant (M1.4):** the banner's Check access while it is still shown, otherwise Settings > Encryption Check access.
 
   No store injection, backend seeding or API shortcut is used, and access control and grants are unchanged. Whether a member without a grant sees exactly one writable channel in the chooser depends on the workspace and is reported by the step if not.
+- **Documents are opened by row identity.**
+  - An encrypted document's Docs list title is decrypted only when the document is opened, so with a known document id the driver clicks the single visible `.doc-item[data-doc-row-type="document"][data-doc-row-id=<id>]` row (public ids only).
+  - Only the opened, verified header (exact id, author), the exact title and the body count as proof; the list row is never trusted for content.
+  - Requires a web build that renders these row attributes; on older builds the dependent steps are blocked by the selector contract.
 - **Composer attachments, not Files (known limit).**
   - M1.3 and M1.6 assert the workspace composer attachment control inside the open New thread composer: the reply attachment input is present and disabled.
   - Unrelated file inputs (Connect QR scan, personal WApp image, workspace avatar) are not counted.
