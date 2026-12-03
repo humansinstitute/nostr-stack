@@ -1001,8 +1001,9 @@ describe('record-bound message and document checks (DOM-only, setContent; no net
       expect(await expectDocRendered(profile, TITLE, A, 600)).toBe(DOC);
     } finally { await browser.close(); }
   }, 30_000);
-  test('contract: recent-channel row and document header/title/list selectors are needed by the steps that use them', () => {
-    for (const id of ['M1.4', 'M1.7', 'M1.8', 'M1.9']) expect(STEPS.find((s) => s.id === id)!.needs).toContain('recentChannelRow');
+  test('contract: Inbox chat card (original message), recent-channel row (latest only) and document selectors are needed by the steps that use them', () => {
+    for (const id of ['M1.4', 'M1.7', 'M1.9']) expect(STEPS.find((s) => s.id === id)!.needs).toContain('inboxChatCard');
+    expect(STEPS.find((s) => s.id === 'M1.8')!.needs).toContain('recentChannelRow');
     for (const id of ['M1.2', 'M1.4', 'M1.5', 'M1.9']) for (const key of ['docHeader', 'docTitleDisplay', 'docListItem'] as const) expect(STEPS.find((s) => s.id === id)!.needs).toContain(key);
     const html = '<button type="button" class="deck-recent-channel-row"></button><div class="doc-editor-header"></div><h1 class="doc-title-display"></h1><li class="doc-item"></li>';
     for (const key of ['recentChannelRow', 'docHeader', 'docTitleDisplay', 'docListItem'] as const) expect(checkSelectors(html).present).toContain(key);
@@ -1043,28 +1044,25 @@ describe('M1 halts at the first failure; cleanup still runs', () => {
   });
 });
 
-describe('original-message fallback link stays on the profile origin and within one budget', () => {
+describe('original message: one Inbox path within one budget; the generic same-origin link resolver is kept', () => {
   test('resolveThreadLink accepts same-origin paths and refuses any other origin', () => {
     expect(resolveThreadLink('/ws/x?thread=1#m', 'http://127.0.0.1:47921')).toBe('http://127.0.0.1:47921/ws/x?thread=1#m');
     expect(() => resolveThreadLink('https://evil.example/ws/x', 'http://127.0.0.1:47921')).toThrow('not this profile');
     expect(() => resolveThreadLink('//evil.example/ws/x', 'http://127.0.0.1:47921')).toThrow('not this profile');
     expect(() => resolveThreadLink('http://127.0.0.1:47920/ws/x', 'http://127.0.0.1:47921')).toThrow('not this profile');
   });
-  test('expectOriginalMessage fails within ONE budget when the Recent row is absent and there is no/foreign link (DOM-only)', async () => {
+  test('expectOriginalMessage fails within ONE budget when no Inbox chat card shows the text; no reload, no URL (DOM-only)', async () => {
     const browser = await chromium.launch({ channel: process.env.ENC_ISO_BROWSER_CHANNEL || 'chrome', headless: true });
     try {
       const page = await browser.newPage();
-      await page.setContent('<body><p>no deck, no recent row</p></body>');
+      await page.setContent('<body><p>no deck, no inbox card</p></body>');
       const profile = { page, origin: 'http://127.0.0.1:47921' } as never;
       const id = '11111111-1111-4111-8111-111111111111';
-      let t0 = Date.now();
-      const noLink = await expectOriginalMessage(profile, id, 'text', 'npub1aaaa', null, 3_000).then(() => 'pass', (e: Error) => e.message);
-      expect(noLink).toContain('no captured thread link');
+      const t0 = Date.now();
+      const err = await expectOriginalMessage(profile, id, 'text', 'npub1aaaa', 3_000).then(() => 'pass', (e: Error) => e.message);
+      expect(err).toContain(`original message ${id}`);
       expect(Date.now() - t0).toBeLessThan(6_000);
-      t0 = Date.now();
-      const foreign = await expectOriginalMessage(profile, id, 'text', 'npub1aaaa', 'https://evil.example/thread', 3_000).then(() => 'pass', (e: Error) => e.message);
-      expect(foreign).toContain('not this profile');
-      expect(Date.now() - t0).toBeLessThan(6_000);
+      expect(page.url()).toBe('about:blank');
     } finally { await browser.close(); }
   }, 30_000);
 });
