@@ -84,6 +84,26 @@ Configured URLs or proxy variables cannot be trusted: a shell, a raw socket or a
 
 The policy is container network configuration, so it persists across restarts. `restart-autopilot <run>` restarts the Autopilot (its internal IP must not change) and recreates the sidecar.
 
+`replace-autopilot <run>` activates a reviewed Autopilot source change on an existing run without `up` or `down`:
+- `prepare --revision <commit> --expect-files src/a.ts[,...]` requires a descendant of the active revision whose diff changes only
+  runtime sources under `src/` (tests and docs are ignored; dependency, lockfile, recipe, script, deletion or rename changes are
+  refused); the required `--expect-files` pins the exact reviewed file set and refuses any other runtime file. It builds a candidate tag `FROM` the exact recorded run image plus
+  those files (no `RUN`, `--network none`), then verifies, with short-lived network-none probe containers, the revision label, the
+  same non-root user and uid/gid, Pi and Node versions, command, health check, workdir and env, and each copied file's hash and
+  owner/mode (a modified file must match the run image; an added file must be root-owned 644). No run container changes.
+- `activate --image <sha256:id> --confirm-quiesced` (a prepared or backed-up image of the run) backs up `run.json`, `state.json`
+  and a tag on the current image first, then replaces only the owned Autopilot container (without `-v`, so the data volume stays)
+  and its sidecar, with the arguments shared with `up`. If any check after the start fails (internal IP changed, health, Tower,
+  Pi/Node, model), it stops the replacement and its sidecar and leaves the broker, the run image tag, `state.json` image and `run.json` unchanged.
+  Only after all checks pass does it move the run image tag and record the new image id, revision and activation history.
+- `activate --image <recorded run image> --recover --confirm-quiesced` brings the Autopilot back on the recorded run image after a
+  failed activation (the container may be absent); nothing is retagged and the recorded revision stays. Rollback after a successful
+  activation is `activate --image <backup image>`.
+- Docker cannot pin the internal IP on the run's auto-assigned subnet, so the replacement normally, but not provably, reuses it;
+  qualify the helper on a throwaway run first. `--confirm-quiesced` is the operator's attestation: activation restarts the Autopilot,
+  which restores persisted custody at boot, so quiesce bot work before and verify the bot's lock state through the supported control
+  afterwards (the harness has no owner control access).
+
 `egress-probe <run>` makes real connection attempts from inside the Autopilot container and fails (exit 4) on any unexpected result. It writes `evidence/egress-probe-*.json`. It runs three passes:
 - **as the Autopilot user.** Allowed: Tower over HTTP, S3, relay, and the broker directly. Blocked:
   - Postgres;
@@ -274,6 +294,7 @@ bun scripts/encryption-isolation/enc-iso.ts model-smoke <run>   # model runs onl
 bun scripts/encryption-isolation/enc-iso.ts status <run>
 bun scripts/encryption-isolation/enc-iso.ts egress-probe <run>        # must report 0 failures
 bun scripts/encryption-isolation/enc-iso.ts restart-autopilot <run> && bun scripts/encryption-isolation/enc-iso.ts egress-probe <run>
+bun scripts/encryption-isolation/enc-iso.ts replace-autopilot <run> prepare --revision <commit> --expect-files <src files>   # then activate --image <id> --confirm-quiesced (or --recover)
 bun scripts/encryption-isolation/web-contexts.ts <run>
 bun scripts/encryption-isolation/enc-iso.ts down <run>   # inspect evidence/live-diff.json
 ```
