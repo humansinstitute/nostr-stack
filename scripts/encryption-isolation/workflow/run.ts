@@ -17,13 +17,13 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileS
 import { nip19 } from 'nostr-tools';
 import { createHash, randomBytes } from 'node:crypto';
 import { join, resolve } from 'node:path';
-import { canonicalWebRoot, diffLiveSnapshots, isOwnedProcess, newIdentity, validateRunId, type Identity, type LiveSnapshot, type RunConfig, type RunResources, type RunSecrets } from '../lib';
+import { canonicalWebRoot, diffLiveSnapshots, isOwnedProcess, newIdentity, validateRunId, type Identity, type LiveSnapshot, type RunConfig, type RunResources, type RunSecrets, toolPolicyEnvProblem } from '../lib';
 import { CanaryScanner, canaryRef, generateCanaries, CANARY_IDS, type Canaries } from './canaries';
 import { STEPS, UI, blockedSteps, checkSelectors, forcedRollProblems, postRevocationDenials, postRevocationLeaks, protectedIds, streamsUsed, classifySockets, redactSocketUrl, unclassifiedAfterRevocation, type StepStatus, type UiKey } from './contract';
 import { fingerprintDrift, guardRun, latestEgressProbeProblem, loadedSourceProblem, milestoneGateProblems, newestSourceMtime, observeFingerprint, parseGateManifest, type Component, type Fingerprint, type GateManifest, type Milestone } from './gates';
 import { SIGNER_KIND, dumpProfileLocal, keyMaterialFindings, openProfile, pageSurface, safeScreenshot, scanProfileRequests, writeProfileEvidence, type Profile } from './browser';
 import { ownedContainerId, scanServerSide } from './server-scan';
-import { $, STATUS_TEXT, Session, openRecoveryBackup, openInboxConversation, returnAfterReload, openConversationByIdentity, expectRecordRendered, type ThreadIdentity, expandCollapsedTaskLanes, visibleProblems, completeWriteContextIfShown, completeNewDocContextIfNeeded, goDocs, goTasks, expectDocBody, expectTaskBody, createEncryptedWorkspace, rotateKey, sendThreadMention, sendThreadReply, startThread, assertNoLocalPlaintext, backToWorkspace, editDocumentBody, editTaskDescription, expectRendered, expectDocRendered, expectOriginalMessage, openRecentConversation, visibleVerifiedRecord, expectStatus, invite, login, revealInviteLanding, trustInviteForConnect, openExactWorkspace, expectNewThreadComposerLocked, checkAccessAfterGrant, confirmPendingAccess, clickSyncControl, removeMember, openPanel, sendMessage, syncAndAwaitState, verifiedRecord, visible, waitUntil, logout, passAccessGate, finishManualSync, openReturningMemberWorkspace } from './ui';
+import { $, CURRENT_KEY_NOTICE, STATUS_TEXT, Session, openRecoveryBackup, openInboxConversation, returnAfterReload, returnToPendingChange, expectExactRowFailed, resendExactRow, exactMessageRow, openConversationByIdentity, expectRecordRendered, type ThreadIdentity, expandCollapsedTaskLanes, visibleProblems, completeWriteContextIfShown, completeNewDocContextIfNeeded, goDocs, goTasks, expectDocBody, expectTaskBody, createEncryptedWorkspace, rotateKey, sendThreadMention, sendThreadReply, startThread, assertNoLocalPlaintext, backToWorkspace, editDocumentBody, editTaskDescription, expectRendered, expectDocRendered, expectOriginalMessage, openRecentConversation, visibleVerifiedRecord, expectStatus, invite, login, revealInviteLanding, trustInviteForConnect, openExactWorkspace, expectNewThreadComposerLocked, checkAccessAfterGrant, confirmPendingAccess, clickSyncControl, removeMember, openPanel, sendMessage, syncAndAwaitState, verifiedRecord, visible, waitUntil, logout, passAccessGate, finishManualSync, openReturningMemberWorkspace } from './ui';
 import { bootstrapIdentities, checkDurableIdentities, runSqlInRunPostgres } from './identities';
 import { towerQuery, apControl, apGet, apHasExecutable, apDailyLogs, apInspect, apSnapshot, emissionCounts, latestInstruction, threadDigestFromTower, windowAudits, threadOfRoot, botReplyRevisions, authorMessageRevisions, authorInstructions } from './ap';
 import { askAgainClaimProblems, askAgainProblems, newApRows, nothingRanProblems, reconcileEvidenceProblems, withheldContentProblems, withheldNoticeProblems } from './f6a';
@@ -34,6 +34,7 @@ import { addMemberToReservedGroup, effectiveWriterPermissions, onlyChannelId, re
 import { TAMPER_VARIANTS, loseFirstAcceptedResponse, tamperPulls } from './inject';
 import { directAllowlist, fetchAllowedDirect, upstreamErrorCode } from './direct-transport';
 import { classifySyncAck, observeSyncPages, recordSyncPagePath } from './sync-ack';
+import { judgeLostWriteFinal, judgePolicyRetry, judgeResendReplay, parseEncryptionState, parseHeldPolicy, parseLostMessageWrite, readFailedRowCommand, sha256Hex } from './lost-write';
 import { TRANSCRIPT_ROW_REJECTION, fingerprintFields, judgeRouteRetention, readDomFingerprint, readRootFingerprint, readRootRowStates, routeRowOutcome, serverRootFingerprint, type DomFingerprint, type RootFingerprint } from './route-retention';
 
 const HARNESS = resolve(import.meta.dir, '..');
@@ -713,6 +714,8 @@ async function milestone2(runId: string, flags: Map<string, string>) {
       const env = new Set(inspect.env);
       const findings: string[] = [];
       if (!env.has('WINGMAN_E1_RESTRICTED_EXECUTOR_HOST=1')) findings.push('restricted executor flag not set');
+      const policyProblem = toolPolicyEnvProblem(inspect.env);
+      if (policyProblem) findings.push(policyProblem);
       for (const key of ['ENC_ISO_MODEL_BASE_URL', 'ENC_ISO_MODEL_ID', 'ENC_ISO_MODEL_KEY_FILE']) if (![...env].some((e) => e.startsWith(`${key}=`))) findings.push(`${key} missing`);
       if ([...env].some((e) => /deterministic/i.test(e))) findings.push('deterministic executor configured');
       const tmpfs = inspect.tmpfs['/app/data/workspace-e1-executor'] ?? '';
@@ -1282,26 +1285,46 @@ async function failures(runId: string, flags: Map<string, string>) {
       await backToWorkspace(A);
       const t0 = await towerClock(ref());
       const t0Host = new Date().toISOString();
-      const lost = await loseFirstAcceptedResponse(A.context, /\/api\/v4\/flightdeck-pg\/workspaces\/[^/]+\/channels\/[^/]+\/messages$/, towerOnly);
+      const messagesPost = /\/api\/v4\/flightdeck-pg\/workspaces\/[^/]+\/channels\/[^/]+\/messages$/;
+      const isMessagePost = (q: { method: string; url: string }) => q.method === 'POST' && messagesPost.test(new URL(q.url).pathname);
+      const lost = await loseFirstAcceptedResponse(A.context, messagesPost, towerOnly);
       await sendMessage(A, canaries.lostAckMessage);
       const first = await lost.done;
       // H53 rev2 (7e8 B1): only a 2xx proves the write reached and was accepted by Tower; 0 = direct transport refused/failed (never sent).
       if (first.status < 200 || first.status >= 300) throw new Error(`the injected write was not accepted by Tower (${first.status})`);
-      await waitUntil(() => A.requests.some((q) => q.at > t0Host && /\/encryption\/receipts\//.test(q.url)) || A.requests.filter((q) => q.at > t0Host && q.method === 'POST' && /\/messages$/.test(q.url)).length > 1, 120_000, 'receipt reconciliation or an exact retry after the lost response');
-      await expectRendered(A, canaries.lostAckMessage, A.npub, 120_000);
+      // H62 manual Resend contract (web f79bede): a lost send is marked failed (chat-message-manager.js send catch); while SSE is connected no
+      // automatic retry runs (sync-manager.js markTowerReachabilityOperationFailed); the author's normal Resend replays the frozen command
+      // (resendFailedMessage / pg-write-adapter.js pg_create_command). No automatic recovery is claimed here.
+      const write = parseLostMessageWrite(first.body, { workspaceId, authorHex: ids.userA.pubkeyHex });
+      await expectExactRowFailed(A, write.recordId);
+      const frozen = await readFailedRowCommand(A.page, { workspaceId, recordId: write.recordId, mEventId: write.mEventId });
+      if (!frozen.found || !frozen.syncFailed || !frozen.hasE1Command || !frozen.commandMEvent) throw new Error(`the failed row does not hold the frozen E1 command of the lost write (${JSON.stringify(frozen)})`);
+      const retryFrom = A.requests.length;
+      const retryResponse = A.page.waitForResponse((r) => isMessagePost({ method: r.request().method(), url: r.url() }), { timeout: 60_000 });
+      await resendExactRow(A, write.recordId);
+      const response = await retryResponse.then(async (r) => ({ status: r.status(), json: await r.json().catch(() => null) }), () => null);
+      await expectRecordRendered(A, write.recordId, canaries.lostAckMessage, A.npub, 120_000);
       await A.page.waitForTimeout(DUPLICATE_WINDOW_MS);
-      const rendered = await verifiedRecord(A, canaries.lostAckMessage).count();
+      const retryBodies = A.requests.slice(retryFrom).filter(isMessagePost).map((q) => (q.bodyBase64 ? Buffer.from(q.bodyBase64, 'base64') : null));
+      const replay = judgeResendReplay(write, retryBodies, response);
+      const verifiedRecordIds = await verifiedRecord(A, canaries.lostAckMessage).evaluateAll((els) => els.map((el) => el.getAttribute('data-record-id') ?? ''));
+      const failedRows = await exactMessageRow(A, write.recordId).locator(UI.messageFailed.selector).count();
+      const visibleVerifiedRows = await A.page.locator(`[data-record-id="${write.recordId}"][data-e1-state="verified"]:not(button)`).filter({ visible: true }).count();
+      const after = await readFailedRowCommand(A.page, { workspaceId, recordId: write.recordId, mEventId: write.mEventId });
       const revisions = await towerQuery(ref(), `SELECT count(*) FROM flightdeck_pg_e1_record_revisions WHERE workspace_id = :'ws'::uuid AND author_pubkey = :'a' AND family = 'message' AND created_at >= :'t0'::timestamptz`, { ws: workspaceId, a: ids.userA.pubkeyHex, t0 });
-      const count = Number(revisions[0]?.[0] ?? NaN);
-      injections.F2 = { kind: 'harness: request delivered, response aborted', acceptedStatus: first.status, revisionsSince: count, rendered };
-      if (rendered !== 1 || count !== 1) throw new Error(`expected one revision and one rendered row, saw ${count} revision(s) and ${rendered} row(s)`);
-      return 'one revision server-side, one rendered row; reconciled after a lost accepted response';
+      const final = judgeLostWriteFinal({ revisionsSince: Number(revisions[0]?.[0] ?? NaN), verifiedRecordIds, visibleVerifiedRows, failedRows, cacheFailed: after.syncFailed,
+        messagePostsSince: A.requests.filter((q) => q.at > t0Host && isMessagePost(q)).length }, write.recordId);
+      injections.F2 = { kind: 'harness: request delivered, response aborted; manual Resend', acceptedStatus: first.status, frozenCommand: frozen, replay: replay.flags, final: final.reason };
+      if (!replay.ok) throw new Error(replay.reason);
+      if (!final.ok) throw new Error(final.reason);
+      return 'manual Resend: one identical retry, 200 replayed original receipt; one revision, one verified record, no failed row, no duplicate';
     });
 
     await session.step('F.3', async () => {
       await syncAndAwaitState(A);
-      const generationOf = (body: string) => Number(/"policy_generation"\s*:\s*(\d+)/.exec(body)?.[1] ?? NaN);
-      const before = generationOf(A.stateBodies.at(-1)!.body);
+      // H63: Tower GET …/encryption/state top-level policy_generation / policy_event_id (no regex on the body).
+      const before = parseEncryptionState(A.stateBodies.at(-1)!.body).policyGeneration;
+      if (!Number.isInteger(before)) throw new Error('no policy_generation in the encryption state before the rotation');
       const policyPattern = /\/api\/v4\/flightdeck-pg\/workspaces\/[^/]+\/encryption\/policy$/;
       let heldBody: Buffer | null = null;
       let rotationUpstream = '';
@@ -1324,24 +1347,39 @@ async function failures(runId: string, flags: Map<string, string>) {
       await A.context.close().catch(() => {});
       profiles.splice(profiles.indexOf(A), 1);
       A = await open('A-reopened', 'webA', ids.userA, dirA);
-      await login(A);
-      await openPanel(A);
-      await visible(A, 'pendingChange', 60_000);
+      const held = parseHeldPolicy(heldBody, { authorHex: ids.userA.pubkeyHex, workspaceId });
+      // H63: normal return to the exact workspace (Unlock if locked) WITHOUT requiring the current key before the Retry, then the pending change.
+      const returned = await returnToPendingChange(A, workspaceId);
+      const isPolicyPost = (q: { method: string; url: string }) => q.method === 'POST' && policyPattern.test(new URL(q.url).pathname);
+      const postsBeforeRetry = A.requests.filter(isPolicyPost).length;
       const retryFrom = A.requests.length;
+      // Policy POST responses after the Retry, parsed in memory to two facts only (status, accepted id == held id).
+      const policyResponses: { status: number; acceptedIsHeld: boolean }[] = [];
+      const onResponse = async (r: import('playwright').Response) => {
+        if (!isPolicyPost({ method: r.request().method(), url: r.url() })) return;
+        const body = await r.json().catch(() => null) as { accepted_policy_event_id?: unknown } | null;
+        policyResponses.push({ status: r.status(), acceptedIsHeld: body?.accepted_policy_event_id === held.policyEventId });
+      };
+      A.context.on('response', onResponse);
       await $(A, 'retry').click();
       await $(A, 'pendingChange').waitFor({ state: 'hidden', timeout: 60_000 });
-      const replay = A.requests.slice(retryFrom).find((q) => q.method === 'POST' && policyPattern.test(new URL(q.url).pathname));
-      const sha = (b: Buffer | null) => (b ? createHash('sha256').update(b).digest('hex') : null);
-      const replayBody = replay?.bodyBase64 ? Buffer.from(replay.bodyBase64, 'base64') : null;
-      await syncAndAwaitState(A);
-      const after = generationOf(A.stateBodies.at(-1)!.body);
-      injections.F3 = { kind: 'harness: policy POST delivered, response withheld, context closed', heldSha256: sha(heldBody), replaySha256: sha(replayBody), generation: [before, after] };
-      const findings: string[] = [];
-      if (!replay) findings.push('no policy replay after reopening');
-      else if (sha(replayBody) !== sha(heldBody)) findings.push('retry did not replay the identical frozen bytes');
-      if (after !== before + 1) findings.push(`policy generation moved ${before} -> ${after} (expected exactly +1)`);
-      if (findings.length) throw new Error(findings.join('; '));
-      return `pending change retried with identical bytes; generation ${before} -> ${after}`;
+      const pendingCleared = !(await $(A, 'pendingChange').first().isVisible()) && !(await $(A, 'retry').first().isVisible());
+      const sharingCleared = await $(A, 'retrySharing').first().waitFor({ state: 'hidden', timeout: 30_000 }).then(() => true, () => false);
+      // Current key only AFTER the Retry: one normal Check access gives the current-key notice, and the badge is Key held.
+      const notice = await syncAndAwaitState(A);
+      const currentKey = notice === CURRENT_KEY_NOTICE && await expectStatus(A, STATUS_TEXT.unlocked).then(() => true, () => false);
+      A.context.off('response', onResponse);
+      const stateAfter = parseEncryptionState(A.stateBodies.at(-1)!.body);
+      const retryRequests = A.requests.slice(retryFrom).filter(isPolicyPost);
+      const retryPosts = retryRequests.map((q, i) => ({ sha: sha256Hex(q.bodyBase64 ? Buffer.from(q.bodyBase64, 'base64') : null), status: policyResponses[i]?.status ?? null, acceptedIsHeld: policyResponses[i]?.acceptedIsHeld === true }));
+      const commits = await towerQuery(ref(), `SELECT count(*) FROM flightdeck_pg_e1_governance_events WHERE workspace_id = :'ws'::uuid AND event_id = :'id' AND protocol = 'nstack-policy-v1'`, { ws: workspaceId, id: held.policyEventId });
+      const verdict = judgePolicyRetry({ held, before, postsBeforeRetry, retryPosts, stateAfter, serverCommits: Number(commits[0]?.[0] ?? NaN), pendingCleared, sharingCleared, currentKey });
+      const after = stateAfter.policyGeneration;
+      injections.F3 = { kind: 'harness: policy POST delivered, response withheld, context closed', returned, heldSha256: held.bodySha, branch: verdict.branch,
+        retryPosts: retryPosts.map((p) => ({ identical: p.sha === held.bodySha, status: p.status, acceptedIsHeld: p.acceptedIsHeld })), headIsHeld: stateAfter.policyEventId === held.policyEventId,
+        pendingCleared, sharingCleared, currentKey, generation: [before, after] };
+      if (!verdict.ok) throw new Error(verdict.reason);
+      return `pending change ${verdict.branch}; head = held policy event; generation ${before} -> ${after}`;
     });
   } finally {
     const findings: string[] = [];

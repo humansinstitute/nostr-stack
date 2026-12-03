@@ -567,7 +567,7 @@ export async function clickSyncControl(profile: Profile, key: 'sync' | 'checkAcc
   return finishManualSync(profile);
 }
 
-const CURRENT_KEY_NOTICE = 'This device holds the current workspace key.';
+export const CURRENT_KEY_NOTICE = 'This device holds the current workspace key.';
 
 /**
  * Settings > Encryption Check access, then a fresh encryption-state response (policy generation evidence) and the card's
@@ -1235,6 +1235,71 @@ export async function returnAfterReload(profile: Profile, workspaceId: string, t
     await finishManualSync(profile, { required: true });
   }
   return status === STATUS_TEXT.locked ? 'unlocked' : 'key-held';
+}
+
+/**
+ * Harness 63: return to the exact workspace after a crash with an unconfirmed key change kept on this device. Same normal path as
+ * returnAfterReload (sign-in, exact workspace gate, Encryption card of that workspace UUID, Locked -> normal Unlock + its required manual
+ * sync), but the current key is NOT required before the Retry: the prepared roll may hold the server's new policy key (web
+ * governance.js retryPendingE1Change). The pending-change indicator (index.html e1-pending-change, e1CurrentStatus.pending_candidate_id)
+ * must then be visible. Paused/verify-failed/unknown states fail.
+ */
+export async function returnToPendingChange(profile: Profile, workspaceId: string, timeout = 60_000): Promise<'unlocked' | 'open'> {
+  if (!UUID_RE.test(workspaceId)) throw new Error('returnToPendingChange needs the workspace UUID');
+  await login(profile);
+  await passAccessGate(profile, 10_000, workspaceId);
+  await openPanel(profile);
+  const shown = await $(profile, 'accessCard').getAttribute('data-workspace-id');
+  if (shown !== workspaceId) throw new Error(`after reopen: encryption card shows workspace ${shown ?? 'none'}, expected ${workspaceId}`);
+  const known: string[] = [STATUS_TEXT.locked, STATUS_TEXT.unlocked, STATUS_TEXT.waiting];
+  const statusText = async () => ((await $(profile, 'status').first().textContent().catch(() => '')) ?? '').trim();
+  let status = '';
+  await waitUntil(async () => { status = await statusText(); return known.includes(status); }, timeout, 'the custody status after reopen')
+    .catch(() => { throw new Error(`after reopen: custody status "${status || 'none'}" is not Locked, Key held or No key`); });
+  const wasLocked = status === STATUS_TEXT.locked;
+  if (wasLocked) {
+    await $(profile, 'unlock').click();
+    await waitUntil(async () => { status = await statusText(); return status !== STATUS_TEXT.locked && known.includes(status); }, timeout, 'the custody status after Unlock')
+      .catch(() => { throw new Error(`after Unlock: custody status "${status || 'none'}"`); });
+    await finishManualSync(profile, { required: true });
+  }
+  await visible(profile, 'pendingChange', timeout);
+  await visible(profile, 'retry', timeout);
+  return wasLocked ? 'unlocked' : 'open';
+}
+
+/**
+ * Harness 62: the exact own message row (record id from the signed request DTO), never a text match. Exactly ONE visible row element carrying
+ * data-record-id (main-feed card or thread parent; the "Get it done" button also carries the id and is excluded) with its message-actions toggle.
+ */
+export function exactMessageRow(profile: Profile, recordId: string): Locator {
+  if (!UUID_RE.test(recordId)) throw new Error('exactMessageRow needs the record UUID');
+  return profile.page.locator(`[data-record-id="${recordId}"]:not(button)`).filter({ has: profile.page.locator(UI.messageActionsToggle.selector), visible: true });
+}
+
+/** Harness 62: waits until the exact row is visible and shows the failed indicator; zero or several rows, or not failed, fail. */
+export async function expectExactRowFailed(profile: Profile, recordId: string, timeout = 60_000) {
+  const rows = exactMessageRow(profile, recordId);
+  await waitUntil(async () => (await rows.count()) > 0 && (await rows.first().locator(UI.messageFailed.selector).count()) > 0, timeout, 'the exact own message row shown as failed')
+    .catch(async () => {
+      const n = await rows.count();
+      // Root: no sync-heal branch. A present, non-failed row before the Resend is a failure of the manual contract, named as such.
+      if (n > 0 && !(await rows.first().locator(UI.messageFailed.selector).count())) throw new Error('healed-without-resend: the exact own row is present but not failed before any Resend');
+      throw new Error(`the exact own message row is not shown as failed (${n} visible row(s))`);
+    });
+  if ((await rows.count()) !== 1) throw new Error(`expected exactly one visible row of the exact record, found ${await rows.count()}`);
+}
+
+/** Harness 62: ONE normal Resend on the exact failed row: its actions menu, then the visible, enabled "Resend" (no force, no store call). */
+export async function resendExactRow(profile: Profile, recordId: string) {
+  const row = exactMessageRow(profile, recordId);
+  if ((await row.count()) !== 1) throw new Error(`Resend: expected exactly one visible row of the exact record, found ${await row.count()}`);
+  await row.locator(UI.messageActionsToggle.selector).first().click();
+  const resend = row.locator(UI.messageResend.selector).filter({ visible: true });
+  await resend.first().waitFor({ state: 'visible', timeout: 10_000 }).catch(() => { throw new Error('Resend is not offered on the exact failed row'); });
+  if ((await resend.count()) !== 1) throw new Error(`expected exactly one Resend on the exact row, found ${await resend.count()}`);
+  if (!(await resend.isEnabled())) throw new Error('Resend is disabled (a resend is already pending)');
+  await resend.click();
 }
 
 /** Harness 55: the exact server identity of a conversation (all UUIDs; no plaintext). */

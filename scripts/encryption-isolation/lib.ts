@@ -496,27 +496,45 @@ export type ModelSmokeCall = { status: number; finish?: string; content?: string
  * Assertions for the standalone model smoke (setup evidence only, never the agent path): the plain call
  * must answer exactly "pong" and stop; the tool call must end with finish_reason=tool_calls naming get_time.
  */
-export function assessModelSmoke(result: { plain: ModelSmokeCall; tool: ModelSmokeCall }): string[] {
+export function assessModelSmoke(result: { plain: ModelSmokeCall; tool: ModelSmokeCall; required: ModelSmokeCall }): string[] {
   const failures: string[] = [];
-  const { plain, tool } = result;
+  const { plain, tool, required } = result;
   if (plain.status !== 200) failures.push(`plain: HTTP ${plain.status}`);
   if (!/^\W*pong\W*$/i.test(String(plain.content ?? ''))) failures.push(`plain: expected "pong", got ${JSON.stringify(plain.content ?? '')}`);
   if (plain.finish !== 'stop') failures.push(`plain: expected finish_reason stop, got ${plain.finish}`);
   if (tool.status !== 200) failures.push(`tool: HTTP ${tool.status}`);
   if (tool.finish !== 'tool_calls') failures.push(`tool: expected finish_reason tool_calls, got ${tool.finish}`);
   if (!(tool.tool_calls ?? []).includes('get_time')) failures.push(`tool: expected a get_time call, got ${JSON.stringify(tool.tool_calls ?? [])}`);
+  // H64: the server must honour tool_choice "required" (the E1 executor's first-request policy) even for a prompt that needs no tool.
+  if (required?.status !== 200) failures.push(`required: HTTP ${required?.status}`);
+  if (required?.finish !== 'tool_calls') failures.push(`required: expected finish_reason tool_calls, got ${required?.finish}`);
+  if (!(required?.tool_calls ?? []).includes('get_time')) failures.push(`required: expected a get_time call, got ${JSON.stringify(required?.tool_calls ?? [])}`);
   return failures;
 }
 
 /**
- * Autopilot env for restricted E1 executor runs. Only the mode flag is set: the image provides `pi`
+ * Autopilot env for restricted E1 executor runs: the mode flag and the isolated tool policy. The image provides `pi`
  * at /usr/local/bin/pi and `node` on PATH, and the model endpoint comes from the model env. Override
  * paths (WINGMAN_E1_PI_CLI / WINGMAN_E1_NODE) are deliberately not set by the harness.
  */
 export function e1ExecutorEnv(config: Pick<RunConfig, 'topology' | 'model' | 'e1Executor'>): string[] {
   if (!config.e1Executor) return [];
   if (config.topology !== 'egress-v1' || !config.model) throw new Error('--e1-executor requires an egress-v1 run with --with-model');
-  return ['-e', 'WINGMAN_E1_RESTRICTED_EXECUTOR_HOST=1'];
+  // H64: the isolated executor requires a tool call on the first model request of each turn (temperature 0); see AP restricted-pi-runtime.
+  return ['-e', 'WINGMAN_E1_RESTRICTED_EXECUTOR_HOST=1', '-e', `ENC_ISO_PI_TOOL_POLICY=${E1_PI_TOOL_POLICY}`];
+}
+
+/** H64: the isolated executor tool policy every e1Executor AP must run with (see AP restricted-pi-launcher.ts). */
+export const E1_PI_TOOL_POLICY = 'first_request_required';
+
+/**
+ * H64 M2.0 gate: the running AP must carry exactly one ENC_ISO_PI_TOOL_POLICY entry with the expected value, so a
+ * stale or non-recreated container cannot run milestone 2 silently in Pi's default (model-decided) tool mode.
+ */
+export function toolPolicyEnvProblem(env: readonly string[]): string | null {
+  const entries = env.filter((entry) => entry.startsWith('ENC_ISO_PI_TOOL_POLICY='));
+  if (entries.length !== 1) return `ENC_ISO_PI_TOOL_POLICY must be set exactly once (found ${entries.length})`;
+  return entries[0] === `ENC_ISO_PI_TOOL_POLICY=${E1_PI_TOOL_POLICY}` ? null : 'ENC_ISO_PI_TOOL_POLICY has an unexpected value';
 }
 
 // ---------- model hold gate (failure tests) ----------

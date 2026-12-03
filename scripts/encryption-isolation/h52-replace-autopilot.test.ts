@@ -27,7 +27,7 @@ describe('autopilotContainerArgs (shared by up and replace-autopilot)', () => {
       '-e', 'CONNECT_RELAYS=ws://127.0.0.1:47917', '-e', 'WINGMAN_BASE_URL=http://127.0.0.1:47919',
       '-e', 'ENC_ISO_MODEL_BASE_URL=http://127.0.0.1:47922/v1', '-e', 'ENC_ISO_MODEL_ID=qwen2.5-1.5b-instruct-q4_k_m',
       '-e', 'ENC_ISO_MODEL_KEY_FILE=/run/secrets/enc-iso-model.key', '-v', `${KEY}:/run/secrets/enc-iso-model.key:ro`,
-      '-e', 'WINGMAN_E1_RESTRICTED_EXECUTOR_HOST=1',
+      '-e', 'WINGMAN_E1_RESTRICTED_EXECUTOR_HOST=1', '-e', 'ENC_ISO_PI_TOOL_POLICY=first_request_required',
       '--tmpfs', '/app/data/workspace-e1-executor:rw,noexec,nosuid,nodev,size=16m,mode=0700,uid=1001,gid=1001',
       '--memory', '4g', '--memory-swap', '4g', 'sha256:new',
     ]);
