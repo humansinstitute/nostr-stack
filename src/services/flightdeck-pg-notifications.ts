@@ -556,6 +556,20 @@ function preferenceEnabled(preferences: FlightDeckPgNotificationPreferenceRow, c
   return preferences.task_assignments_enabled;
 }
 
+/** Fixed external push title for encrypted (E1) workspaces. */
+export const E1_PUSH_TITLE = 'Flight Deck';
+
+/**
+ * External push title (sent payload and recorded delivery). E1 contract §6.1 allows only the channel display name
+ * and opaque IDs in external push, so encrypted workspaces get the fixed title and the workspace name never leaves
+ * Tower in their pushes. Encryption comes from workspace state, never from the event payload or the name.
+ */
+async function pushNotificationTitle(workspaceId: string, sql: DbClient): Promise<string> {
+  if (await isE1EncryptedWorkspace(workspaceId, sql)) return E1_PUSH_TITLE;
+  const [workspace] = await sql<{ name: string }[]>`SELECT name FROM flightdeck_pg_workspaces WHERE id = ${workspaceId} LIMIT 1`;
+  return `Flight Deck: ${workspace?.name ?? 'Workspace'}`;
+}
+
 async function recordDelivery(
   input: {
     event: OutboxEventRow;
@@ -568,8 +582,7 @@ async function recordDelivery(
   },
   sql: DbClient,
 ) {
-  const [workspace] = await sql<{ name: string }[]>`SELECT name FROM flightdeck_pg_workspaces WHERE id = ${input.event.workspace_id} LIMIT 1`;
-  const title = `Flight Deck: ${workspace?.name ?? 'Workspace'}`;
+  const title = await pushNotificationTitle(input.event.workspace_id, sql);
   const dedupeKey = [
     input.event.id,
     input.candidate.category,
@@ -743,8 +756,7 @@ export async function evaluateFlightDeckPgNotificationOutboxEvent(
   if (!event) return { evaluated: false, reason: 'event_not_found', candidates: 0, deliveries: 0 };
 
   const candidates = await buildCandidates(event, sql);
-  const [workspace] = await sql<{ name: string }[]>`SELECT name FROM flightdeck_pg_workspaces WHERE id = ${event.workspace_id} LIMIT 1`;
-  const title = `Flight Deck: ${workspace?.name ?? 'Workspace'}`;
+  const title = await pushNotificationTitle(event.workspace_id, sql);
   let deliveries = 0;
   for (const candidate of candidates) {
     if (!await channelActivityAllowed(sql, { workspaceId: event.workspace_id, actorId: candidate.actorId }, event.channel_id, 'flightdeck.core', candidate.category)) {

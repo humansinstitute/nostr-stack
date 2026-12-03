@@ -21,7 +21,7 @@ import {
 } from '../src/services/flightdeck-pg-setup';
 import { completeStorageObject } from '../src/services/storage';
 import { processIntakeBatch } from '../src/services/notification-projector';
-import { evaluateFlightDeckPgNotificationOutboxEvent } from '../src/services/flightdeck-pg-notifications';
+import { E1_PUSH_TITLE, evaluateFlightDeckPgNotificationOutboxEvent } from '../src/services/flightdeck-pg-notifications';
 import {
   buildEpochManifestJ,
   buildInstructionManifestJ,
@@ -585,6 +585,55 @@ describe('ENC-03 E1 hardening (qualification findings)', () => {
     expect(dump).not.toContain('FORGED_CANARY');
     expect(dump).not.toContain('[encrypted]');
     expect(dump).not.toContain('projector canary');
+  });
+
+  test('P2: encrypted push deliveries carry the fixed title, never the workspace name; standard keeps "Flight Deck: <name>"', async () => {
+    const deliveriesFor = async (workspaceId: string, entityId: string) => {
+      const [outbox] = await sql<{ id: string }[]>`
+        SELECT id FROM flightdeck_pg_outbox_events
+        WHERE workspace_id = ${workspaceId} AND event_type = 'flightdeck_pg.message.created' AND entity_id = ${entityId}`;
+      expect(outbox).toBeDefined();
+      await evaluateFlightDeckPgNotificationOutboxEvent(outbox!.id, sql);
+      return sql<{ recipient_actor_id: string; title: string; body: string; payload: any; decision: string }[]>`
+        SELECT recipient_actor_id, title, body, payload, decision FROM flightdeck_pg_notification_deliveries
+        WHERE workspace_id = ${workspaceId} AND outbox_event_id = ${outbox!.id}`;
+    };
+
+    // Encrypted: Bob (People, channel reader) gets a delivery for Alice's message with the fixed title only.
+    const alice = makeUser();
+    const bob = makeUser();
+    const ws = await createEncrypted(alice);
+    const bobActorId = await addMember(ws, alice, bob, 'human');
+    const w = await sealWrite({ ws, family: 'message', author: alice, text: 'push title canary' });
+    expect((await postMessage(ws, alice, w)).status).toBe(201);
+    const [{ name: e1Name }] = await sql<{ name: string }[]>`SELECT name FROM flightdeck_pg_workspaces WHERE id = ${ws.workspaceId}`;
+    const e1Rows = await deliveriesFor(ws.workspaceId, w.recordUuid);
+    expect(e1Rows.map((r) => r.recipient_actor_id)).toEqual([bobActorId]);
+    for (const row of e1Rows) {
+      expect(row.title).toBe(E1_PUSH_TITLE);
+      expect(row.payload.title).toBe(E1_PUSH_TITLE);
+      expect(row.body).toBe('New encrypted activity in general');
+      expect(JSON.stringify(row)).not.toContain(e1Name);
+      expect(JSON.stringify(row)).not.toContain('push title canary');
+    }
+
+    // Standard: same flow keeps the workspace name in the title.
+    const owner = makeUser();
+    const carol = makeUser();
+    const setup = await setupFlightDeckPgDevWorkspace({
+      towerServiceNpub: makeUser().npub, creatorNpub: owner.npub, workspaceName: 'Standard Push Title WS',
+      smokeScopeName: 'General', smokeChannelName: 'general',
+    }, sql);
+    const carolAdded = await api(`${P}/workspaces/${setup.workspace_id}/members`, 'POST', owner, { npub: carol.npub, kind: 'human', role: 'member' });
+    expect(carolAdded.status).toBe(201);
+    const posted = await api(`${P}/workspaces/${setup.workspace_id}/channels/${setup.smoke.channel_id}/messages`, 'POST', owner, { body: 'standard push body' });
+    expect(posted.status).toBe(201);
+    const stdRows = await deliveriesFor(setup.workspace_id, posted.json.message.id);
+    expect(stdRows.length).toBeGreaterThan(0);
+    for (const row of stdRows) {
+      expect(row.title).toBe('Flight Deck: Standard Push Title WS');
+      expect(row.payload.title).toBe('Flight Deck: Standard Push Title WS');
+    }
   });
 
   test('F7: deleting an encrypted workspace cascades cleanly through the revision trigger', async () => {
