@@ -1237,6 +1237,53 @@ export async function returnAfterReload(profile: Profile, workspaceId: string, t
   return status === STATUS_TEXT.locked ? 'unlocked' : 'key-held';
 }
 
+/** Harness 55: the exact server identity of a conversation (all UUIDs; no plaintext). */
+export type ThreadIdentity = { workspaceId: string; channelId: string; threadId: string; rootRecordId: string };
+
+/**
+ * Harness 55: reads ONLY id/rootRecordId/channelId of each visible Inbox chat card from its read-only Alpine scope (index.html 2628 `item`,
+ * 2822 `thread`; the scope name is taken from the card's own @click argument). Never the body or the whole item. Pure page read, no writes.
+ */
+export async function inboxCardIdentities(profile: Profile): Promise<{ id: string; rootRecordId: string; channelId: string }[]> {
+  return profile.page.locator(UI.inboxChatCard.selector).filter({ visible: true }).evaluateAll((els) => els.map((el) => {
+    const scope = /openAutopilotOverviewThread\((item|thread)\)/.exec(el.getAttribute('@click') ?? '')?.[1];
+    const data = scope ? (window as any).Alpine?.$data?.(el)?.[scope] : null;
+    return { id: String(data?.id ?? ''), rootRecordId: String(data?.rootRecordId ?? ''), channelId: String(data?.channelId ?? '') };
+  }));
+}
+
+/**
+ * Harness 55: opens a conversation by its exact server identity, not by displayed text (a tampered row is shown as hidden). Exactly ONE visible
+ * Inbox chat card must carry id == threadId, rootRecordId == root record and channelId (bounded wait; never a fallback card). One normal click,
+ * then the app's read-only state must show that conversation open: activeThreadId == root record (web openAutopilotOverviewThread: rootRecordId || id),
+ * deckThreadTowerId == server thread, deckThreadChannelId == channel, current workspace.
+ */
+export async function openConversationByIdentity(profile: Profile, expected: ThreadIdentity, timeout = 60_000) {
+  for (const [k, v] of Object.entries(expected)) if (!UUID_RE.test(v)) throw new Error(`openConversationByIdentity: ${k} is not a UUID`);
+  const deadline = Date.now() + timeout;
+  const left = () => Math.max(1, deadline - Date.now());
+  await closeOpenThread(profile);
+  await passAccessGate(profile, 0, expected.workspaceId);
+  const cards = profile.page.locator(UI.inboxChatCard.selector).filter({ visible: true });
+  if (!(await cards.count())) await $(profile, 'navDeck').first().click({ timeout: left() });
+  const matches = async () => (await inboxCardIdentities(profile)).map((c, i) => ({ ...c, i }))
+    .filter((c) => c.id === expected.threadId && c.rootRecordId === expected.rootRecordId && c.channelId === expected.channelId);
+  let found: { i: number }[] = [];
+  await waitUntil(async () => { found = await matches(); return found.length > 0; }, left(), 'the Inbox chat card of the exact conversation identity')
+    .catch(async () => { throw new Error(`Inbox: no visible chat card carries the exact conversation identity (${await cards.count()} chat cards visible)`); });
+  if (found.length !== 1) throw new Error(`Inbox: expected exactly one chat card with the exact conversation identity, found ${found.length}`);
+  await cards.nth(found[0]!.i).click({ timeout: left() });
+  let state = { root: false, tower: false, channel: false, workspace: false };
+  await waitUntil(async () => {
+    state = await profile.page.evaluate((e) => {
+      const s = (window as any).Alpine?.store?.('chat');
+      return { root: String(s?.activeThreadId ?? '') === e.rootRecordId, tower: String(s?.deckThreadTowerId ?? '') === e.threadId,
+        channel: String(s?.deckThreadChannelId ?? '') === e.channelId, workspace: String(s?.currentWorkspace?.workspaceId ?? '') === e.workspaceId };
+    }, expected);
+    return state.root && state.tower && state.channel && state.workspace;
+  }, left(), 'the exact conversation open').catch(() => { throw new Error(`the clicked card did not open the exact conversation (${JSON.stringify(state)})`); });
+}
+
 /** Starts a thread with a root message and opens it (replies then go to the thread composer). */
 export async function startThread(profile: Profile, rootText: string) {
   await sendMessage(profile, rootText);

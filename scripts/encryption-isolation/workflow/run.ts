@@ -23,7 +23,7 @@ import { STEPS, UI, blockedSteps, checkSelectors, forcedRollProblems, postRevoca
 import { fingerprintDrift, guardRun, latestEgressProbeProblem, loadedSourceProblem, milestoneGateProblems, newestSourceMtime, observeFingerprint, parseGateManifest, type Component, type Fingerprint, type GateManifest, type Milestone } from './gates';
 import { SIGNER_KIND, dumpProfileLocal, keyMaterialFindings, openProfile, pageSurface, safeScreenshot, scanProfileRequests, writeProfileEvidence, type Profile } from './browser';
 import { ownedContainerId, scanServerSide } from './server-scan';
-import { $, STATUS_TEXT, Session, openRecoveryBackup, openInboxConversation, returnAfterReload, expandCollapsedTaskLanes, visibleProblems, completeWriteContextIfShown, completeNewDocContextIfNeeded, goDocs, goTasks, expectDocBody, expectTaskBody, createEncryptedWorkspace, rotateKey, sendThreadMention, sendThreadReply, startThread, assertNoLocalPlaintext, backToWorkspace, editDocumentBody, editTaskDescription, expectRendered, expectDocRendered, expectOriginalMessage, openRecentConversation, visibleVerifiedRecord, expectStatus, invite, login, revealInviteLanding, trustInviteForConnect, openExactWorkspace, expectNewThreadComposerLocked, checkAccessAfterGrant, confirmPendingAccess, clickSyncControl, removeMember, openPanel, sendMessage, syncAndAwaitState, verifiedRecord, visible, waitUntil, logout, passAccessGate, finishManualSync, openReturningMemberWorkspace } from './ui';
+import { $, STATUS_TEXT, Session, openRecoveryBackup, openInboxConversation, returnAfterReload, openConversationByIdentity, expectRecordRendered, type ThreadIdentity, expandCollapsedTaskLanes, visibleProblems, completeWriteContextIfShown, completeNewDocContextIfNeeded, goDocs, goTasks, expectDocBody, expectTaskBody, createEncryptedWorkspace, rotateKey, sendThreadMention, sendThreadReply, startThread, assertNoLocalPlaintext, backToWorkspace, editDocumentBody, editTaskDescription, expectRendered, expectDocRendered, expectOriginalMessage, openRecentConversation, visibleVerifiedRecord, expectStatus, invite, login, revealInviteLanding, trustInviteForConnect, openExactWorkspace, expectNewThreadComposerLocked, checkAccessAfterGrant, confirmPendingAccess, clickSyncControl, removeMember, openPanel, sendMessage, syncAndAwaitState, verifiedRecord, visible, waitUntil, logout, passAccessGate, finishManualSync, openReturningMemberWorkspace } from './ui';
 import { bootstrapIdentities, checkDurableIdentities, runSqlInRunPostgres } from './identities';
 import { towerQuery, apControl, apGet, apHasExecutable, apDailyLogs, apInspect, apSnapshot, emissionCounts, latestInstruction, threadDigestFromTower, windowAudits, threadOfRoot, botReplyRevisions } from './ap';
 import { BOT_QUESTION, BOT_QUESTION_MODE, CONTROL_PATHS, noBotReplyProblem, oneBotReplyProblem, type BotReplyRevision, heldSince, acceptInviteBody, activeSubscriptionProblems, nstackConnectBody, judgeEmissions, judgeThreadReadBinding, lockBody, parseInviteToken, restoreBody, tokenFromInviteLink, tokenMismatches } from './bot';
@@ -1059,37 +1059,83 @@ async function failures(runId: string, flags: Map<string, string>) {
       await openPanel(B);
       await expectStatus(B, STATUS_TEXT.unlocked, 60_000);
       await expectOriginalMessage(B, messageId, canaries.message, A.npub);
+      // H55: the conversation's exact server identity, read-only from the run Tower for the signed original row (no plaintext).
+      const tuple = (await towerQuery(ref(), "SELECT thread_id, channel_id FROM flightdeck_pg_messages WHERE workspace_id = :'ws'::uuid AND id = :'m'::uuid", { ws: workspaceId, m: messageId }))[0];
+      const identity: ThreadIdentity = { workspaceId, channelId: tuple?.[1] ?? '', threadId: tuple?.[0] ?? '', rootRecordId: messageId };
+      if (!/^[0-9a-f-]{36}$/i.test(identity.threadId) || !/^[0-9a-f-]{36}$/i.test(identity.channelId)) throw new Error('original message has no server thread/channel identity');
+      // H55: the only write tolerated in the strict no-write window is the app's own view marker for THIS thread (web e1/request-gate.js
+      // PUT /resource-view-states/<type>/<uuid>, body exactly {viewed_activity_version: non-negative safe integer}). Everything else fails, acks included.
+      const viewMarkerPath = `/api/v4/flightdeck-pg/workspaces/${workspaceId}/resource-view-states/thread/${identity.threadId}`;
+      const viewMarker = (q: { method: string; url: string; body: string | null }) => {
+        if (q.method !== 'PUT' || new URL(q.url).pathname !== viewMarkerPath) return false;
+        try { const b = JSON.parse(q.body ?? ''); return !!b && typeof b === 'object' && !Array.isArray(b) && Object.keys(b).length === 1 && Number.isSafeInteger(b.viewed_activity_version) && b.viewed_activity_version >= 0; } catch { return false; }
+      };
+      const writeMeta = (q: { method: string; url: string; body: string | null }) => ({ method: q.method, path: new URL(q.url).pathname, excludedViewMarker: viewMarker(q) });
+      const writesFrom = (index: number) => B.requests.slice(index).filter((q) => q.method !== 'GET');
+      // H55: progress is kept in place (ids/status/counts/paths only) so a failure preserves it in results.json.
+      const transcript = /\/api\/v4\/flightdeck-pg\/workspaces\/[^/]+\/channels\/[^/]+\/messages\?/;
+      const progress: Record<string, unknown>[] = [];
       const results: Record<string, string> = {};
       const returns: string[] = [];
+      injections.F1 = { kind: 'harness response tamper on B pulls', identity: { threadId: identity.threadId, channelId: identity.channelId, rootRecordId: messageId }, progress, results, returns };
+      const nativeTranscript200Since = (since: string) => B.responses.filter((r) => r.at > since && r.method === 'GET' && transcript.test(r.url) && r.url.includes(identity.threadId) && r.status === 200).length;
       for (const variant of TAMPER_VARIANTS) {
-        // H51: reload, then the normal return (exact gate/UUID, Unlock + required manual sync as needed) BEFORE the tamper starts, so the strict
-        // no-write window covers only the tampered pull; the pull is triggered by the normal Inbox open of the original conversation.
+        const step: Record<string, unknown> = { variant, stage: 'reload' };
+        progress.push(step);
         await B.page.reload({ waitUntil: 'domcontentloaded' });
         returns.push(await returnAfterReload(B, workspaceId));
+        step.stage = 'returned';
         const seen: string[] = [];
         const upstreamFailures: string[] = [];
         const stop = await tamperPulls(B.context, /\/api\/v4\/flightdeck-pg\/workspaces\/[^/]+\/channels\/[^/]+\/messages/, variant, extra.userC.pubkeyHex, seen, towerOnly, upstreamFailures);
+        step.stage = 'tamper-installed';
         try {
-          const writesBefore = B.requests.filter((q) => q.method !== 'GET').length;
-          await openInboxConversation(B, canaries.message);
+          // Strict no-write window: from the tampered open through the checks and a DUPLICATE_WINDOW_MS observation (async marker/repair).
+          const windowStart = B.requests.length;
+          const unexpected = () => writesFrom(windowStart).filter((q) => !viewMarker(q));
+          await openConversationByIdentity(B, identity);
+          step.stage = 'opened';
           await waitUntil(() => seen.length > 0 || upstreamFailures.length > 0, 60_000, `a pulled E1 row to tamper (${variant})`);
+          Object.assign(step, { seenCount: seen.length, upstreamFailures: [...upstreamFailures] });
           if (upstreamFailures.length) throw new Error(`tamper pull did not reach Tower (${variant}): ${upstreamFailures[0]}`);
+          step.injectedIsOriginal = seen[0] === messageId;
           if (seen[0] !== messageId) throw new Error(`the tampered pulled row is not the original message (${variant})`);
+          step.stage = 'pulled';
           const tampered = B.page.locator(`[data-record-id="${messageId}"]`);
           await waitUntil(async () => (await tampered.count()) === 0 || (await tampered.first().getAttribute('data-e1-state')) !== 'verified', 30_000, `tampered row not verified (${variant})`)
             .catch(() => { throw new Error(`tampered row rendered as verified (${variant})`); });
           if (await verifiedRecord(B, canaries.message).count()) throw new Error(`tampered message canary rendered as verified (${variant})`);
-          if (B.requests.filter((q) => q.method !== 'GET').length !== writesBefore) throw new Error(`B wrote after a tampered pull (${variant})`);
           results[variant] = (await tampered.count()) ? String(await tampered.first().getAttribute('data-e1-state')) : 'not rendered';
+          Object.assign(step, { stage: 'observing', renderState: results[variant] });
+          const until = Date.now() + DUPLICATE_WINDOW_MS;
+          while (Date.now() < until && unexpected().length === 0) await B.page.waitForTimeout(500);
+          step.windowWrites = writesFrom(windowStart).map(writeMeta);
+          if (unexpected().length) throw new Error(`B wrote after a tampered pull (${variant}): ${unexpected().map((q) => `${q.method} ${new URL(q.url).pathname}`).slice(0, 3).join(', ')}`);
+          if (await tampered.count() && (await tampered.first().getAttribute('data-e1-state')) === 'verified') throw new Error(`tampered row rendered as verified (${variant}) during the observation window`);
+          step.stage = 'checked';
         } finally {
           await stop();
         }
+        // H55: clean restore BEFORE the next variant: normal identity reopen, a fresh native 200 transcript pull, and the exact original row
+        // verified again (id/text/author). If it does not heal, that is a product availability finding (no fresh-profile workaround).
+        // Writes here are outside the strict window and are logged separately.
+        const restoreSince = new Date().toISOString();
+        const restoreStart = B.requests.length;
+        step.stage = 'restoring';
+        await openConversationByIdentity(B, identity);
+        await waitUntil(() => nativeTranscript200Since(restoreSince) > 0, 60_000, `a fresh native transcript pull after ${variant}`)
+          .catch(() => { throw new Error(`clean restore after ${variant}: no fresh native transcript 200 on reopen`); });
+        step.restorePulls200 = nativeTranscript200Since(restoreSince);
+        await expectRecordRendered(B, messageId, canaries.message, A.npub, 60_000)
+          .catch(() => { throw new Error(`clean restore after ${variant}: the original row was not verified again after a clean pull (product availability)`); })
+          .finally(() => { step.restoreWrites = writesFrom(restoreStart).map(writeMeta); });
+        step.stage = 'restored';
       }
       await B.page.reload({ waitUntil: 'domcontentloaded' });
       returns.push(await returnAfterReload(B, workspaceId));
-      await expectOriginalMessage(B, messageId, canaries.message, A.npub);
-      injections.F1 = { kind: 'harness response tamper on B pulls', results, returns };
-      return `tampered rows: ${JSON.stringify(results)}; returns ${returns.join(',')}; clean pull verified again`;
+      await openConversationByIdentity(B, identity);
+      await expectRecordRendered(B, messageId, canaries.message, A.npub, 90_000);
+      return `tampered rows: ${JSON.stringify(results)}; each variant restored by a clean pull; returns ${returns.join(',')}; clean pull verified again`;
     });
 
     await session.step('F.2', async () => {
