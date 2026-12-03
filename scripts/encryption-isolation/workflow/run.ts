@@ -973,6 +973,7 @@ async function failures(runId: string, flags: Map<string, string>) {
   if (durable.missing.length) { console.error(JSON.stringify({ refused: true, missing: durable.missing }, null, 2)); process.exitCode = 6; return; }
   const scanner = new CanaryScanner(canaries);
   const session = new Session(canaries, r.selectors.missing);
+  session.haltOnFailure = true; // H50: like M1/M2, stop at the first failure so a failed F step cannot leave state that later F steps run into (F.privacy still runs below).
   const evidence = join(run.evidence, `workflow-failures-${stamp()}`);
   mkdirSync(evidence, { recursive: true });
   const ids = run.secrets.identities;
@@ -998,7 +999,8 @@ async function failures(runId: string, flags: Map<string, string>) {
 
     await session.step('F.1', async () => {
       await backToWorkspace(A);
-      await $(A, 'newThread').first().click();
+      // H50: sendMessage opens New thread itself and completes the thread-location (write context) modal; a raw New-thread click here opened
+      // that modal first and intercepted sendMessage's own click (failures-1 F.1).
       await sendMessage(A, canaries.message);
       await expectRendered(A, canaries.message, A.npub);
       await login(B);
