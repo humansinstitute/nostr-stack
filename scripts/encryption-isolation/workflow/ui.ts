@@ -3,7 +3,7 @@
 import { nip19 } from 'nostr-tools';
 import { CANARY_IDS, type Canaries, type CanaryHit, type CanaryScanner } from './canaries';
 import { STEPS, UI, prerequisiteBlock, type StepStatus, type UiKey } from './contract';
-import type { Locator } from 'playwright';
+import type { Locator, Request, Response } from 'playwright';
 import { dumpProfileLocal, pageSurface, type Profile } from './browser';
 import { parseInviteToken, tokenFromInviteLink, tokenMismatches, type InviteToken } from './bot';
 
@@ -1265,13 +1265,77 @@ export async function sendThreadMention(profile: Profile, agentNpub: string, tex
   await composer.press('Enter');
 }
 
-/** Manual rotation: Rotate key -> recipient preview -> Confirm. */
-export async function rotateKey(profile: Profile) {
+/** The app's success notice for a manual rotation (web src/e1/e1-workspace-manager.js rotateE1Key notes[0]; optional unshared/unverified notes follow). */
+export const ROTATION_NOTICE = 'Key rotated. New items use the new key; people who were removed cannot read them.';
+export type RotationResult = { workspaceId: string; clickedAt: string; policyStatus: number; policyResponses: number };
+
+/**
+ * Manual rotation: Rotate key -> recipient preview -> ONE Rotate now click, then a completion fence (Harness 47).
+ * The status badge already reads 'Key held' before a rotation, so it cannot show completion (M1-34: the caller's policy check ran 24 ms before the app
+ * sent its POST, which was then accepted). The Encryption card's workspace UUID is pinned before the click; only a POST
+ * /workspaces/<that UUID>/encryption/policy whose request is issued after the click counts. Completion = that POST answered 2xx AND the normal panel
+ * settled: not busy, preview closed (the app clears it only after an accepted rotation), the app's success notice, status 'Key held', card still on the
+ * pinned workspace. Fails (bounded, nothing hidden or retried; state left for evidence) on a non-2xx policy POST, a panel error, a security alert, or the
+ * unconfirmed-change (recovery) indicator / Retry in the settled panel; refuses to click if a security alert or unconfirmed change is already shown. The callers' acceptance,
+ * generation, epoch and roll-grant oracles are unchanged.
+ */
+export async function rotateKey(profile: Profile, timeout = 30_000): Promise<RotationResult> {
   await openPanel(profile);
+  const workspaceId = (await $(profile, 'accessCard').getAttribute('data-workspace-id')) ?? '';
+  if (!UUID_RE.test(workspaceId)) throw new Error('rotation: the Encryption card shows no workspace UUID');
+  const shownText = async (key: UiKey) => {
+    const el = $(profile, key).first();
+    return (await el.isVisible().catch(() => false)) ? ((await el.textContent().catch(() => '')) ?? '').trim().slice(0, 200) : '';
+  };
+  const problems = async () => ({
+    panelError: await shownText('panelError'), securityAlert: await shownText('securityAlert'),
+    pendingChange: await $(profile, 'pendingChange').first().isVisible().catch(() => false), retry: await $(profile, 'retry').first().isVisible().catch(() => false),
+  });
+  const before = await problems();
+  if (before.securityAlert || before.pendingChange || before.retry) throw new Error(`rotation refused before confirm: ${JSON.stringify(before)}`);
   await $(profile, 'rotate').click();
   await visible(profile, 'rotationPreview');
-  await $(profile, 'rotateConfirm').click();
-  await expectStatus(profile, STATUS_TEXT.unlocked);
+  const policyPath = `/workspaces/${workspaceId}/encryption/policy`;
+  const isPolicyPost = (request: Request) => request.method() === 'POST' && new URL(request.url()).pathname.endsWith(policyPath);
+  const issued = new Set<Request>();
+  const answered: number[] = [];
+  const onRequest = (request: Request) => { if (isPolicyPost(request)) issued.add(request); };
+  const onResponse = (response: Response) => { if (issued.has(response.request())) answered.push(response.status()); };
+  profile.page.on('request', onRequest);
+  profile.page.on('response', onResponse);
+  const clickedAt = new Date().toISOString();
+  try {
+    await $(profile, 'rotateConfirm').click();
+    const deadline = Date.now() + timeout;
+    let last: Record<string, unknown> = {};
+    for (;;) {
+      const refused = answered.find((status) => status < 200 || status >= 300);
+      // A known server refusal fails at once, before any further UI read (panel and preview are left as they are for evidence).
+      if (refused !== undefined) throw new Error(`rotation not accepted: policy POST ${refused} (responses ${answered.join(',')})`);
+      const found = await problems();
+      const busy = await $(profile, 'panelBusy').first().isVisible().catch(() => false);
+      // The prepared change is persisted (pending) while the POST is in flight, so the unconfirmed-change indicator counts only once the panel settled.
+      if (found.panelError || found.securityAlert || (!busy && (found.pendingChange || found.retry))) {
+        throw new Error(`rotation not accepted: policy POST ${answered.join(',') || 'none'}; busy ${busy}; ${JSON.stringify(found)}`);
+      }
+      const notice = await shownText('notice');
+      last = {
+        policy_requests: issued.size, policy_responses: answered.join(',') || 'none',
+        busy,
+        preview: await $(profile, 'rotationPreview').first().isVisible().catch(() => false),
+        success_notice: notice.startsWith(ROTATION_NOTICE), status_unlocked: (await shownText('status')) === STATUS_TEXT.unlocked,
+        same_workspace: (await $(profile, 'accessCard').getAttribute('data-workspace-id').catch(() => null)) === workspaceId,
+      };
+      if (answered.length && !last.busy && !last.preview && last.success_notice && last.status_unlocked && last.same_workspace) {
+        return { workspaceId, clickedAt, policyStatus: answered[0]!, policyResponses: answered.length };
+      }
+      if (Date.now() > deadline) throw new Error(`rotation did not complete within ${timeout} ms: ${JSON.stringify(last)}`);
+      await profile.page.waitForTimeout(100);
+    }
+  } finally {
+    profile.page.off('request', onRequest);
+    profile.page.off('response', onResponse);
+  }
 }
 
 /** Verified rows authored by `npub` (count), e.g. bot replies. */
