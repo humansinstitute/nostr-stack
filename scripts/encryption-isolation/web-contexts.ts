@@ -9,6 +9,7 @@ import { join, resolve } from 'node:path';
 import { chromium, type BrowserContext, type Page } from 'playwright';
 import { finalizeEvent, getPublicKey, nip19, nip44, type EventTemplate } from 'nostr-tools';
 import type { RunConfig, RunSecrets } from './lib';
+import { egressLaunchOptions, installEgressBoundary, startDenyProxy, type EgressAudit } from './workflow/egress';
 
 const TOWER_ROOT = resolve(import.meta.dir, '../..');
 
@@ -60,9 +61,16 @@ export async function openClients(runId: string, options: { headed?: boolean } =
     mkdirSync(profile, { recursive: true });
     // Installed Google Chrome by default (no browser download); each client gets its own run-owned
     // profile, so the operator's normal Chrome profile is never opened. Override with ENC_ISO_BROWSER_CHANNEL.
+    // Same egress boundary as the workflow profiles, before the first navigation.
+    const allowed = [origin, config.urls.tower, config.urls.relay];
+    const egress: EgressAudit = { allowed: 0, blocked: {} };
+    const proxy = await startDenyProxy(egress);
     const context = await chromium.launchPersistentContext(profile, {
       channel: process.env.ENC_ISO_BROWSER_CHANNEL || 'chrome', headless: !options.headed, viewport: { width: 1280, height: 860 },
-    });
+      ...egressLaunchOptions(allowed, proxy),
+    }).catch(async (error) => { await proxy.close(); throw error; });
+    context.on('close', () => void proxy.close());
+    await installEgressBoundary(context, allowed, egress);
     await attachSigner(context, secretOf(identity.nsec), origin);
     const page = context.pages()[0] ?? await context.newPage();
     await page.goto(origin, { waitUntil: 'domcontentloaded' });
