@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { format } from 'node:util';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { generateSecretKey, getPublicKey, nip44, verifyEvent } from 'nostr-tools';
+import { generateSecretKey, getPublicKey, nip19, nip44, verifyEvent } from 'nostr-tools';
 import { gzipSync } from 'node:zlib';
 import { webEnvText, LOCAL_MODEL, MODEL_HOLD_PORT, allocatePorts, e1ExecutorLaunchArgs, egressPlan, formatForwardRule, modelHoldRunArgs, newIdentity, ownedDockerNames, parseHoldLog, parseWebDefines, runNames } from './lib';
 import { CanaryScanner, answerCarriesFact, assertQuestionExcludesFact, canaryRef, encodedForms, generateCanaries } from './workflow/canaries';
@@ -17,7 +17,7 @@ import { API_LOADED_PATHS, EMPTY_SHA256, apiGateCoverageProblems, compareFingerp
 import { keyMaterialFindings } from './workflow/browser';
 import { TAMPER_VARIANTS, tamperFirstE1Row } from './workflow/inject';
 import { anyClaimProblem, staleAdmissionProblem } from './workflow/run';
-import { Session, expectDocRendered, expectOriginalMessage, expectRecordRendered, expectRendered, onlyWriteContextOption, resolveThreadLink, verifiedRecord, visibleVerifiedRecord } from './workflow/ui';
+import { LOGIN_SETTLE_MS, Session, expectDocRendered, expectSignedInAs, login, revealInviteLanding, expectOriginalMessage, expectRecordRendered, expectRendered, onlyWriteContextOption, resolveThreadLink, verifiedRecord, visibleVerifiedRecord } from './workflow/ui';
 import { chromium } from 'playwright';
 import { heldSince, acceptInviteBody, activeSubscriptionProblems, nstackConnectBody, judgeEmissions, judgeThreadReadBinding, lockBody, parseBrokerAudits, parseInviteToken, parseToolAudits, recordsDigest, restoreBody, splitEmissionQueries, tokenFromInviteLink, tokenMismatches, type ClaimRow, type ToolAudit } from './workflow/bot';
 import { assertNpub, bootstrapIdentities, bootstrapSql, durableIdentityQuery, parseBootstrapOutput, parseDurableRows } from './workflow/identities';
@@ -1067,4 +1067,160 @@ describe('original-message fallback link stays on the profile origin and within 
       expect(Date.now() - t0).toBeLessThan(6_000);
     } finally { await browser.close(); }
   }, 30_000);
+});
+
+describe('login: settled sign-in against boot-time session restore, exact expected identity', () => {
+  const skA = generateSecretKey(); const hexA = getPublicKey(skA); const npubA = nip19.npubEncode(hexA);
+  const hexB = getPublicKey(generateSecretKey());
+  // Fixture app: the sign-in button (normal markup) renders at boot; `restore` hides it after `restoreMs` (the app's
+  // stored-session restore), optionally while animating (unstable). A click signs in as `clickAs` and hides the button.
+  const fixture = (o: { stored?: [string, string]; restoreMs?: number; animate?: boolean; clickAs?: string; disabled?: boolean }) => `<!doctype html><body>
+    <style>@keyframes j { from { transform: translateX(0) } to { transform: translateX(40px) } } .moving { animation: j 0.2s infinite alternate }</style>
+    <section class="auth-panel"><button type="button" class="auth-option auth-extension ${o.animate ? 'moving' : ''}" ${o.disabled ? 'disabled' : ''}>Browser Extension</button></section>
+    <script>
+      window.clicks = 0;
+      const b = document.querySelector('button.auth-extension');
+      b.addEventListener('click', () => { window.clicks++; ${o.clickAs ? `localStorage.setItem('nostr_auto_login_method','extension'); localStorage.setItem('nostr_auto_login_pubkey','${o.clickAs}');` : ''} b.closest('section').style.display = 'none'; });
+      ${o.stored ? `localStorage.setItem('nostr_auto_login_method','${o.stored[0]}'); localStorage.setItem('nostr_auto_login_pubkey','${o.stored[1]}');` : `localStorage.clear();`}
+      ${o.restoreMs !== undefined ? `setTimeout(() => { b.closest('section').style.display = 'none'; }, ${o.restoreMs});` : ''}
+    </script></body>`;
+  const withPage = async (html: string, body: (profile: never, page: import('playwright').Page) => Promise<void>) => {
+    const browser = await chromium.launch({ channel: process.env.ENC_ISO_BROWSER_CHANNEL || 'chrome', headless: true });
+    try {
+      const page = await browser.newPage();
+      await page.route('http://login.fixture.invalid/**', (route) => route.fulfill({ status: 200, contentType: 'text/html', body: html }));
+      await page.goto('http://login.fixture.invalid/');
+      await body({ page, npub: npubA } as never, page);
+    } finally { await browser.close(); }
+  };
+  // The pre-fix helper, verbatim, for the RED reproduction of M1-15's M1.3 failure.
+  const preFixLogin = async (page: import('playwright').Page) => { const button = page.locator(UI.loginExtension.selector); if (await button.isVisible()) await button.click({ timeout: 3_000 }); };
+
+  test('RED: pre-fix login clicks a boot-time button that is unstable then hidden by session restore and times out', async () => {
+    await withPage(fixture({ stored: ['extension', hexA], restoreMs: 600, animate: true }), async (_p, page) => {
+      const err = await preFixLogin(page).then(() => null, (e: Error) => e.message);
+      expect(err).toContain('Timeout');
+    });
+  }, 30_000);
+  test('restored session (unstable then hidden), stored identity is the expected one: passes without clicking', async () => {
+    await withPage(fixture({ stored: ['extension', hexA], restoreMs: 600, animate: true }), async (profile, page) => {
+      await login(profile, 10_000);
+      expect(await page.evaluate(() => (window as never as { clicks: number }).clicks)).toBe(0);
+    });
+  }, 30_000);
+  test('signed out and settled: one normal click, then the app-stored identity must be the expected one', async () => {
+    await withPage(fixture({ clickAs: hexA }), async (profile, page) => {
+      const t0 = Date.now();
+      await login(profile, 10_000);
+      expect(Date.now() - t0).toBeGreaterThanOrEqual(LOGIN_SETTLE_MS);
+      expect(await page.evaluate(() => (window as never as { clicks: number }).clicks)).toBe(1);
+    });
+  }, 30_000);
+  test('restored session of ANOTHER identity fails (never accepted, never clicked into)', async () => {
+    await withPage(fixture({ stored: ['extension', hexB], restoreMs: 300 }), async (profile, page) => {
+      const err = await login(profile, 5_000).then(() => null, (e: Error) => e.message);
+      expect(err).toContain('signed in as extension:');
+      expect(await page.evaluate(() => (window as never as { clicks: number }).clicks)).toBe(0);
+    });
+  }, 30_000);
+  test('click signs in as another identity: fails', async () => {
+    await withPage(fixture({ clickAs: hexB }), async (profile) => {
+      expect(await login(profile, 5_000).then(() => null, (e: Error) => e.message)).toContain('signed in as extension:');
+    });
+  }, 30_000);
+  test('expected pubkey but a non-extension method (e.g. ephemeral) fails', async () => {
+    await withPage(fixture({ stored: ['ephemeral', hexA], restoreMs: 200 }), async (profile) => {
+      expect(await login(profile, 3_000).then(() => null, (e: Error) => e.message)).toContain('expected extension:');
+    });
+  }, 30_000);
+  test('hidden button with nothing stored (no sign-in happened) fails', async () => {
+    await withPage(fixture({ restoreMs: 0 }), async (profile) => {
+      expect(await login(profile, 3_000).then(() => null, (e: Error) => e.message)).toContain('signed in as nobody');
+    });
+  }, 30_000);
+  test('button that never settles (stays disabled/busy) fails within the bound, no click', async () => {
+    await withPage(fixture({ disabled: true, clickAs: hexA }), async (profile, page) => {
+      const t0 = Date.now();
+      expect(await login(profile, 2_000).then(() => null, (e: Error) => e.message)).toContain('did not settle');
+      expect(Date.now() - t0).toBeLessThan(5_000);
+      expect(await page.evaluate(() => (window as never as { clicks: number }).clicks)).toBe(0);
+    });
+  }, 30_000);
+  test('expectSignedInAs reads only the public sign-in record', async () => {
+    await withPage(fixture({ stored: ['extension', hexA.toUpperCase()] }), async (profile) => {
+      await expectSignedInAs(profile, npubA, 1_000);
+    });
+  }, 30_000);
+});
+
+describe('revealInviteLanding: normal onboarding escape and Connect close over the invite landing, each at most once', () => {
+  // Fixture mirrors web markup: join banner with Accept invite under full-screen opaque overlays (onboarding, Connect).
+  const fixture = (o: { onboardingAfterMs?: number; escapeWorks?: boolean; connectReopens?: boolean; connectOnly?: boolean }) => `<!doctype html><body>
+    <style>.modal-overlay { position: fixed; inset: 0; background: #fff; z-index: 10; display: none }</style>
+    <section class="e1-join-banner" data-testid="e1-join-banner"><button type="button" data-testid="e1-accept-invite">Accept invite</button></section>
+    <div class="modal-overlay" id="ob"><section class="modal new-user-onboarding"><button class="new-user-alternate" type="button">Connect an existing workspace or another server</button></section></div>
+    <div class="modal-overlay" id="cm"><div class="modal connect-modal"><button class="modal-close" type="button">&times;</button></div></div>
+    <script>
+      window.clicks = { escape: 0, close: 0, accept: 0 };
+      const ob = document.getElementById('ob'), cm = document.getElementById('cm');
+      document.querySelector('.new-user-alternate').onclick = () => { clicks.escape++; ${o.escapeWorks === false ? '' : "ob.style.display = 'none'; cm.style.display = 'block';"} };
+      document.querySelector('.modal-close').onclick = () => { clicks.close++; cm.style.display = 'none'; ${o.connectReopens ? "setTimeout(() => { cm.style.display = 'block'; }, 100); setTimeout(() => { acc.disabled = false; }, 400);" : ''} };
+      const acc = document.querySelector('[data-testid=e1-accept-invite]');
+      acc.onclick = () => { clicks.accept++; };
+      ${o.connectReopens ? 'acc.disabled = true;' : ''}
+      ${o.connectOnly ? "cm.style.display = 'block';" : ''}
+      ${o.onboardingAfterMs !== undefined ? `setTimeout(() => { ob.style.display = 'block'; }, ${o.onboardingAfterMs});` : ''}
+    </script></body>`;
+  const run = async (html: string, body: (profile: never, page: import('playwright').Page) => Promise<void>) => {
+    const browser = await chromium.launch({ channel: process.env.ENC_ISO_BROWSER_CHANNEL || 'chrome', headless: true });
+    try { const page = await browser.newPage(); await page.setContent(html); await body({ page } as never, page); } finally { await browser.close(); }
+  };
+  const clicks = (page: import('playwright').Page) => page.evaluate(() => (window as never as { clicks: Record<string, number> }).clicks);
+
+  test('RED: covered landing passes the old visible(joinBanner) check but Accept invite cannot be clicked', async () => {
+    await run(fixture({ onboardingAfterMs: 0 }), async (_p, page) => {
+      await page.waitForTimeout(100);
+      expect(await page.locator(UI.joinBanner.selector).first().isVisible()).toBe(true);
+      const err = await page.locator(UI.acceptInvite.selector).first().click({ timeout: 1_500 }).then(() => null, (e: Error) => e.message);
+      expect(err).toContain('intercepts pointer events');
+      expect((await clicks(page)).accept).toBe(0);
+    });
+  }, 30_000);
+  test('onboarding appearing late is escaped once, Connect closed once, Accept invite actionable but NOT clicked', async () => {
+    await run(fixture({ onboardingAfterMs: 300 }), async (profile, page) => {
+      await page.waitForTimeout(350);
+      expect(await revealInviteLanding(profile, 10_000)).toEqual({ onboarding: true, connect: true });
+      expect(await clicks(page)).toEqual({ escape: 1, close: 1, accept: 0 });
+    });
+  }, 30_000);
+  test('uncovered landing: no overlay clicks', async () => {
+    await run(fixture({}), async (profile, page) => {
+      expect(await revealInviteLanding(profile, 5_000)).toEqual({ onboarding: false, connect: false });
+      expect(await clicks(page)).toEqual({ escape: 0, close: 0, accept: 0 });
+    });
+  }, 30_000);
+  test('Connect alone (no onboarding) is closed once', async () => {
+    await run(fixture({ connectOnly: true }), async (profile, page) => {
+      expect(await revealInviteLanding(profile, 5_000)).toEqual({ onboarding: false, connect: true });
+      expect(await clicks(page)).toEqual({ escape: 0, close: 1, accept: 0 });
+    });
+  }, 30_000);
+  test('onboarding escape that does not dismiss fails within the bound (no second escape)', async () => {
+    await run(fixture({ onboardingAfterMs: 0, escapeWorks: false }), async (profile, page) => {
+      await page.waitForTimeout(100);
+      const t0 = Date.now();
+      expect(await revealInviteLanding(profile, 2_000).then(() => null, (e: Error) => e.message)).toBeTruthy();
+      expect(Date.now() - t0).toBeLessThan(6_000);
+      expect((await clicks(page)).escape).toBe(1);
+    });
+  }, 30_000);
+  test('Connect reopening after its single close fails (no loop)', async () => {
+    await run(fixture({ connectOnly: true, connectReopens: true }), async (profile, page) => {
+      expect(await revealInviteLanding(profile, 5_000).then(() => null, (e: Error) => e.message)).toContain('Connect modal reopened');
+      expect((await clicks(page)).close).toBe(1);
+    });
+  }, 30_000);
+  test('contract: M1.3 and M1.6 declare the landing selectors', () => {
+    for (const id of ['M1.3', 'M1.6']) for (const key of ['loginExtension', 'newUserOnboarding', 'connectExisting', 'connectClose', 'joinBanner', 'acceptInvite'] as const) expect(STEPS.find((s) => s.id === id)!.needs).toContain(key);
+  });
 });
