@@ -1,6 +1,7 @@
 // Harness HTTP-layer fault injection for the failure scenarios (labelled as injection in evidence, never
 // as UI actions). Applied with Playwright context.route on the client's own traffic only.
 import type { BrowserContext, Route } from 'playwright';
+import { fetchAllowedDirect, upstreamErrorCode, type DirectResponse } from './direct-transport';
 
 export const TAMPER_VARIANTS = ['ciphertext', 'author', 'route', 'metadata'] as const;
 export type TamperVariant = typeof TAMPER_VARIANTS[number];
@@ -47,27 +48,37 @@ export function tamperFirstE1Row(body: unknown, variant: TamperVariant, otherAut
   return { body: tampered, recordId };
 }
 
-/** Tampers JSON responses of pulls matching `pattern` until the returned stop function is called. */
-export async function tamperPulls(context: BrowserContext, pattern: RegExp, variant: TamperVariant, otherAuthorHex: string, seen: string[]): Promise<() => Promise<void>> {
+/**
+ * Tampers JSON responses of pulls matching `pattern` until the returned stop function is called. H53: the browser's exact request is sent
+ * directly to an allowlisted run origin (fetchAllowedDirect), never via route.fetch (deny proxy). A transport refusal or a non-2xx upstream is
+ * pushed to `failures` (status + sanitized code only) so the caller fails fast; the browser then sees that status (or a network failure).
+ */
+export async function tamperPulls(context: BrowserContext, pattern: RegExp, variant: TamperVariant, otherAuthorHex: string, seen: string[], allowed: ReadonlySet<string>, failures: string[]): Promise<() => Promise<void>> {
   const handler = async (route: Route) => {
     if (route.request().method() !== 'GET') return route.continue();
-    const response = await route.fetch();
-    const text = await response.text();
+    let upstream: DirectResponse;
+    try { upstream = await fetchAllowedDirect(route, allowed); } catch (error) { failures.push((error as Error).message.slice(0, 160)); return route.abort('failed'); }
+    if (upstream.status < 200 || upstream.status >= 300) {
+      failures.push(`upstream ${upstream.status} ${upstreamErrorCode(upstream.body)}`);
+      return route.fulfill({ status: upstream.status, headers: upstream.headers, body: upstream.body });
+    }
+    const text = upstream.body.toString('utf8');
     let json: Json;
-    try { json = JSON.parse(text); } catch { return route.fulfill({ response, body: text }); }
+    try { json = JSON.parse(text); } catch { return route.fulfill({ status: upstream.status, headers: upstream.headers, body: upstream.body }); }
     const result = tamperFirstE1Row(json, variant, otherAuthorHex);
     if (result.recordId) seen.push(result.recordId);
-    return route.fulfill({ response, body: JSON.stringify(result.body) });
+    return route.fulfill({ status: upstream.status, headers: upstream.headers, body: JSON.stringify(result.body) });
   };
   await context.route(pattern, handler);
   return async () => { await context.unroute(pattern, handler); };
 }
 
 /**
- * Lost accepted response: the request reaches the server (route.fetch) but the browser sees a network
- * failure. Applies to the first matching POST only. Resolves with that request's body bytes.
+ * Lost accepted response: the request reaches the server (H53: sent directly to the allowlisted run origin, never route.fetch) but the
+ * browser sees a network failure. Applies to the first matching POST only. Resolves with the upstream status (0 when the direct transport
+ * refused/failed) and that request's body bytes.
  */
-export async function loseFirstAcceptedResponse(context: BrowserContext, pattern: RegExp): Promise<{ done: Promise<{ status: number; body: Buffer | null }> }> {
+export async function loseFirstAcceptedResponse(context: BrowserContext, pattern: RegExp, allowed: ReadonlySet<string>): Promise<{ done: Promise<{ status: number; body: Buffer | null }> }> {
   let fired = false;
   let resolve!: (value: { status: number; body: Buffer | null }) => void;
   const done = new Promise<{ status: number; body: Buffer | null }>((r) => { resolve = r; });
@@ -75,9 +86,9 @@ export async function loseFirstAcceptedResponse(context: BrowserContext, pattern
     if (fired || route.request().method() !== 'POST') return route.continue();
     fired = true;
     const body = route.request().postDataBuffer();
-    const response = await route.fetch();
+    const status = await fetchAllowedDirect(route, allowed).then((upstream) => upstream.status, () => 0);
     await route.abort('failed');
-    resolve({ status: response.status(), body });
+    resolve({ status, body });
     await context.unroute(pattern, handler);
   };
   await context.route(pattern, handler);
