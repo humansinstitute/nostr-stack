@@ -32,6 +32,7 @@ import { judgeNotifications, notificationOracleRaw } from './notification-oracle
 import { addMemberToReservedGroup, effectiveWriterPermissions, onlyChannelId, reservedGroupId, writerProblems, type ReservedWriterGroup, type WriterPermission } from './writers';
 import { TAMPER_VARIANTS, loseFirstAcceptedResponse, tamperPulls } from './inject';
 import { directAllowlist, fetchAllowedDirect, upstreamErrorCode } from './direct-transport';
+import { classifySyncAck, observeSyncPages, recordSyncPagePath } from './sync-ack';
 
 const HARNESS = resolve(import.meta.dir, '..');
 const TOWER_ROOT = resolve(HARNESS, '../..');
@@ -1079,6 +1080,21 @@ async function failures(runId: string, flags: Map<string, string>) {
       const returns: string[] = [];
       injections.F1 = { kind: 'harness response tamper on B pulls', identity: { threadId: identity.threadId, channelId: identity.channelId, rootRecordId: messageId }, progress, results, returns };
       const nativeTranscript200Since = (since: string) => B.responses.filter((r) => r.at > since && r.method === 'GET' && transcript.test(r.url) && r.url.includes(identity.threadId) && r.status === 200).length;
+      // H57: record-sync pages observed in memory (cursor/revision only for matching; never logged) so the routine ack can be classified.
+      const tamperedPath = /\/channels\/[^/]+\/messages$/;
+      const sync = observeSyncPages(B.context, workspaceId, messageId, (u) => tamperedPath.test(new URL(u).pathname));
+      const forbiddenIds = new Set([workspaceId, identity.channelId, identity.threadId, messageId].map((v) => v.toLowerCase()));
+      const recordSyncClients = (requests: readonly { method: string; url: string }[]) => {
+        const out = new Set<string>();
+        for (const q of requests) {
+          const u = new URL(q.url);
+          if (q.method === 'GET' && u.pathname === recordSyncPagePath(workspaceId) && u.searchParams.get('client_id')) out.add(u.searchParams.get('client_id')!);
+          const reg = new RegExp(`^${recordSyncPagePath(workspaceId)}/clients/([0-9a-f-]{36})$`).exec(u.pathname);
+          if (q.method === 'POST' && reg) out.add(reg[1]!);
+        }
+        return out;
+      };
+      try {
       for (const variant of TAMPER_VARIANTS) {
         const step: Record<string, unknown> = { variant, stage: 'reload' };
         progress.push(step);
@@ -1092,7 +1108,16 @@ async function failures(runId: string, flags: Map<string, string>) {
         try {
           // Strict no-write window: from the tampered open through the checks and a DUPLICATE_WINDOW_MS observation (async marker/repair).
           const windowStart = B.requests.length;
-          const unexpected = () => writesFrom(windowStart).filter((q) => !viewMarker(q));
+          const windowStartAt = new Date().toISOString();
+          const clientsSeenBeforeWindow = recordSyncClients(B.requests.slice(0, windowStart));
+          // H57: every window write is judged after draining pending page parses: the exact view marker, or the routine ack of an observed
+          // untampered earlier page of a client seen before the window; anything else fails.
+          const judge = async () => {
+            await sync.drain();
+            const ctx = { workspaceId, clientsSeenBeforeWindow, forbiddenIds, pages: sync.pages };
+            return writesFrom(windowStart).map((q) => ({ q, ...(viewMarker(q) ? { excluded: true, reason: 'view-marker' } : classifySyncAck(q, ctx)) }));
+          };
+          const unexpected = async () => (await judge()).filter((j) => !j.excluded);
           await openConversationByIdentity(B, identity);
           step.stage = 'opened';
           await waitUntil(() => seen.length > 0 || upstreamFailures.length > 0, 60_000, `a pulled E1 row to tamper (${variant})`);
@@ -1108,10 +1133,19 @@ async function failures(runId: string, flags: Map<string, string>) {
           results[variant] = (await tampered.count()) ? String(await tampered.first().getAttribute('data-e1-state')) : 'not rendered';
           Object.assign(step, { stage: 'observing', renderState: results[variant] });
           const until = Date.now() + DUPLICATE_WINDOW_MS;
-          while (Date.now() < until && unexpected().length === 0) await B.page.waitForTimeout(500);
-          step.windowWrites = writesFrom(windowStart).map(writeMeta);
-          if (unexpected().length) throw new Error(`B wrote after a tampered pull (${variant}): ${unexpected().map((q) => `${q.method} ${new URL(q.url).pathname}`).slice(0, 3).join(', ')}`);
-          if (await tampered.count() && (await tampered.first().getAttribute('data-e1-state')) === 'verified') throw new Error(`tampered row rendered as verified (${variant}) during the observation window`);
+          while (Date.now() < until && (await unexpected()).length === 0) await B.page.waitForTimeout(500);
+          const judged = await judge();
+          step.windowWrites = judged.map((j) => ({ method: j.q.method, path: new URL(j.q.url).pathname, excluded: j.excluded, reason: j.reason }));
+          step.windowSyncGets = sync.pages.filter((p) => p.at >= windowStartAt).map((p) => ({ status: p.status, itemCount: p.itemCount, originalRecordDelivered: p.originalRecordDelivered }));
+          const failed = judged.filter((j) => !j.excluded);
+          if (failed.length) throw new Error(`B wrote after a tampered pull (${variant}): ${failed.map((j) => `${j.q.method} ${new URL(j.q.url).pathname} [${j.reason}]`).slice(0, 3).join(', ')}`);
+          if (await tampered.count() && (await tampered.first().getAttribute('data-e1-state')) === 'verified') {
+            // Fail closed either way; say honestly whether an untampered record-sync page delivered the original record inside the window.
+            const ingress = sync.pages.some((p) => p.at >= windowStartAt && p.status === 200 && !p.tampered && p.originalRecordDelivered);
+            throw new Error(ingress
+              ? `tampered row verified again during the observation window after a clean record-sync ingress delivered the original record (${variant}; clean ingress, not tamper acceptance)`
+              : `tampered row rendered as verified (${variant}) during the observation window`);
+          }
           step.stage = 'checked';
         } finally {
           await stop();
@@ -1130,6 +1164,9 @@ async function failures(runId: string, flags: Map<string, string>) {
           .catch(() => { throw new Error(`clean restore after ${variant}: the original row was not verified again after a clean pull (product availability)`); })
           .finally(() => { step.restoreWrites = writesFrom(restoreStart).map(writeMeta); });
         step.stage = 'restored';
+      }
+      } finally {
+        sync.stop();
       }
       await B.page.reload({ waitUntil: 'domcontentloaded' });
       returns.push(await returnAfterReload(B, workspaceId));
