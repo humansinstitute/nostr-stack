@@ -905,20 +905,42 @@ export async function sendThreadReply(profile: Profile, text: string) {
   await $(profile, 'threadComposer').first().press('Enter');
 }
 
+/** The composer's inserted structured mention (web src/mention-composer.js createMentionPill; created by JS, so not an index.html contract marker). */
+export const MENTION_PILL_SELECTOR = 'span.mention-composer-pill[data-mention-token]';
+const NPUB_RE = /^npub1[02-9ac-hj-np-z]{58}$/;
+
 /**
- * Reply that mentions an agent through the normal picker: typing '@' + query and choosing the result
- * inserts the structured mention and the canonical visible body tag; then the rest of the text is typed.
+ * Reply that mentions an agent through the normal picker, with strict identity on both sides of the click:
+ * type '@' + the FULL agent npub; the picker must show exactly ONE visible agent row whose public identity is that npub
+ * (data-mention-type="agent", data-mention-id=<npub>); one normal click; then, BEFORE anything is sent, the composer must hold
+ * exactly one structured mention pill of type agent for exactly that npub with the canonical token. Any wrong, missing or
+ * duplicate row or pill fails without pressing Enter. No label/text matching is trusted for identity.
  */
-export async function sendThreadMention(profile: Profile, mentionQuery: string, agentNpub: string, text: string) {
+export async function sendThreadMention(profile: Profile, agentNpub: string, text: string) {
+  if (!NPUB_RE.test(agentNpub)) throw new Error('sendThreadMention needs the full agent npub');
   const composer = $(profile, 'threadComposer').first();
   await composer.click();
-  await composer.pressSequentially(`@${mentionQuery}`, { delay: 30 });
-  const result = profile.page.locator(UI.mentionResult.selector).filter({ hasText: mentionQuery }).first();
-  await result.waitFor({ state: 'visible', timeout: 15_000 });
-  await result.click();
+  await composer.pressSequentially(`@${agentNpub}`, { delay: 5 });
+  const rows = profile.page.locator(`${UI.agentMentionRow.selector}[data-mention-id="${agentNpub}"]`).filter({ visible: true });
+  await rows.first().waitFor({ state: 'visible', timeout: 15_000 }).catch(async () => {
+    throw new Error(`mention picker: no visible agent row for the exact npub (${await profile.page.locator(UI.mentionResult.selector).filter({ visible: true }).count()} results visible)`);
+  });
+  const count = await rows.count();
+  if (count !== 1) throw new Error(`mention picker: expected exactly one visible agent row for the exact npub, found ${count}`);
+  await rows.first().click();
+  const expectPill = async (stage: string) => {
+    const pills = composer.locator(MENTION_PILL_SELECTOR);
+    const n = await pills.count();
+    if (n !== 1) throw new Error(`mention ${stage}: expected exactly one structured mention in the composer, found ${n}`);
+    const pill = pills.first();
+    const [type, npub, label, token] = await Promise.all(['data-mention-type', 'data-mention-npub', 'data-mention-label', 'data-mention-token'].map((name) => pill.getAttribute(name)));
+    if (type !== 'agent' || npub !== agentNpub || token !== `@[${label ?? ''}](mention:agent:${agentNpub})`) {
+      throw new Error(`mention ${stage}: the inserted mention is not the agent ${agentNpub} (type ${type ?? 'none'}, npub ${npub === agentNpub ? 'match' : 'other'}, canonical token ${token === `@[${label ?? ''}](mention:agent:${agentNpub})` ? 'yes' : 'no'})`);
+    }
+  };
+  await expectPill('after selection');
   await composer.pressSequentially(` ${text}`, { delay: 10 });
-  const tagged = (await composer.innerHTML()).includes(agentNpub) || (await composer.innerText()).includes(mentionQuery);
-  if (!tagged) throw new Error('mention picker did not insert the agent mention');
+  await expectPill('before send');
   await composer.press('Enter');
 }
 
