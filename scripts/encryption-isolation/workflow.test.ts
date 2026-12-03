@@ -753,7 +753,8 @@ describe('M2 bot helpers', () => {
     expect(judgeEmissions({ ...clean, botRevisions: [] })).toHaveLength(1);
     expect(judgeEmissions({ ...clean, botRevisions: [...clean.botRevisions, { m_event_id: 'm2', notify_count: 0 }] })).toHaveLength(1);
     expect(judgeEmissions({ ...clean, botRevisions: [{ m_event_id: 'm', notify_count: 1 }] })).toHaveLength(1);
-    expect(judgeEmissions({ ...clean, botNotificationItems: 2, agentNotifications: 1 })).toHaveLength(2);
+    // Harness 36: human notification rows are judged by the event-bound notification oracle, not by the category-blind Q4 count.
+    expect(judgeEmissions({ ...clean, botNotificationItems: 2, agentNotifications: 1 })).toEqual(['1 agent notification(s) in an encrypted workspace']);
   });
 
   test('vendored token vectors equal the Autopilot copy when that checkout is present', () => {
