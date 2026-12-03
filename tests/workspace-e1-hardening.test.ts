@@ -626,7 +626,17 @@ describe('ENC-03 E1 hardening (qualification findings)', () => {
     }, sql);
     const carolAdded = await api(`${P}/workspaces/${setup.workspace_id}/members`, 'POST', owner, { npub: carol.npub, kind: 'human', role: 'member' });
     expect(carolAdded.status).toBe(201);
-    const posted = await api(`${P}/workspaces/${setup.workspace_id}/channels/${setup.smoke.channel_id}/messages`, 'POST', owner, { body: 'standard push body' });
+    // Standard messages require the legacy kind 33358 message instruction signature (same shape as workspace-e1-api-pilot signLegacy33358).
+    const stdBody = 'standard push body';
+    const stdBodySha = sha256Hex(stdBody);
+    const messageSignature = {
+      version: 1, protocol: 'flightdeck_pg_message_instruction', kind: 33358, signer_npub: owner.npub, body_sha256: stdBodySha,
+      nostr_event: finalizeEvent({
+        kind: 33358, created_at: Math.floor(Date.now() / 1000), content: stdBody,
+        tags: [['protocol', 'flightdeck_pg_message_instruction'], ['workspace_id', setup.workspace_id], ['channel_id', setup.smoke.channel_id], ['body_sha256', stdBodySha]],
+      }, owner.secret),
+    };
+    const posted = await api(`${P}/workspaces/${setup.workspace_id}/channels/${setup.smoke.channel_id}/messages`, 'POST', owner, { body: stdBody, message_signature: messageSignature });
     expect(posted.status).toBe(201);
     const stdRows = await deliveriesFor(setup.workspace_id, posted.json.message.id);
     expect(stdRows.length).toBeGreaterThan(0);

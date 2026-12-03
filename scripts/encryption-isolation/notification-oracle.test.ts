@@ -164,6 +164,12 @@ describe('notification oracle: negative cases', () => {
     fails((r) => { r.recipients[0]!.pref_row = false; }, /unverifiable: no notification preference row/);
     fails((r) => { r.recipients[0]!.subscriptions_changed_after_event = true; }, /unverifiable: push subscriptions changed/);
     fails((r) => { r.deliveries = []; }, /expected exactly one skipped row/);
+    // Same row count as the active subscriptions, but one row is for a NON-active subscription: the id set must match exactly.
+    fails((r) => {
+      r.recipients[0]!.active_subscription_ids = [SUB1, SUB2];
+      r.deliveries = [delivery({ id: 'a1', subscription_id: SUB1, decision: 'sent', failure_reason: null, delivered: true }),
+        delivery({ id: 'a3', subscription_id: '53535353-0000-4000-8000-00000000000e', decision: 'sent', failure_reason: null, delivered: true })];
+    }, /expected one row per active subscription/);
   });
 });
 
