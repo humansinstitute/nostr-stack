@@ -23,7 +23,7 @@ import { STEPS, UI, blockedSteps, checkSelectors, forcedRollProblems, postRevoca
 import { fingerprintDrift, guardRun, latestEgressProbeProblem, loadedSourceProblem, milestoneGateProblems, newestSourceMtime, observeFingerprint, parseGateManifest, type Component, type Fingerprint, type GateManifest, type Milestone } from './gates';
 import { SIGNER_KIND, dumpProfileLocal, keyMaterialFindings, openProfile, pageSurface, safeScreenshot, scanProfileRequests, writeProfileEvidence, type Profile } from './browser';
 import { ownedContainerId, scanServerSide } from './server-scan';
-import { $, STATUS_TEXT, Session, expandCollapsedTaskLanes, visibleProblems, completeWriteContextIfShown, completeNewDocContextIfNeeded, goDocs, goTasks, passAccessGate, expectDocBody, expectTaskBody, createEncryptedWorkspace, rotateKey, sendThreadMention, sendThreadReply, startThread, verifiedCountBy, assertNoLocalPlaintext, backToWorkspace, connect, editDocumentBody, editTaskDescription, expectRendered, expectStatus, invite, login, removeMember, openPanel, sendMessage, syncAndAwaitState, verifiedRecord, visible, waitUntil } from './ui';
+import { $, STATUS_TEXT, Session, expandCollapsedTaskLanes, visibleProblems, completeWriteContextIfShown, completeNewDocContextIfNeeded, goDocs, goTasks, passAccessGate, expectDocBody, expectTaskBody, createEncryptedWorkspace, rotateKey, sendThreadMention, sendThreadReply, startThread, verifiedCountBy, assertNoLocalPlaintext, backToWorkspace, connect, editDocumentBody, editTaskDescription, expectRendered, expectDocRendered, expectOriginalMessage, openRecentConversation, visibleVerifiedRecord, expectStatus, invite, login, removeMember, openPanel, sendMessage, syncAndAwaitState, verifiedRecord, visible, waitUntil } from './ui';
 import { bootstrapIdentities, checkDurableIdentities, runSqlInRunPostgres } from './identities';
 import { towerQuery, apControl, apGet, apHasExecutable, apDailyLogs, apInspect, apSnapshot, emissionCounts, latestInstruction, threadDigestFromTower, windowAudits } from './ap';
 import { CONTROL_PATHS, heldSince, acceptInviteBody, activeSubscriptionProblems, nstackConnectBody, judgeEmissions, judgeThreadReadBinding, lockBody, parseInviteToken, restoreBody, tokenFromInviteLink, tokenMismatches } from './bot';
@@ -164,6 +164,7 @@ async function milestone1(runId: string, flags: Map<string, string>) {
   }
   const scanner = new CanaryScanner(canaries);
   const session = new Session(canaries, r.selectors.missing);
+  session.haltOnFailure = true; // M1: stop at the first failure and preserve its state (M1.11 still runs below)
   const evidence = join(run.evidence, `workflow-${stamp()}`);
   mkdirSync(evidence, { recursive: true });
   const ids = run.secrets.identities;
@@ -181,6 +182,10 @@ async function milestone1(runId: string, flags: Map<string, string>) {
   };
   const shot = (profile: Profile, label: string) => safeScreenshot(profile.page, join(evidence, `${label}-${profile.name}.png`));
   let workspaceId = '';
+  // Captured from A's actual verified DOM in M1.2 and required by every later cross-client check.
+  let messageId = '';
+  let messageThreadPath: string | null = null;
+  let docId = '';
 
   try {
     const A = await open('A', 'webA', ids.userA);
@@ -198,6 +203,9 @@ async function milestone1(runId: string, flags: Map<string, string>) {
     await session.step('M1.2', async () => {
       await sendMessage(A, canaries.message);
       await expectRendered(A, canaries.message, A.npub);
+      messageId = (await visibleVerifiedRecord(A, canaries.message, A.npub).first().getAttribute('data-record-id')) ?? '';
+      if (!/^[0-9a-f-]{36}$/i.test(messageId)) throw new Error('verified message row exposes no record id');
+      { const u = new URL(A.page.url()); messageThreadPath = `${u.pathname}${u.search}${u.hash}`; } // A's own link to the open thread
       await goTasks(A);
       await $(A, 'newTask').fill(canaries.taskTitle);
       await $(A, 'newTask').press('Enter');
@@ -217,9 +225,10 @@ async function milestone1(runId: string, flags: Map<string, string>) {
       await completeNewDocContextIfNeeded(A);
       await $(A, 'newDocSubmit').click();
       await editDocumentBody(A, canaries.docBody);
-      await expectRendered(A, canaries.docTitle, A.npub);
-      await expectDocBody(A, canaries.docTitle, canaries.docBody);
+      docId = await expectDocRendered(A, canaries.docTitle, A.npub);
+      await expectDocBody(A, canaries.docTitle, canaries.docBody, 60_000, docId, A.npub);
       await shot(A, 'm1-2-records');
+      return `message ${messageId}, doc ${docId}`;
     });
 
     await session.step('M1.3', async () => {
@@ -244,15 +253,13 @@ async function milestone1(runId: string, flags: Map<string, string>) {
       if (!(await history.isChecked())) throw new Error('share-history is not checked by default');
       await row.locator(UI.confirmAccess.selector).click();
       await $(B, 'checkAccess').click();
-      await backToWorkspace(B);
-      await expectRendered(B, canaries.message, A.npub, 90_000);
+      const via = await expectOriginalMessage(B, messageId, canaries.message, A.npub, messageThreadPath);
       await goTasks(B);
       await expectRendered(B, canaries.taskTitle, A.npub, 90_000);
-      await goDocs(B);
-      await expectRendered(B, canaries.docTitle, A.npub, 90_000);
       await expectTaskBody(B, canaries.taskTitle, canaries.taskBody, 90_000);
-      await expectDocBody(B, canaries.docTitle, canaries.docBody, 90_000);
+      await expectDocBody(B, canaries.docTitle, canaries.docBody, 90_000, docId, A.npub);
       await shot(B, 'm1-4-history');
+      return `original message via ${via}; doc ${docId}`;
     });
 
     await session.step('M1.5', async () => {
@@ -261,11 +268,10 @@ async function milestone1(runId: string, flags: Map<string, string>) {
       await expectTaskBody(A, canaries.taskTitle, canaries.editByB, 90_000);
       await goTasks(A);
       await expectRendered(A, canaries.taskTitle, B.npub, 90_000); // latest revision author is B
-      await expectDocBody(B, canaries.docTitle, canaries.docBody, 90_000);
+      await expectDocBody(B, canaries.docTitle, canaries.docBody, 90_000, docId);
       await editDocumentBody(B, `${canaries.docBody} ${canaries.docEditByB}`);
-      await expectDocBody(A, canaries.docTitle, canaries.docEditByB, 90_000);
-      await goDocs(A);
-      await expectRendered(A, canaries.docTitle, B.npub, 90_000);
+      await expectDocBody(A, canaries.docTitle, canaries.docEditByB, 90_000, docId);
+      await expectDocRendered(A, canaries.docTitle, B.npub, 90_000, docId); // latest revision author is B, same document
     });
 
     await session.step('M1.6', async () => {
@@ -298,7 +304,7 @@ async function milestone1(runId: string, flags: Map<string, string>) {
       await openPanel(B);
       await $(B, 'unlock').click();
       await expectStatus(B, STATUS_TEXT.unlocked);
-      await expectRendered(B, canaries.message, A.npub, 90_000);
+      await expectOriginalMessage(B, messageId, canaries.message, A.npub, messageThreadPath);
     });
 
     await session.step('M1.8', async () => {
@@ -322,7 +328,7 @@ async function milestone1(runId: string, flags: Map<string, string>) {
       await $(B, 'sync').click();
       await expectStatus(B, STATUS_TEXT.unlocked, 90_000);
       await B.page.locator(`${UI.notice.selector}:has-text("This device holds the current workspace key.")`).waitFor({ state: 'visible', timeout: 30_000 });
-      await backToWorkspace(B);
+      await openRecentConversation(B);
       await expectRendered(B, canaries.postRollMessage, A.npub, 90_000);
       // F1: the roll grant was durable on the server; A has nothing left to redeliver.
       await openPanel(A);
@@ -345,12 +351,11 @@ async function milestone1(runId: string, flags: Map<string, string>) {
       await $(A2, 'restoreText').fill(backup);
       await $(A2, 'restoreBackup').click();
       await expectStatus(A2, STATUS_TEXT.unlocked);
-      await backToWorkspace(A2);
-      await expectRendered(A2, canaries.message, A.npub, 90_000);
+      await expectOriginalMessage(A2, messageId, canaries.message, A.npub, messageThreadPath);
       await goTasks(A2);
-      await expectRendered(A2, canaries.taskTitle, A.npub, 90_000);
+      await expectRendered(A2, canaries.taskTitle, B.npub, 90_000); // latest task revision author is B (M1.5)
       await expectTaskBody(A2, canaries.taskTitle, canaries.editByB, 90_000);
-      await expectDocBody(A2, canaries.docTitle, canaries.docEditByB, 90_000);
+      await expectDocBody(A2, canaries.docTitle, canaries.docEditByB, 90_000, docId, B.npub); // latest doc revision author is B
     });
 
     await session.step('M1.10', async () => {
@@ -412,7 +417,7 @@ async function milestone1(runId: string, flags: Map<string, string>) {
       if (findings.length) throw new Error(findings.join(' | '));
       const notApplicable = server.sources.filter((row) => row.status === 'not_applicable').map((row) => row.source);
       return `${server.sources.filter((row) => row.status === 'ok').length} server sources read, all required read; not_applicable: ${notApplicable.join(', ') || 'none'}; gated sources unchanged; live diff ok`;
-    });
+    }, { always: true });
     for (const profile of profiles) await profile.context.close().catch(() => {});
     const summary = {
       run: runId, at: new Date().toISOString(), signer: SIGNER_KIND, workspaceId,

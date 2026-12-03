@@ -17,7 +17,7 @@ import { API_LOADED_PATHS, EMPTY_SHA256, apiGateCoverageProblems, compareFingerp
 import { keyMaterialFindings } from './workflow/browser';
 import { TAMPER_VARIANTS, tamperFirstE1Row } from './workflow/inject';
 import { anyClaimProblem, staleAdmissionProblem } from './workflow/run';
-import { Session, expectRendered, onlyWriteContextOption, verifiedRecord, visibleVerifiedRecord } from './workflow/ui';
+import { Session, expectDocRendered, expectOriginalMessage, expectRecordRendered, expectRendered, onlyWriteContextOption, resolveThreadLink, verifiedRecord, visibleVerifiedRecord } from './workflow/ui';
 import { chromium } from 'playwright';
 import { heldSince, acceptInviteBody, activeSubscriptionProblems, nstackConnectBody, judgeEmissions, judgeThreadReadBinding, lockBody, parseBrokerAudits, parseInviteToken, parseToolAudits, recordsDigest, restoreBody, splitEmissionQueries, tokenFromInviteLink, tokenMismatches, type ClaimRow, type ToolAudit } from './workflow/bot';
 import { assertNpub, bootstrapIdentities, bootstrapSql, durableIdentityQuery, parseBootstrapOutput, parseDurableRows } from './workflow/identities';
@@ -945,5 +945,126 @@ describe('verified-record visibility (DOM-only, setContent; no network, no app)'
     } finally {
       await browser.close();
     }
+  }, 30_000);
+});
+
+describe('record-bound message and document checks (DOM-only, setContent; no network, no app)', () => {
+  const A = 'npub1aaaa';
+  const B = 'npub1bbbb';
+  const MSG = '11111111-1111-4111-8111-111111111111';
+  const OTHER = '22222222-2222-4222-8222-222222222222';
+  const DOC = '33333333-3333-4333-8333-333333333333';
+  const TEXT = 'enciso message canary-xyz';
+  const TITLE = 'enciso doctitle abc123';
+  const row = (id: string, state: string, author: string, text: string, style = '') => `<div data-record-id="${id}" data-e1-state="${state}" data-author-npub="${author}" style="${style}">${text}</div>`;
+  const doc = (header: string, title: string) => `<div class="doc-editor-header" ${header}><button>Back</button></div><div class="doc-title-block"><h1 class="doc-title-display">${title}</h1></div>`;
+  test('expectRecordRendered accepts only the exact record id, verified, by the author, visible, with the text', async () => {
+    const browser = await chromium.launch({ channel: process.env.ENC_ISO_BROWSER_CHANNEL || 'chrome', headless: true });
+    try {
+      const page = await browser.newPage();
+      const profile = { page } as never;
+      const cases: [string, string, boolean][] = [
+        ['exact id verified A visible', row(MSG, 'verified', A, TEXT), true],
+        ['latest OTHER record with the same text (never accepted)', row(OTHER, 'verified', A, TEXT), false],
+        ['exact id but pending/unverifiable', row(MSG, 'unverifiable', A, TEXT), false],
+        ['exact id verified but forged author', row(MSG, 'verified', B, TEXT), false],
+        ['exact id verified A but hidden', row(MSG, 'verified', A, TEXT, 'display:none'), false],
+        ['exact id verified A but different text', row(MSG, 'verified', A, 'other text'), false],
+        ['hidden exact + visible other record', `${row(MSG, 'verified', A, TEXT, 'display:none')}${row(OTHER, 'verified', A, TEXT)}`, false],
+      ];
+      for (const [name, html, passes] of cases) {
+        await page.setContent(`<body>${html}</body>`);
+        expect([name, await expectRecordRendered(profile, MSG, TEXT, A, 600).then(() => true, () => false)]).toEqual([name, passes]);
+      }
+    } finally { await browser.close(); }
+  }, 30_000);
+  test('expectDocRendered: visible verified header by the author with the expected id, plus the exact separate title; returns the id', async () => {
+    const browser = await chromium.launch({ channel: process.env.ENC_ISO_BROWSER_CHANNEL || 'chrome', headless: true });
+    try {
+      const page = await browser.newPage();
+      const profile = { page } as never;
+      const hdr = (state: string, author: string, id = DOC, style = '') => `data-record-id="${id}" data-e1-state="${state}" data-author-npub="${author}" style="${style}"`;
+      const cases: [string, string, string | undefined, boolean][] = [
+        ['verified A header, expected id, exact title', doc(hdr('verified', A), TITLE), DOC, true],
+        ['verified A header, no expected id, exact title', doc(hdr('verified', A), TITLE), undefined, true],
+        ['verified A header but DIFFERENT document id', doc(hdr('verified', A, OTHER), TITLE), DOC, false],
+        ['unverifiable header', doc(hdr('unverifiable', A), TITLE), DOC, false],
+        ['forged author header', doc(hdr('verified', B), TITLE), DOC, false],
+        ['prefix-only title', doc(hdr('verified', A), `${TITLE} extra`), DOC, false],
+        ['hidden header', doc(hdr('verified', A, DOC, 'display:none'), TITLE), DOC, false],
+      ];
+      for (const [name, html, expected, passes] of cases) {
+        await page.setContent(`<body>${html}</body>`);
+        expect([name, await expectDocRendered(profile, TITLE, A, 600, expected).then(() => true, () => false)]).toEqual([name, passes]);
+      }
+      await page.setContent(`<body>${doc(hdr('verified', A), TITLE)}</body>`);
+      expect(await expectDocRendered(profile, TITLE, A, 600)).toBe(DOC);
+    } finally { await browser.close(); }
+  }, 30_000);
+  test('contract: recent-channel row and document header/title/list selectors are needed by the steps that use them', () => {
+    for (const id of ['M1.4', 'M1.7', 'M1.8', 'M1.9']) expect(STEPS.find((s) => s.id === id)!.needs).toContain('recentChannelRow');
+    for (const id of ['M1.2', 'M1.4', 'M1.5', 'M1.9']) for (const key of ['docHeader', 'docTitleDisplay', 'docListItem'] as const) expect(STEPS.find((s) => s.id === id)!.needs).toContain(key);
+    const html = '<button type="button" class="deck-recent-channel-row"></button><div class="doc-editor-header"></div><h1 class="doc-title-display"></h1><li class="doc-item"></li>';
+    for (const key of ['recentChannelRow', 'docHeader', 'docTitleDisplay', 'docListItem'] as const) expect(checkSelectors(html).present).toContain(key);
+  });
+});
+
+describe('M1 halts at the first failure; cleanup still runs', () => {
+  const run = async (halt: boolean) => {
+    const session = new Session(generateCanaries(), []);
+    session.haltOnFailure = halt;
+    const called: string[] = [];
+    for (const id of ['M1.1', 'M1.2', 'M1.3', 'M1.4']) await session.step(id, async () => { called.push(id); });
+    await session.step('M1.5', async () => { called.push('M1.5'); throw new Error('first failure'); });
+    // M1.6 and M1.9 depend only on M1.2 (passed), so prerequisites alone would NOT block them.
+    await session.step('M1.6', async () => { called.push('M1.6'); });
+    await session.step('M1.9', async () => { called.push('M1.9'); });
+    await session.step('M1.11', async () => { called.push('M1.11'); }, { always: true });
+    return { called, session };
+  };
+  test('with haltOnFailure: after M1.5 fails, independent M1.6/M1.9 bodies are NOT called (blocked); M1.11 always runs', async () => {
+    const { called, session } = await run(true);
+    expect(called).toEqual(['M1.1', 'M1.2', 'M1.3', 'M1.4', 'M1.5', 'M1.11']);
+    expect(session.results.get('M1.5')).toBe('fail');
+    expect(session.results.get('M1.6')).toBe('blocked');
+    expect(session.results.get('M1.9')).toBe('blocked');
+    expect(session.results.get('M1.11')).toBe('pass');
+  });
+  test('negative baseline without the halt: the same independent M1.6/M1.9 bodies ARE called', async () => {
+    const { called } = await run(false);
+    expect(called).toEqual(['M1.1', 'M1.2', 'M1.3', 'M1.4', 'M1.5', 'M1.6', 'M1.9', 'M1.11']);
+  });
+  test('default sessions (M2/failures) are unchanged: no halting', async () => {
+    const session = new Session(generateCanaries(), []);
+    const called: string[] = [];
+    await session.step('M1.1', async () => { called.push('a'); throw new Error('x'); });
+    await session.step('M1.11', async () => { called.push('b'); });
+    expect(called).toEqual(['a', 'b']);
+  });
+});
+
+describe('original-message fallback link stays on the profile origin and within one budget', () => {
+  test('resolveThreadLink accepts same-origin paths and refuses any other origin', () => {
+    expect(resolveThreadLink('/ws/x?thread=1#m', 'http://127.0.0.1:47921')).toBe('http://127.0.0.1:47921/ws/x?thread=1#m');
+    expect(() => resolveThreadLink('https://evil.example/ws/x', 'http://127.0.0.1:47921')).toThrow('not this profile');
+    expect(() => resolveThreadLink('//evil.example/ws/x', 'http://127.0.0.1:47921')).toThrow('not this profile');
+    expect(() => resolveThreadLink('http://127.0.0.1:47920/ws/x', 'http://127.0.0.1:47921')).toThrow('not this profile');
+  });
+  test('expectOriginalMessage fails within ONE budget when the Recent row is absent and there is no/foreign link (DOM-only)', async () => {
+    const browser = await chromium.launch({ channel: process.env.ENC_ISO_BROWSER_CHANNEL || 'chrome', headless: true });
+    try {
+      const page = await browser.newPage();
+      await page.setContent('<body><p>no deck, no recent row</p></body>');
+      const profile = { page, origin: 'http://127.0.0.1:47921' } as never;
+      const id = '11111111-1111-4111-8111-111111111111';
+      let t0 = Date.now();
+      const noLink = await expectOriginalMessage(profile, id, 'text', 'npub1aaaa', null, 3_000).then(() => 'pass', (e: Error) => e.message);
+      expect(noLink).toContain('no captured thread link');
+      expect(Date.now() - t0).toBeLessThan(6_000);
+      t0 = Date.now();
+      const foreign = await expectOriginalMessage(profile, id, 'text', 'npub1aaaa', 'https://evil.example/thread', 3_000).then(() => 'pass', (e: Error) => e.message);
+      expect(foreign).toContain('not this profile');
+      expect(Date.now() - t0).toBeLessThan(6_000);
+    } finally { await browser.close(); }
   }, 30_000);
 });
