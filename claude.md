@@ -27,7 +27,7 @@ It does not own:
 
 NStack is a reusable backend for independent apps. Apps own domain tables/collections, schemas and business rules in their own namespace. Before adding a route, table, migration or shared contract, read the installed `wingman-be-free-platform` skill and `references/pluggable-app-boundary.md`; inspect existing app DB, org-data, napplet and storage contracts first. Extend NStack for a demonstrated reusable capability gap, with server-enforced authorization, isolation, validation and concurrency guarantees. Existing typed Flight Deck APIs remain supported; this direction does not claim generic parity or authorize a migration.
 
-For independent app integrations, use [building-with-nstack](.agents/skills/building-with-nstack/SKILL.md).
+Before NStack development that affects app integration, namespaces, authentication/permissions, data/storage contracts, replication or encryption, read [building-with-nstack](.agents/skills/building-with-nstack/SKILL.md) and its relevant references. Apply its architectural principles to backend changes as well as independent app integrations. Include this requirement in delegated work briefs. The repository copy is authoritative; an installed copy must not override newer repository guidance.
 
 ## Read this first
 
