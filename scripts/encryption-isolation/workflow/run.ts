@@ -23,7 +23,7 @@ import { STEPS, UI, blockedSteps, checkSelectors, forcedRollProblems, postRevoca
 import { fingerprintDrift, guardRun, latestEgressProbeProblem, loadedSourceProblem, milestoneGateProblems, newestSourceMtime, observeFingerprint, parseGateManifest, type Component, type Fingerprint, type GateManifest, type Milestone } from './gates';
 import { SIGNER_KIND, dumpProfileLocal, keyMaterialFindings, openProfile, pageSurface, safeScreenshot, scanProfileRequests, writeProfileEvidence, type Profile } from './browser';
 import { ownedContainerId, scanServerSide } from './server-scan';
-import { $, CURRENT_KEY_NOTICE, STATUS_TEXT, Session, openRecoveryBackup, openInboxConversation, returnAfterReload, returnToPendingChange, expectExactRowFailed, resendExactRow, exactMessageRow, openConversationByIdentity, expectRecordRendered, type ThreadIdentity, expandCollapsedTaskLanes, visibleProblems, completeWriteContextIfShown, completeNewDocContextIfNeeded, goDocs, goTasks, expectDocBody, expectTaskBody, createEncryptedWorkspace, rotateKey, sendThreadMention, sendThreadReply, startThread, assertNoLocalPlaintext, backToWorkspace, editDocumentBody, editTaskDescription, expectRendered, expectDocRendered, expectOriginalMessage, openRecentConversation, visibleVerifiedRecord, expectStatus, invite, login, revealInviteLanding, trustInviteForConnect, openExactWorkspace, expectNewThreadComposerLocked, checkAccessAfterGrant, confirmPendingAccess, clickSyncControl, removeMember, openPanel, sendMessage, syncAndAwaitState, verifiedRecord, visible, waitUntil, logout, passAccessGate, finishManualSync, openReturningMemberWorkspace } from './ui';
+import { $, CURRENT_KEY_NOTICE, STATUS_TEXT, Session, openRecoveryBackup, openInboxConversation, returnAfterReload, returnToPendingChange, expectRetainedThreadComposer, sendAgainRetainedComposer, readOpenedThread, exactMessageRow, openConversationByIdentity, expectRecordRendered, type ThreadIdentity, expandCollapsedTaskLanes, visibleProblems, completeWriteContextIfShown, completeNewDocContextIfNeeded, goDocs, goTasks, expectDocBody, expectTaskBody, createEncryptedWorkspace, rotateKey, sendThreadMention, sendThreadReply, startThread, assertNoLocalPlaintext, backToWorkspace, editDocumentBody, editTaskDescription, expectRendered, expectDocRendered, expectOriginalMessage, openRecentConversation, visibleVerifiedRecord, expectStatus, invite, login, revealInviteLanding, trustInviteForConnect, openExactWorkspace, expectNewThreadComposerLocked, checkAccessAfterGrant, confirmPendingAccess, clickSyncControl, removeMember, openPanel, sendMessage, syncAndAwaitState, verifiedRecord, visible, waitUntil, logout, passAccessGate, finishManualSync, openReturningMemberWorkspace } from './ui';
 import { bootstrapIdentities, checkDurableIdentities, runSqlInRunPostgres } from './identities';
 import { towerQuery, apControl, apGet, apHasExecutable, apDailyLogs, apInspect, apSnapshot, emissionCounts, latestInstruction, threadDigestFromTower, windowAudits, threadOfRoot, botReplyRevisions, authorMessageRevisions, authorInstructions } from './ap';
 import { askAgainClaimProblems, askAgainProblems, newApRows, nothingRanProblems, reconcileEvidenceProblems, withheldContentProblems, withheldNoticeProblems } from './f6a';
@@ -1292,19 +1292,30 @@ async function failures(runId: string, flags: Map<string, string>) {
       const first = await lost.done;
       // H53 rev2 (7e8 B1): only a 2xx proves the write reached and was accepted by Tower; 0 = direct transport refused/failed (never sent).
       if (first.status < 200 || first.status >= 300) throw new Error(`the injected write was not accepted by Tower (${first.status})`);
-      // H62 manual Resend contract (web f79bede): a lost send is marked failed (chat-message-manager.js send catch); while SSE is connected no
-      // automatic retry runs (sync-manager.js markTowerReachabilityOperationFailed); the author's normal Resend replays the frozen command
-      // (resendFailedMessage / pg-write-adapter.js pg_create_command). No automatic recovery is claimed here.
+      // H62/H65 manual retry contract (web f79bede): a lost send is marked failed (chat-message-manager.js send catch); while SSE is connected
+      // no automatic retry runs (sync-manager.js markTowerReachabilityOperationFailed). This send is a Deck NEW THREAD: the composer stays open
+      // with its request id and draft (autopilot-overview-manager.js sendDeckThread), and the author's normal Send again reuses the retained
+      // failed row and its frozen pg_create_command (chat-message-manager.js ~2719/2800-2830). No automatic recovery is claimed here.
       const write = parseLostMessageWrite(first.body, { workspaceId, authorHex: ids.userA.pubkeyHex });
-      await expectExactRowFailed(A, write.recordId);
+      if (write.threadMode !== 'root') throw new Error(`the lost write is not a new-thread root message (thread_mode ${write.threadMode})`);
+      const composer = await expectRetainedThreadComposer(A, { workspaceId, recordId: write.recordId, channelId: write.channelId, body: canaries.lostAckMessage });
       const frozen = await readFailedRowCommand(A.page, { workspaceId, recordId: write.recordId, mEventId: write.mEventId });
-      if (!frozen.found || !frozen.syncFailed || !frozen.hasE1Command || !frozen.commandMEvent) throw new Error(`the failed row does not hold the frozen E1 command of the lost write (${JSON.stringify(frozen)})`);
+      if (frozen.found && !frozen.syncFailed) throw new Error('healed-without-resend: the lost write row is no longer failed before any Send again');
+      if (!frozen.found || !frozen.syncFailed || !frozen.hasE1Command || !frozen.commandMEvent || !frozen.threadCreateDraft || !frozen.noThreadId) throw new Error(`the failed row does not hold the frozen E1 command of the lost write (${JSON.stringify(frozen)})`);
       const retryFrom = A.requests.length;
       const retryResponse = A.page.waitForResponse((r) => isMessagePost({ method: r.request().method(), url: r.url() }), { timeout: 60_000 });
-      await resendExactRow(A, write.recordId);
+      await sendAgainRetainedComposer(A);
       const response = await retryResponse.then(async (r) => ({ status: r.status(), json: await r.json().catch(() => null) }), () => null);
       await expectRecordRendered(A, write.recordId, canaries.lostAckMessage, A.npub, 120_000);
+      // H65: the product closed the composer and opened the created thread = the lost M thread (sendDeckThread -> openDeckThread).
+      const openedInput = { workspaceId, recordId: write.recordId, threadUuid: write.threadUuid, channelId: write.channelId };
+      let opened = await readOpenedThread(A, openedInput);
+      await waitUntil(async () => Object.values(opened = await readOpenedThread(A, openedInput)).every(Boolean), 30_000, 'the created thread opened')
+        .catch(() => { throw new Error(`after Send again the opened thread is not the lost write's (${JSON.stringify(opened)})`); });
       await A.page.waitForTimeout(DUPLICATE_WINDOW_MS);
+      // 7e8 must-fix: the success postconditions still hold AFTER the observation window.
+      const openedAfter = await readOpenedThread(A, openedInput);
+      if (!Object.values(openedAfter).every(Boolean)) throw new Error(`after the window the opened thread is not the lost write's (${JSON.stringify(openedAfter)})`);
       const retryBodies = A.requests.slice(retryFrom).filter(isMessagePost).map((q) => (q.bodyBase64 ? Buffer.from(q.bodyBase64, 'base64') : null));
       const replay = judgeResendReplay(write, retryBodies, response);
       const verifiedRecordIds = await verifiedRecord(A, canaries.lostAckMessage).evaluateAll((els) => els.map((el) => el.getAttribute('data-record-id') ?? ''));
@@ -1314,10 +1325,10 @@ async function failures(runId: string, flags: Map<string, string>) {
       const revisions = await towerQuery(ref(), `SELECT count(*) FROM flightdeck_pg_e1_record_revisions WHERE workspace_id = :'ws'::uuid AND author_pubkey = :'a' AND family = 'message' AND created_at >= :'t0'::timestamptz`, { ws: workspaceId, a: ids.userA.pubkeyHex, t0 });
       const final = judgeLostWriteFinal({ revisionsSince: Number(revisions[0]?.[0] ?? NaN), verifiedRecordIds, visibleVerifiedRows, failedRows, cacheFailed: after.syncFailed,
         messagePostsSince: A.requests.filter((q) => q.at > t0Host && isMessagePost(q)).length }, write.recordId);
-      injections.F2 = { kind: 'harness: request delivered, response aborted; manual Resend', acceptedStatus: first.status, frozenCommand: frozen, replay: replay.flags, final: final.reason };
+      injections.F2 = { kind: 'harness: request delivered, response aborted; manual Send again of the retained new-thread composer', acceptedStatus: first.status, composer, frozenCommand: frozen, opened, openedAfter, replay: replay.flags, final: final.reason };
       if (!replay.ok) throw new Error(replay.reason);
       if (!final.ok) throw new Error(final.reason);
-      return 'manual Resend: one identical retry, 200 replayed original receipt; one revision, one verified record, no failed row, no duplicate';
+      return 'manual Send again (retained new-thread composer): one identical retry, 200 replayed original receipt; one revision, one verified record, no failed row, no duplicate';
     });
 
     await session.step('F.3', async () => {
