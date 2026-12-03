@@ -1,3 +1,4 @@
+import { adoptFlightDeckPgThreadSource, ThreadAdoptionError } from '../services/flightdeck-pg-thread-adoption';
 import { isE1EncryptedWorkspace } from '../services/workspace-e1-presence';
 import { readWorkspaceStorage } from '../services/flightdeck-pg-workspace-storage';
 import { validateFlightDeckPgThreadUpdate } from '../services/flightdeck-pg-thread-update';
@@ -5961,6 +5962,10 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/channels/:channelId/threads', 
   const fields: { path: string; code: string; message: string }[] = [];
   if (titleValidation.error) fields.push({ path: 'title', code: title ? 'too_long' : 'required', message: titleValidation.error });
   if (metadata === null) fields.push({ path: 'metadata', code: 'invalid', message: 'metadata must be an object when provided' });
+  const adoptSource = body.adopt_source_message === true;
+  if (body.adopt_source_message !== undefined && typeof body.adopt_source_message !== 'boolean') fields.push({ path: 'adopt_source_message', code: 'invalid', message: 'adopt_source_message must be boolean' });
+  if (adoptSource && (!sourceMessageId || !isUuid(sourceMessageId))) fields.push({ path: 'source_message_id', code: 'required', message: 'A valid source_message_id is required for adoption' });
+  if (adoptSource && (typeof body.source_row_version !== 'number' || !Number.isSafeInteger(body.source_row_version) || body.source_row_version < 1)) fields.push({ path: 'source_row_version', code: 'required', message: 'source_row_version must be a positive integer for adoption' });
   if (fields.length) return validationError(c, identity, fields);
 
   const decision = await authorizeFlightDeckPgOperation({
@@ -5978,6 +5983,23 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/channels/:channelId/threads', 
   const sourceMessage = sourceMessageId ? await resolveFlightDeckPgMessage(context.workspace.id, sourceMessageId) : null;
   if (sourceMessageId && (!sourceMessage || sourceMessage.channel_id !== channel.id)) {
     return jsonError(c, 404, 'source_message_not_found', 'Flight Deck PG source message not found in this channel', identity);
+  }
+
+  if (adoptSource) {
+    try {
+      const adopted = await getDb().begin(tx => adoptFlightDeckPgThreadSource({ workspaceId: context.workspace.id,
+        appNpub: context.workspace.app_npub, actorNpub: auth.userNpub, actorId: context.actor.id, channel,
+        sourceMessageId: sourceMessageId!, sourceRowVersion: body.source_row_version as number, title, metadata: metadata ?? undefined }, asDbClient(tx)));
+      // Read the normal serializer inputs, preserving creator identity and original signature provenance.
+      const message = await resolveFlightDeckPgMessage(context.workspace.id, adopted.message.id);
+      return c.json({ identity, thread: serializeFlightDeckPgThread(adopted.thread), message: serializeFlightDeckPgMessage(message ?? adopted.message),
+        idempotent_replay: adopted.replayed,
+        audit: adopted.auditId ? { event_id: adopted.auditId, operation: 'thread.source_adopt', actor_npub: auth.userNpub } : null,
+        outbox: adopted.outbox, message_outbox: adopted.messageOutbox, view_state_outbox: adopted.viewStateOutbox }, adopted.replayed ? 200 : 201);
+    } catch (error) {
+      if (error instanceof ThreadAdoptionError) return jsonError(c, error.status, error.code, error.message, identity);
+      throw error;
+    }
   }
 
   const payload = await getDb().begin(async (tx) => {

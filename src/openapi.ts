@@ -5737,6 +5737,29 @@ export function buildOpenApiDocument(origin: string) {
           },
         },
       },
+      '/api/v4/flightdeck-pg/workspaces/{workspaceId}/channels/{channelId}/threads': {
+        get: {
+          tags: ['Flight Deck PG'], summary: 'List channel threads',
+          parameters: [{ name: 'workspaceId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }, { name: 'channelId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+          responses: { '200': { description: 'Authorized channel threads' }, '403': { description: 'Channel read denied' } },
+        },
+        post: {
+          tags: ['Flight Deck PG'], summary: 'Create a thread, optionally adopting a threadless source message',
+          description: 'Clients MUST discover pg_thread_source_adoption_v1 on the authenticated service or workspace descriptor before using adoption: older servers ignore unknown fields. With adopt_source_message true, source_message_id and source_row_version are required. Channel write ACLs, exact source channel and optimistic revision are checked within the transaction; body, identity, attachments and instruction-signature provenance are unchanged. A canonical source is attached atomically and message/thread/view-state events are emitted. Concurrent adoption or a lost-response retry returns the same root with idempotent_replay true. Existing replies and branch sources are never reparented; ambiguous legacy references and encrypted sources whose signed routing cannot be changed are refused. Without opt-in, the legacy source-reference operation is unchanged.',
+          parameters: [{ name: 'workspaceId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }, { name: 'channelId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+          requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['title'], properties: {
+            title: { type: 'string', minLength: 1, maxLength: 120 }, source_message_id: { type: 'string', format: 'uuid' },
+            adopt_source_message: { type: 'boolean', default: false }, source_row_version: { type: 'integer', minimum: 1 }, metadata: { type: 'object', additionalProperties: true },
+          }, allOf: [{ if: { properties: { adopt_source_message: { const: true } }, required: ['adopt_source_message'] }, then: { required: ['source_message_id', 'source_row_version'] } }] } } } },
+          responses: {
+            '201': { description: 'Created thread; adoption also returns the canonical source message and message_outbox' },
+            '200': { description: 'Idempotent adoption replay; same canonical thread and source, no duplicate events' },
+            '400': { description: 'Invalid title, source UUID, adoption flag or expected revision' },
+            '403': { description: 'Channel write denied' }, '404': { description: 'Source unavailable in this workspace/channel' },
+            '409': { description: 'Stale source revision, already-threaded reply, ambiguous/branch/archived source or unsupported encrypted routing' },
+          },
+        },
+      },
       '/api/v4/flightdeck-pg/workspaces/{workspaceId}/channels/{channelId}/threads/{parentThreadId}/branches': {
         post: {
           tags: ['Flight Deck PG'],

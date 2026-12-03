@@ -1128,6 +1128,15 @@ export interface FlightDeckPgThreadUpdate {
   row_version?: number;
 }
 
+/** Opt-in existing-channel-thread creation extension. Discover pg_thread_source_adoption_v1 before writing. */
+export interface FlightDeckPgThreadSourceAdoptionRequest {
+  title: string;
+  source_message_id: string;
+  adopt_source_message: true;
+  source_row_version: number;
+  metadata?: Record<string, unknown>;
+}
+
 export interface FlightDeckPgThread {
   attention?: FlightDeckPgAttention;
   id: string;
