@@ -23,10 +23,10 @@ import { STEPS, UI, blockedSteps, checkSelectors, forcedRollProblems, postRevoca
 import { fingerprintDrift, guardRun, latestEgressProbeProblem, loadedSourceProblem, milestoneGateProblems, newestSourceMtime, observeFingerprint, parseGateManifest, type Component, type Fingerprint, type GateManifest, type Milestone } from './gates';
 import { SIGNER_KIND, dumpProfileLocal, keyMaterialFindings, openProfile, pageSurface, safeScreenshot, scanProfileRequests, writeProfileEvidence, type Profile } from './browser';
 import { ownedContainerId, scanServerSide } from './server-scan';
-import { $, STATUS_TEXT, Session, openRecoveryBackup, openInboxConversation, returnAfterReload, expandCollapsedTaskLanes, visibleProblems, completeWriteContextIfShown, completeNewDocContextIfNeeded, goDocs, goTasks, expectDocBody, expectTaskBody, createEncryptedWorkspace, rotateKey, sendThreadMention, sendThreadReply, startThread, verifiedCountBy, assertNoLocalPlaintext, backToWorkspace, editDocumentBody, editTaskDescription, expectRendered, expectDocRendered, expectOriginalMessage, openRecentConversation, visibleVerifiedRecord, expectStatus, invite, login, revealInviteLanding, trustInviteForConnect, openExactWorkspace, expectNewThreadComposerLocked, checkAccessAfterGrant, confirmPendingAccess, clickSyncControl, removeMember, openPanel, sendMessage, syncAndAwaitState, verifiedRecord, visible, waitUntil, logout, passAccessGate, finishManualSync, openReturningMemberWorkspace } from './ui';
+import { $, STATUS_TEXT, Session, openRecoveryBackup, openInboxConversation, returnAfterReload, expandCollapsedTaskLanes, visibleProblems, completeWriteContextIfShown, completeNewDocContextIfNeeded, goDocs, goTasks, expectDocBody, expectTaskBody, createEncryptedWorkspace, rotateKey, sendThreadMention, sendThreadReply, startThread, assertNoLocalPlaintext, backToWorkspace, editDocumentBody, editTaskDescription, expectRendered, expectDocRendered, expectOriginalMessage, openRecentConversation, visibleVerifiedRecord, expectStatus, invite, login, revealInviteLanding, trustInviteForConnect, openExactWorkspace, expectNewThreadComposerLocked, checkAccessAfterGrant, confirmPendingAccess, clickSyncControl, removeMember, openPanel, sendMessage, syncAndAwaitState, verifiedRecord, visible, waitUntil, logout, passAccessGate, finishManualSync, openReturningMemberWorkspace } from './ui';
 import { bootstrapIdentities, checkDurableIdentities, runSqlInRunPostgres } from './identities';
-import { towerQuery, apControl, apGet, apHasExecutable, apDailyLogs, apInspect, apSnapshot, emissionCounts, latestInstruction, threadDigestFromTower, windowAudits } from './ap';
-import { BOT_QUESTION, BOT_QUESTION_MODE, CONTROL_PATHS, heldSince, acceptInviteBody, activeSubscriptionProblems, nstackConnectBody, judgeEmissions, judgeThreadReadBinding, lockBody, parseInviteToken, restoreBody, tokenFromInviteLink, tokenMismatches } from './bot';
+import { towerQuery, apControl, apGet, apHasExecutable, apDailyLogs, apInspect, apSnapshot, emissionCounts, latestInstruction, threadDigestFromTower, windowAudits, threadOfRoot, botReplyRevisions } from './ap';
+import { BOT_QUESTION, BOT_QUESTION_MODE, CONTROL_PATHS, noBotReplyProblem, oneBotReplyProblem, type BotReplyRevision, heldSince, acceptInviteBody, activeSubscriptionProblems, nstackConnectBody, judgeEmissions, judgeThreadReadBinding, lockBody, parseInviteToken, restoreBody, tokenFromInviteLink, tokenMismatches } from './bot';
 import { answerCarriesFact, assertQuestionExcludesFact } from './canaries';
 import { judgeNotifications, notificationOracleRaw } from './notification-oracle';
 import { addMemberToReservedGroup, effectiveWriterPermissions, onlyChannelId, reservedGroupId, writerProblems, type ReservedWriterGroup, type WriterPermission } from './writers';
@@ -656,25 +656,57 @@ async function milestone2(runId: string, flags: Map<string, string>) {
   session.onFailure = (id) => captureFailure(session, profiles, evidence, id);
   let workspaceId = '';
   let threadReady = false;
+  // Thread T: its root message record (captured from the verified root row) and its Tower channel/thread.
+  let rootId = '';
+  let rootThread: { channelId: string; threadId: string } | null = null;
   const evidenceRows: Record<string, unknown> = {};
   await spawnEncIso(['snapshot', runId, 'workflow2-pre']);
 
   /** One bot question under the given control; returns the instruction plus before/after evidence. */
+  /** Thread T through the normal Inbox card when it is not the open view (UI controls such as rotateKey/removeMember close it). */
+  const reopenThread = async (A: Profile) => {
+    if (!rootId) throw new Error('thread T root is not captured');
+    const rootRow = A.page.locator(`[data-e1-state="verified"][data-author-npub="${A.npub}"][data-record-id="${rootId}"]`).filter({ visible: true });
+    if (await $(A, 'threadComposer').first().isVisible().catch(() => false) && (await rootRow.count()) > 0) return;
+    await expectOriginalMessage(A, rootId, NEUTRAL_ROOT, A.npub);
+    await visible(A, 'threadComposer');
+  };
+  /** Authoritative bot replies in thread T since t0: every bot-authored message revision in Tower (not the paged thread DOM). */
+  const botReplies = async (t0: string): Promise<BotReplyRevision[]> => {
+    if (!rootThread) throw new Error('thread T is not resolved');
+    return botReplyRevisions(ref(), { ws: workspaceId, ch: rootThread.channelId, th: rootThread.threadId, bot_hex: botHex, t0 });
+  };
+  /** Exactly one new bot reply since t0 (Tower), then that exact record rendered verified by the bot in thread T; returns its body. */
+  const expectOneBotReply = async (A: Profile, t0: string, what: string): Promise<{ recordId: string; text: string }> => {
+    await waitUntil(async () => (await botReplies(t0)).length > 0, 300_000, what);
+    await A.page.waitForTimeout(DUPLICATE_WINDOW_MS);
+    const revisions = await botReplies(t0);
+    const problem = oneBotReplyProblem(revisions);
+    if (problem) throw new Error(`${what}: ${problem}`);
+    const recordId = revisions[0]!.record_id;
+    await reopenThread(A);
+    const row = A.page.locator(`[data-e1-state="verified"][data-author-npub="${bot}"][data-record-id="${recordId}"]`).filter({ visible: true });
+    await row.first().waitFor({ state: 'visible', timeout: 120_000 }).catch(() => { throw new Error(`${what}: Tower reply ${recordId} is not rendered verified by the bot in thread T`); });
+    if ((await row.count()) !== 1) throw new Error(`${what}: expected exactly one rendered row for reply ${recordId}`);
+    return { recordId, text: await row.first().innerText() };
+  };
+
   const askBot = async (A: Profile, label: string, control: { beforeRelease?: (instruction: { instruction_uuid: string; m_event_id: string }) => Promise<void> } = {}) => {
+    await reopenThread(A);
     const t0 = await towerClock(ref());
     const lock = await apControl(ref(), CONTROL_PATHS.lock, lockBody(bot), scrub);
     if (!lock.ok) throw new Error(`bot lock refused: ${lock.error}`);
     const apBefore = await apSnapshot(ref(), workspaceId);
     const logsBefore = await apDailyLogs(ref());
-    const botRowsBefore = await verifiedCountBy(A, bot);
     await sendThreadMention(A, bot, BOT_QUESTION);
     let instruction: { instruction_uuid: string; m_event_id: string; status: string } | null = null;
     await waitUntil(async () => { instruction = await latestInstruction(ref(), workspaceId, aHex, t0); return instruction?.status === 'admitted'; }, 60_000, `${label}: the question admitted by Tower as an instruction`);
     const queued = await apSnapshot(ref(), workspaceId);
     if (queued.claims.some((c) => c.instruction_uuid === instruction!.instruction_uuid)) throw new Error(`${label}: the instruction was claimed while the bot was locked`);
     const expected = await threadDigestFromTower(ref(), workspaceId, instruction!.m_event_id);
+    if (!rootThread || expected.channelId !== rootThread.channelId || expected.threadId !== rootThread.threadId) throw new Error(`${label}: the question is not in thread T`);
     if (control.beforeRelease) await control.beforeRelease(instruction!);
-    return { t0, apBefore, logsBefore, botRowsBefore, instruction: instruction!, expected };
+    return { t0, apBefore, logsBefore, instruction: instruction!, expected };
   };
   const release = async () => {
     const restore = await apControl(ref(), CONTROL_PATHS.restore, restoreBody(bot, workspaceId), scrub);
@@ -759,16 +791,17 @@ async function milestone2(runId: string, flags: Map<string, string>) {
       assertQuestionExcludesFact(BOT_QUESTION, canaries.botFact);
       assertQuestionExcludesFact(NEUTRAL_ROOT, canaries.botFact);
       await startThread(A, NEUTRAL_ROOT);
+      rootId = (await visibleVerifiedRecord(A, NEUTRAL_ROOT, A.npub).first().getAttribute('data-record-id')) ?? '';
+      if (!/^[0-9a-f-]{36}$/i.test(rootId)) throw new Error('verified thread root exposes no record id');
+      rootThread = await threadOfRoot(ref(), workspaceId, rootId);
       await sendThreadReply(A, `Remember this code word: ${canaries.botFact}`);
       await expectRendered(A, canaries.botFact, A.npub);
       threadReady = true;
       const asked = await askBot(A, 'M2.2');
       if (asked.expected.count < 2) throw new Error('thread T must hold the fact reply and the question');
       await release();
-      await waitUntil(async () => (await verifiedCountBy(A, bot)) > asked.botRowsBefore, 300_000, 'a verified bot reply');
-      await A.page.waitForTimeout(DUPLICATE_WINDOW_MS);
-      const replies = A.page.locator(`[data-e1-state="verified"][data-author-npub="${bot}"]`);
-      const replyText = await replies.nth(asked.botRowsBefore).innerText();
+      const reply = await expectOneBotReply(A, asked.t0, 'a verified bot reply');
+      const replyText = reply.text;
       const apAfter = await apSnapshot(ref(), workspaceId);
       const window = windowAudits(asked.logsBefore, await apDailyLogs(ref()));
       const binding = judgeThreadReadBinding({ before: asked.apBefore, after: apAfter, toolAudits: window.tool, brokerAudits: window.broker, expectedDigest: asked.expected.digest, expectedInstructionUuid: asked.instruction.instruction_uuid });
@@ -784,7 +817,6 @@ async function milestone2(runId: string, flags: Map<string, string>) {
         ...notifications.problems,
         ...window.actions.filter((action) => action !== 'thread_read').map((action) => `unexpected tool action ${action}`),
         ...(answerCarriesFact(replyText, canaries.botFact) ? [] : ['bot reply does not carry the private fact']),
-        ...((await verifiedCountBy(A, bot)) !== asked.botRowsBefore + 1 ? ['more than one bot reply'] : []),
       ];
       evidenceRows.m22 = { questionMode: BOT_QUESTION_MODE, notifications: notifications.summary, instruction: asked.instruction.instruction_uuid, executionId: binding.executionId, sessionId: binding.sessionId, threadReads: binding.threadReads, expectedCount: asked.expected.count, emissions: { ...emissions, botRevisions: emissions.botRevisions.length }, actions: window.actions };
       if (findings.length) throw new Error(findings.join('; '));
@@ -804,7 +836,7 @@ async function milestone2(runId: string, flags: Map<string, string>) {
 
     await session.step('F.6b', async () => {
       if (!threadReady) throw new Error('thread not prepared');
-      const asked = await askBot(A, 'F.6b', { beforeRelease: async () => { await rotateKey(A); await backToWorkspace(A); } });
+      const asked = await askBot(A, 'F.6b', { beforeRelease: async () => { await rotateKey(A); await backToWorkspace(A); await reopenThread(A); } });
       await release();
       await waitUntil(async () => (await apSnapshot(ref(), workspaceId)).outcomes.some((o) => o.instruction_uuid === asked.instruction.instruction_uuid), 180_000, 'a refusal outcome for the instruction admitted before the roll');
       await A.page.waitForTimeout(DUPLICATE_WINDOW_MS);
@@ -812,7 +844,8 @@ async function milestone2(runId: string, flags: Map<string, string>) {
       const findings: string[] = [];
       const claimed = anyClaimProblem(after.claims, asked.instruction.instruction_uuid);
       if (claimed) findings.push(claimed);
-      if ((await verifiedCountBy(A, bot)) !== asked.botRowsBefore) findings.push('the bot replied to the refused instruction');
+      const replied = noBotReplyProblem(await botReplies(asked.t0), 'the bot replied to the refused instruction');
+      if (replied) findings.push(replied);
       if (findings.length) throw new Error(findings.join('; '));
       return `outcome ${after.outcomes.find((o) => o.instruction_uuid === asked.instruction.instruction_uuid)!.outcome}; no claim, no reply`;
     });
@@ -838,8 +871,8 @@ async function milestone2(runId: string, flags: Map<string, string>) {
       await $(A2, 'restoreBackup').click();
       await expectStatus(A2, STATUS_TEXT.unlocked);
       await backToWorkspace(A);
+      await reopenThread(A); // online, before the offline compose
       const t0 = await towerClock(ref());
-      const repliesBefore = await verifiedCountBy(A, bot);
       await A.context.setOffline(true);
       await sendThreadMention(A, bot, BOT_QUESTION);
       await rotateKey(A2);
@@ -852,10 +885,7 @@ async function milestone2(runId: string, flags: Map<string, string>) {
       const claimed = anyClaimProblem(snap.claims, stale!.instruction_uuid);
       if (claimed) throw new Error(claimed);
       await A.page.locator(UI.askAgain.selector).last().click();
-      await waitUntil(async () => (await verifiedCountBy(A, bot)) > repliesBefore, 300_000, 'one bot reply to the explicit resend');
-      await A.page.waitForTimeout(DUPLICATE_WINDOW_MS);
-      const finalCount = await verifiedCountBy(A, bot);
-      if (finalCount !== repliesBefore + 1) throw new Error(`expected exactly one reply after Ask again, saw ${finalCount - repliesBefore}`);
+      await expectOneBotReply(A, t0, 'one bot reply to the explicit resend');
       return `stale at admission (Tower status ${stale!.status}); one reply after Ask again`;
     });
 
@@ -883,14 +913,12 @@ async function milestone2(runId: string, flags: Map<string, string>) {
       await spawnEncIso(['egress-probe', runId]);
       const egress = latestEgressProbeProblem(run.evidence, true, startedAfter);
       if (egress) throw new Error(`egress after restart: ${egress}`);
-      await waitUntil(async () => (await verifiedCountBy(A, bot)) > asked.botRowsBefore, 300_000, 'the resumed bot reply');
-      await A.page.waitForTimeout(DUPLICATE_WINDOW_MS);
+      await expectOneBotReply(A, asked.t0, 'the resumed bot reply');
       const done = (await apSnapshot(ref(), workspaceId)).claims.find((c) => c.instruction_uuid === asked.instruction.instruction_uuid);
       const findings: string[] = [];
       if (!done || done.state !== 'completed') findings.push(`claim not completed (${done?.state ?? 'missing'})`);
       if (done && done.execution_id !== claim!.execution_id) findings.push('execution_id changed across the restart');
       if (done && !(done.lease_generation > claim!.lease_generation)) findings.push('lease generation did not advance across the restart');
-      if ((await verifiedCountBy(A, bot)) !== asked.botRowsBefore + 1) findings.push('not exactly one bot reply');
       if (findings.length) throw new Error(findings.join('; '));
       return `execution ${done!.execution_id} lease ${claim!.lease_generation} -> ${done!.lease_generation}; one reply; fresh egress`;
     });
@@ -901,6 +929,7 @@ async function milestone2(runId: string, flags: Map<string, string>) {
       const asked = await askBot(A, 'F.5', { beforeRelease: async () => {
         await removeMember(A, bot);
         await backToWorkspace(A);
+        await reopenThread(A);
       } });
       await release();
       await waitUntil(async () => (await apSnapshot(ref(), workspaceId)).outcomes.some((o) => o.instruction_uuid === asked.instruction.instruction_uuid), 120_000, 'an outcome for the revoked instruction')
@@ -910,7 +939,8 @@ async function milestone2(runId: string, flags: Map<string, string>) {
       const findings: string[] = [];
       if (after.claims.some((c) => c.instruction_uuid === asked.instruction.instruction_uuid)) findings.push('the revoked instruction was claimed');
       if (Number(gateAfter.connections) !== Number(gateBefore.connections)) findings.push('a model connection was made after revocation');
-      if ((await verifiedCountBy(A, bot)) !== asked.botRowsBefore) findings.push('the bot replied after revocation');
+      const replied = noBotReplyProblem(await botReplies(asked.t0), 'the bot replied after revocation');
+      if (replied) findings.push(replied);
       if (findings.length) throw new Error(findings.join('; '));
       const outcome = after.outcomes.find((o) => o.instruction_uuid === asked.instruction.instruction_uuid)?.outcome ?? 'not listed (bot removed)';
       return `queued then revoked: outcome ${outcome}; no claim, no model connection, no reply`;

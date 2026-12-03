@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { RunConfig, RunResources } from '../lib';
 import { ownedContainerId } from './server-scan';
-import { AP_SNAPSHOT_SCRIPT, parseBrokerAudits, parseToolAudits, recordsDigest, splitEmissionQueries, windowText, type ApSnapshot, type BrokerAudit, type EmissionCounts, type ToolAudit } from './bot';
+import { AP_SNAPSHOT_SCRIPT, BOT_REPLY_REVISIONS_SQL, ROOT_THREAD_SQL, parseBotReplyRevisions, parseBrokerAudits, parseRootThread, parseToolAudits, recordsDigest, splitEmissionQueries, windowText, type ApSnapshot, type BotReplyRevision, type BrokerAudit, type EmissionCounts, type ToolAudit } from './bot';
 
 export type RunRef = { config: RunConfig; state: RunResources };
 
@@ -137,6 +137,16 @@ export async function emissionCounts(run: RunRef, binds: { ws: string; bot_hex: 
     botNotificationItems: q4.reduce((sum, row) => sum + Number(row[2] ?? 0), 0),
     agentNotifications: Number(q5?.[1] ?? NaN),
   };
+}
+
+/** Thread T (channel, thread) from its root message record (exact root revision). */
+export async function threadOfRoot(run: RunRef, ws: string, rootRecordId: string): Promise<{ channelId: string; threadId: string }> {
+  return parseRootThread(await towerQuery(run, ROOT_THREAD_SQL, { ws, root: rootRecordId }));
+}
+
+/** Authoritative bot reply revisions in thread T since the Tower clock t0 (read-only; errors fail closed). */
+export async function botReplyRevisions(run: RunRef, binds: { ws: string; ch: string; th: string; bot_hex: string; t0: string }): Promise<BotReplyRevision[]> {
+  return parseBotReplyRevisions(await towerQuery(run, BOT_REPLY_REVISIONS_SQL, binds));
 }
 
 /** The harness author's newest instruction since t0 (the question), as admitted by Tower. */

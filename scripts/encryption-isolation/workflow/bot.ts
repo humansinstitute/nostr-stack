@@ -317,3 +317,52 @@ export function judgeEmissions(counts: EmissionCounts, intendedMentions = 0): st
   if (counts.agentNotifications !== 0) problems.push(`${counts.agentNotifications} agent notification(s) in an encrypted workspace`);
   return problems;
 }
+
+// ---------- M2 bot-reply oracle (H54): authoritative bot reply revisions in thread T from Tower ----------
+// The web thread view renders only the last THREAD_REPLY_PAGE_SIZE replies and none at all once the thread is closed, so
+// DOM counts are not monotonic. Every bot-authored message revision in the exact workspace/channel/thread since the step's
+// Tower clock t0 is counted (no DISTINCT: a duplicate or edited revision is never masked).
+
+const ORACLE_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/** Thread T from its root message: the exact root revision names one channel and one thread. */
+export const ROOT_THREAD_SQL = `SELECT DISTINCT channel_id, thread_id FROM flightdeck_pg_e1_record_revisions
+  WHERE workspace_id = :'ws'::uuid AND family = 'message' AND record_id = :'root'::uuid AND thread_mode = 'root'`;
+
+/** Every bot-authored message revision in thread T since t0 (Tower clock), oldest first. */
+export const BOT_REPLY_REVISIONS_SQL = `SELECT record_id, revision_write_uuid, m_event_id, operation, created_at FROM flightdeck_pg_e1_record_revisions
+  WHERE workspace_id = :'ws'::uuid AND family = 'message' AND channel_id = :'ch'::uuid AND thread_id = :'th'::uuid
+    AND author_pubkey = :'bot_hex' AND created_at >= :'t0'::timestamptz
+  ORDER BY created_at, record_id, revision_write_uuid`;
+
+export type BotReplyRevision = { record_id: string; revision_write_uuid: string; m_event_id: string; operation: 'create' | 'update'; created_at: string };
+
+/** Exactly one (channel, thread) for the root record; anything else fails closed. */
+export function parseRootThread(rows: readonly (readonly string[])[]): { channelId: string; threadId: string } {
+  if (rows.length !== 1) throw new Error(`thread root: expected one root revision context, Tower has ${rows.length}`);
+  const [channelId = '', threadId = ''] = rows[0]!;
+  if (rows[0]!.length !== 2 || !ORACLE_UUID.test(channelId) || !ORACLE_UUID.test(threadId)) throw new Error('thread root: the root revision has no channel/thread');
+  return { channelId, threadId };
+}
+
+/** Rows of BOT_REPLY_REVISIONS_SQL; a malformed row fails closed (it is never read as zero). */
+export function parseBotReplyRevisions(rows: readonly (readonly string[])[]): BotReplyRevision[] {
+  return rows.map((row, index) => {
+    const [recordId = '', revision = '', mEventId = '', operation = '', createdAt = ''] = row;
+    if (row.length !== 5 || !ORACLE_UUID.test(recordId) || !ORACLE_UUID.test(revision) || !/^[0-9a-f]{64}$/.test(mEventId)
+      || (operation !== 'create' && operation !== 'update') || !createdAt) throw new Error(`bot reply oracle: malformed revision row ${index}`);
+    return { record_id: recordId, revision_write_uuid: revision, m_event_id: mEventId, operation, created_at: createdAt };
+  });
+}
+
+/** Exactly one new bot reply since t0: one revision, and it creates a record. */
+export function oneBotReplyProblem(revisions: readonly BotReplyRevision[]): string | null {
+  if (revisions.length !== 1) return `expected exactly one bot reply revision in the thread since t0, Tower has ${revisions.length}`;
+  if (revisions[0]!.operation !== 'create') return 'the only bot revision since t0 does not create a reply';
+  return null;
+}
+
+/** No bot reply since t0. */
+export function noBotReplyProblem(revisions: readonly BotReplyRevision[], what: string): string | null {
+  return revisions.length ? `${what} (${revisions.length} bot revision(s) in the thread since t0)` : null;
+}
