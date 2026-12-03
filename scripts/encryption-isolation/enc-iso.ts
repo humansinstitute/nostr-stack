@@ -24,7 +24,7 @@ import {
   egressPlan, formatForwardRule, LOCAL_MODEL, modelRunArgs, assessModelSmoke, canonicalWebRoot, parseWebDefines, webEnvText, e1ExecutorEnv,
   MODEL_HOLD_PORT, modelHoldRunArgs, parseHoldLog,
   autopilotContainerArgs, autopilotOverlayFiles, autopilotOverlayDockerfile, assertReplacementImage, replacementIpCheck,
-  assertExpectedOverlayFiles, replaceAutopilotMode,
+  assertExpectedOverlayFiles, replaceAutopilotMode, autopilotBaseTag,
   type AutopilotImageFacts,
   type LiveSnapshot, type ProcessRecord, type RunConfig, type RunResources, type RunSecrets,
 } from './lib';
@@ -1097,14 +1097,25 @@ async function replaceAutopilotPrepare(runId: string, revision: string, expectFi
     writeFileSync(join(context, file), bytes, { mode: 0o644 });
     digests[file] = createHash('sha256').update(bytes).digest('hex');
   }
-  writeFileSync(join(context, 'Dockerfile'), autopilotOverlayDockerfile({ baseImageId: state.image.id, files, revision, runId }));
+  // BuildKit cannot build FROM a bare image id: tag the exact recorded image with the owned base tag and prove the tags name it.
+  const recorded = state.image.id;
+  const imageIdOf = async (ref: string) => (await run(['docker', 'image', 'inspect', '--format', '{{.Id}}', ref])).out;
+  if (await imageIdOf(n.autopilotImage) !== recorded) throw new Error('the run image tag does not name the recorded run image; refusing');
+  const baseTag = autopilotBaseTag(n.autopilotImage, recorded);
+  await must(['docker', 'tag', recorded, baseTag]);
+  updateState(runId, (next) => { next.extraImages = { ...(next.extraImages ?? {}), [baseTag]: recorded }; });
+  if (await imageIdOf(baseTag) !== recorded) throw new Error(`base tag ${baseTag} does not name the recorded run image before the build`);
+  writeFileSync(join(context, 'Dockerfile'), autopilotOverlayDockerfile({ baseImageId: recorded, baseTag, files, revision, runId }));
   writeFileSync(join(context, '.dockerignore'), '**\n!Dockerfile\n!src/**\n');
   const tag = `${n.autopilotImage}-candidate-${revision.slice(0, 12)}`;
-  log(`building overlay image ${tag} (FROM ${state.image.id}, ${files.length} runtime file(s), no network)`);
+  log(`building overlay image ${tag} (FROM ${baseTag} = ${recorded}, ${files.length} runtime file(s), no network)`);
   await must(['docker', 'build', '--network', 'none', '--pull=false', '-f', join(context, 'Dockerfile'), '-t', tag, context],
     { env: composeEnvironment(runId, config), timeoutMs: 600_000 });
   const candidate = await must(['docker', 'image', 'inspect', '--format', '{{.Id}}', tag]);
   updateState(runId, (next) => { next.extraImages = { ...(next.extraImages ?? {}), [tag]: candidate }; });
+  // The base tag and the run tag must still name the recorded image after the build (no tag moved underneath it).
+  if (await imageIdOf(baseTag) !== recorded) throw new Error(`base tag ${baseTag} changed during the build; candidate refused`);
+  if (await imageIdOf(n.autopilotImage) !== recorded) throw new Error('the run image tag changed during the build; candidate refused');
   const current = await autopilotImageFacts(runId, config, state.image.id);
   const facts = await autopilotImageFacts(runId, config, candidate);
   assertReplacementImage(current, facts, revision);
@@ -1116,7 +1127,7 @@ async function replaceAutopilotPrepare(runId: string, revision: string, expectFi
     const was = added.has(file) ? 'root:root 644' : await imageProbe(runId, config, state.image.id, 'stat', ['-c', '%U:%G %a', `/app/${file}`]);
     if (owner !== was) throw new Error(`overlay file ${file} owner/mode ${owner} differs from the run image (${was})`);
   }
-  const record = { at: new Date().toISOString(), runId, activeRevision: active, revision, baseImage: state.image.id, candidate, tag, files: digests, current, facts };
+  const record = { at: new Date().toISOString(), runId, activeRevision: active, revision, baseImage: recorded, baseTag, candidate, tag, files: digests, current, facts };
   writeFileSync(join(p.evidence, `replace-autopilot-prepare-${revision.slice(0, 12)}.json`), JSON.stringify(record, null, 2) + '\n');
   log(`candidate ${candidate} verified (revision, user ${facts.user} ${facts.uid}:${facts.gid}, pi, node, files); activate with: replace-autopilot ${runId} activate --image ${candidate} --confirm-quiesced`);
 }

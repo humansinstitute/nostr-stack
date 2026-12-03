@@ -3,7 +3,7 @@ import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  assertExpectedOverlayFiles, assertReplacementImage, autopilotContainerArgs, autopilotOverlayDockerfile, autopilotOverlayFiles, replaceAutopilotMode,
+  assertExpectedOverlayFiles, assertReplacementImage, autopilotBaseTag, autopilotContainerArgs, autopilotOverlayDockerfile, autopilotOverlayFiles, replaceAutopilotMode,
   replacementIpCheck, runNames, type AutopilotImageFacts,
 } from './lib';
 
@@ -66,22 +66,39 @@ describe('autopilotOverlayFiles', () => {
   });
 });
 
+describe('autopilotBaseTag', () => {
+  test('owned run tag + "-base-" + first 12 hex of the exact image id', () => {
+    expect(autopilotBaseTag('autopilot-two-user-runtime:enc-iso-enc12i', B6C)).toBe('autopilot-two-user-runtime:enc-iso-enc12i-base-b6c10cd9a915');
+  });
+  test('refuses a non-id image and arbitrary tags', () => {
+    expect(() => autopilotBaseTag('autopilot-two-user-runtime:enc-iso-enc12i', 'b6c10cd9a915')).toThrow('exact image id');
+    for (const tag of ['library/sha256:x', 'autopilot-two-user-runtime:latest', 'evil:enc-iso-enc12i', 'autopilot-two-user-runtime:enc-iso-Enc12i'])
+      expect(() => autopilotBaseTag(tag, B6C), tag).toThrow('not a run Autopilot image tag');
+  });
+});
+
 describe('autopilotOverlayDockerfile', () => {
-  test('FROM the exact run image, one COPY per runtime file, revision and run labels, no RUN', () => {
-    const text = autopilotOverlayDockerfile({ baseImageId: B6C, files: ['src/agent-chat/workspace-e1-nstack-client.ts'], revision: R, runId: 'enc12i' });
+  const baseTag = 'autopilot-two-user-runtime:enc-iso-enc12i-base-b6c10cd9a915';
+  test('FROM the owned local base tag of the exact run image (never a bare sha256), one COPY per file, labels, no RUN', () => {
+    const text = autopilotOverlayDockerfile({ baseImageId: B6C, baseTag, files: ['src/agent-chat/workspace-e1-nstack-client.ts'], revision: R, runId: 'enc12i' });
     expect(text.split('\n').filter((line) => line && !line.startsWith('#'))).toEqual([
-      `FROM ${B6C}`,
+      `FROM ${baseTag}`,
       'COPY src/agent-chat/workspace-e1-nstack-client.ts /app/src/agent-chat/workspace-e1-nstack-client.ts',
       `LABEL org.opencontainers.image.revision=${R} io.nstack.enc-iso.run=enc12i`,
     ]);
+    expect(text).not.toMatch(/^FROM sha256:/m);
     expect(text).not.toMatch(/^(RUN|USER|ENTRYPOINT|CMD|ENV|HEALTHCHECK)\b/m);
   });
-  test('refuses a tag base, a short revision, unsafe paths and an empty file list', () => {
-    expect(() => autopilotOverlayDockerfile({ baseImageId: 'autopilot:latest', files: ['src/a.ts'], revision: R, runId: 'enc12i' })).toThrow('exact image id');
-    expect(() => autopilotOverlayDockerfile({ baseImageId: B6C, files: ['src/a.ts'], revision: '1cbc616', runId: 'enc12i' })).toThrow('40-hex');
-    expect(() => autopilotOverlayDockerfile({ baseImageId: B6C, files: ['src/../etc/x.ts'], revision: R, runId: 'enc12i' })).toThrow('unsafe');
-    expect(() => autopilotOverlayDockerfile({ baseImageId: B6C, files: ['scripts/x.ts'], revision: R, runId: 'enc12i' })).toThrow('unsafe');
-    expect(() => autopilotOverlayDockerfile({ baseImageId: B6C, files: [], revision: R, runId: 'enc12i' })).toThrow('at least one');
+  test('refuses a base tag that is not the owned base tag of that exact image', () => {
+    for (const bad of [B6C, 'autopilot-two-user-runtime:enc-iso-enc12i', 'autopilot-two-user-runtime:enc-iso-enc12i-base-000000000000', 'autopilot-two-user-runtime:enc-iso-other-base-b6c10cd9a915'])
+      expect(() => autopilotOverlayDockerfile({ baseImageId: B6C, baseTag: bad, files: ['src/a.ts'], revision: R, runId: 'enc12i' }), bad).toThrow('owned base tag');
+  });
+  test('refuses a tag base id, a short revision, unsafe paths and an empty file list', () => {
+    expect(() => autopilotOverlayDockerfile({ baseImageId: 'autopilot:latest', baseTag, files: ['src/a.ts'], revision: R, runId: 'enc12i' })).toThrow('exact image id');
+    expect(() => autopilotOverlayDockerfile({ baseImageId: B6C, baseTag, files: ['src/a.ts'], revision: '1cbc616', runId: 'enc12i' })).toThrow('40-hex');
+    expect(() => autopilotOverlayDockerfile({ baseImageId: B6C, baseTag, files: ['src/../etc/x.ts'], revision: R, runId: 'enc12i' })).toThrow('unsafe');
+    expect(() => autopilotOverlayDockerfile({ baseImageId: B6C, baseTag, files: ['scripts/x.ts'], revision: R, runId: 'enc12i' })).toThrow('unsafe');
+    expect(() => autopilotOverlayDockerfile({ baseImageId: B6C, baseTag, files: [], revision: R, runId: 'enc12i' })).toThrow('at least one');
   });
 });
 
@@ -182,6 +199,19 @@ describe('enc-iso.ts replace-autopilot wiring (static)', () => {
       expect(b.slice(block, b.indexOf(needle)).includes('\n  }\n'), needle).toBe(false);
     }
   });
+  test('prepare: run tag checked, base tag created and recorded, base tag re-checked before the build; both tags re-checked after it', () => {
+    const b = body('replaceAutopilotPrepare');
+    const at = (needle: string) => { const i = b.indexOf(needle); expect(i, needle).toBeGreaterThan(-1); return i; };
+    const build = at("'docker', 'build'");
+    expect(at("imageIdOf(n.autopilotImage) !== recorded) throw new Error('the run image tag does not name")).toBeLessThan(at("'docker', 'tag', recorded, baseTag"));
+    expect(at("'docker', 'tag', recorded, baseTag")).toBeLessThan(at('[baseTag]: recorded'));
+    expect(at('before the build')).toBeLessThan(build);
+    expect(at('changed during the build; candidate refused')).toBeGreaterThan(build);
+    expect(at("the run image tag changed during the build")).toBeGreaterThan(build);
+    expect(at('changed during the build; candidate refused')).toBeLessThan(at('assertReplacementImage('));
+    expect(b).toContain("'--pull=false'");
+    expect(b).not.toMatch(/login|--pull=true|'pull'/);
+  });
   test('S6: a modified file must probe its owner/mode in the run image (no masking default)', () => {
     const b = body('replaceAutopilotPrepare');
     expect(b).not.toContain(".catch(() => 'root:root 644')");
@@ -192,7 +222,9 @@ describe('enc-iso.ts replace-autopilot wiring (static)', () => {
       const b = body(fn);
       for (const forbidden of ["'network'", "'volume'", 'n.broker', 'n.model', 'n.modelHold', "'down'", "'compose'"]) expect(b, `${fn} ${forbidden}`).not.toContain(forbidden);
     }
-    expect(body('replaceAutopilotPrepare')).not.toMatch(/'docker', '(run', '-d|stop|rm|tag)'/);
+    expect(body('replaceAutopilotPrepare')).not.toMatch(/'docker', '(run', '-d|stop|rm)'/);
+    // The only tag prepare sets is the owned base tag on the recorded image (never the run tag).
+    expect(body('replaceAutopilotPrepare').match(/'docker', 'tag'[^\]]*\]/g)).toEqual(["'docker', 'tag', recorded, baseTag]"]);
     expect(body('replaceAutopilotPrepare')).toContain("'--network', 'none'");
   });
 });

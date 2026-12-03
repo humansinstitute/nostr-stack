@@ -627,18 +627,29 @@ export function autopilotOverlayFiles(changes: readonly { status: string; path: 
   return runtime.sort();
 }
 
-/** Overlay recipe: the exact current run image plus the reviewed runtime files (root-owned like the original COPY src) and labels. */
-export function autopilotOverlayDockerfile(input: { baseImageId: string; files: readonly string[]; revision: string; runId: string }): string {
+/**
+ * Owned local base tag for an overlay build: `<run image tag>-base-<first 12 hex of the image id>`. BuildKit does not accept a bare
+ * image id in FROM (it would be resolved as docker.io/library/sha256), so the exact recorded image is built FROM this local tag.
+ */
+export function autopilotBaseTag(runImageTag: string, imageId: string): string {
+  if (!/^sha256:[0-9a-f]{64}$/.test(imageId)) throw new Error('base image must be an exact image id (sha256:...)');
+  if (!/^autopilot-two-user-runtime:enc-iso-[a-z0-9][a-z0-9-]*$/.test(runImageTag)) throw new Error(`not a run Autopilot image tag: ${runImageTag}`);
+  return `${runImageTag}-base-${imageId.slice(7, 19)}`;
+}
+
+/** Overlay recipe: the exact current run image (via its owned local base tag) plus the reviewed runtime files (root-owned like the original COPY src) and labels. */
+export function autopilotOverlayDockerfile(input: { baseImageId: string; baseTag: string; files: readonly string[]; revision: string; runId: string }): string {
   if (!/^sha256:[0-9a-f]{64}$/.test(input.baseImageId)) throw new Error('overlay base must be an exact image id (sha256:...)');
   if (!/^[0-9a-f]{40}$/.test(input.revision)) throw new Error('overlay revision must be a full 40-hex commit');
   const runId = validateRunId(input.runId);
+  if (input.baseTag !== autopilotBaseTag(runNames(runId).autopilotImage, input.baseImageId)) throw new Error('overlay base tag is not the owned base tag of the recorded image');
   if (!input.files.length) throw new Error('overlay needs at least one runtime file');
   for (const file of input.files) {
     if (!file.startsWith('src/') || !OVERLAY_SAFE_PATH.test(file) || file.split('/').some((part) => part === '.' || part === '..')) throw new Error(`unsafe overlay path ${file}`);
   }
   return [
-    `# replace-autopilot overlay: runtime files of ${input.revision} on the exact run image (no RUN, no network).`,
-    `FROM ${input.baseImageId}`,
+    `# replace-autopilot overlay: runtime files of ${input.revision} on the exact run image ${input.baseImageId} (no RUN, no network).`,
+    `FROM ${input.baseTag}`,
     ...input.files.map((file) => `COPY ${file} /app/${file}`),
     `LABEL org.opencontainers.image.revision=${input.revision} ${RUN_LABEL}=${runId}`,
     '',
