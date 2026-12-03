@@ -13,7 +13,7 @@ export const TRANSCRIPT_ROW_REJECTION = 'Invalid Tower PG messages row';
 export type RootFingerprint = {
   found: boolean; containerSha: string | null; mEventIdSha: string | null; revisionSha: string | null;
   authorIsExpected: boolean; channelIsExpected: boolean; workspaceIsExpected: boolean;
-  cachedRevisionSha: string | null; cachedAuthorIsExpected: boolean; cachedState: string | null;
+  cachedRevisionSha: string | null; cachedRevisionAuthorIsExpected: boolean; cachedAuthorIsExpected: boolean; cachedState: string | null;
 };
 export type DomFingerprint = { verifiedRows: number; textSha: string | null };
 export type RouteRetentionInput = { server: RootFingerprint; pre: RootFingerprint; post: RootFingerprint; domPre: DomFingerprint; domPost: DomFingerprint; rejectionBefore: boolean; rejectionAfter: boolean };
@@ -32,14 +32,14 @@ export function serverRootFingerprint(row: { channelId: string; workspaceId: str
   return { found: !!row, containerSha: sha(row?.container), mEventIdSha: sha(row?.mEventId), revisionSha: sha(row?.revision),
     authorIsExpected: !!row && row.pubkey.toLowerCase() === expected.authorHex.toLowerCase(),
     channelIsExpected: row?.channelId === expected.channelId, workspaceIsExpected: row?.workspaceId === expected.workspaceId,
-    cachedRevisionSha: sha(row?.revision), cachedAuthorIsExpected: true, cachedState: 'server' };
+    cachedRevisionSha: sha(row?.revision), cachedRevisionAuthorIsExpected: true, cachedAuthorIsExpected: true, cachedState: 'server' };
 }
 
 /** Read-only page-context IndexedDB fingerprint of the root record in this workspace's local DB (pg_record_rows + chat_messages). */
 export async function readRootFingerprint(page: Page, input: { workspaceId: string; rootRecordId: string; channelId: string; authorHex: string; authorNpub: string }): Promise<RootFingerprint> {
   return page.evaluate(async (i) => {
     const hex = async (v: unknown) => { if (typeof v !== 'string' || !v) return null; const d = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(v)); return [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, '0')).join(''); };
-    const none = { found: false, containerSha: null, mEventIdSha: null, revisionSha: null, authorIsExpected: false, channelIsExpected: false, workspaceIsExpected: false, cachedRevisionSha: null, cachedAuthorIsExpected: false, cachedState: null };
+    const none = { found: false, containerSha: null, mEventIdSha: null, revisionSha: null, authorIsExpected: false, channelIsExpected: false, workspaceIsExpected: false, cachedRevisionSha: null, cachedRevisionAuthorIsExpected: false, cachedAuthorIsExpected: false, cachedState: null };
     const name = (await indexedDB.databases()).map((d) => d.name ?? '').find((n) => n.startsWith('wingman-fd-ws-pg:') && n.endsWith(`::id:${i.workspaceId}`));
     if (!name) return none;
     const db: IDBDatabase | null = await new Promise((res) => { const r = indexedDB.open(name); r.onsuccess = () => res(r.result); r.onerror = () => res(null); r.onupgradeneeded = () => { r.transaction?.abort(); res(null); }; });
@@ -54,10 +54,19 @@ export async function readRootFingerprint(page: Page, input: { workspaceId: stri
     const msg = await find('chat_messages', 'record_id');
     db.close();
     const e1 = raw?.row?.metadata?.e1 ?? null;
+    // H61: the app stores chat_messages.e1_revision as the verified revision OBJECT (web src/e1/content.js:313 read path and pg-writes.js
+    // verifiedRevision write path; materialize.js:85 `e1_revision: opened.revision`; read as .revision_write_uuid in chat-message-manager.js).
+    // Accepted: that object (string revision_write_uuid; its mandatory author_pubkey must be the expected author) or a legacy bare string
+    // (no embedded author: e1_author_npub and the raw M-event author still apply). Anything else (null, array, malformed) fails closed.
+    const r = msg?.e1_revision;
+    const rev = r && typeof r === 'object' && !Array.isArray(r) ? r : null;
+    const revUuid = typeof r === 'string' ? r : (typeof rev?.revision_write_uuid === 'string' ? rev.revision_write_uuid : null);
     return { found: !!raw && !!msg, containerSha: await hex(e1?.container_b64url), mEventIdSha: await hex(e1?.m_event?.id), revisionSha: await hex(e1?.revision_write_uuid),
       authorIsExpected: String(e1?.m_event?.pubkey ?? '').toLowerCase() === i.authorHex.toLowerCase(),
       channelIsExpected: raw?.channel_id === i.channelId && msg?.channel_id === i.channelId, workspaceIsExpected: raw?.workspace_id === i.workspaceId,
-      cachedRevisionSha: await hex(typeof msg?.e1_revision === 'string' ? msg.e1_revision : null), cachedAuthorIsExpected: msg?.e1_author_npub === i.authorNpub,
+      cachedRevisionSha: await hex(revUuid),
+      cachedRevisionAuthorIsExpected: typeof r === 'string' ? true : typeof rev?.author_pubkey === 'string' && rev.author_pubkey.toLowerCase() === i.authorHex.toLowerCase(),
+      cachedAuthorIsExpected: msg?.e1_author_npub === i.authorNpub,
       cachedState: typeof msg?.e1_state === 'string' ? msg.e1_state : null };
   }, input);
 }
@@ -89,14 +98,22 @@ export function routeRowOutcome(rows: readonly { state: string; visible: boolean
   return 'none';
 }
 
-const SAME = ['found', 'containerSha', 'mEventIdSha', 'revisionSha', 'authorIsExpected', 'channelIsExpected', 'workspaceIsExpected', 'cachedRevisionSha', 'cachedAuthorIsExpected', 'cachedState'] as const;
+const SAME = ['found', 'containerSha', 'mEventIdSha', 'revisionSha', 'authorIsExpected', 'channelIsExpected', 'workspaceIsExpected', 'cachedRevisionSha', 'cachedRevisionAuthorIsExpected', 'cachedAuthorIsExpected', 'cachedState'] as const;
+
+/** H61 (pure): every pre-fault predicate of the cached root against the server's authentic original, by name (evidence: booleans + state only). */
+export function fingerprintFields(s: RootFingerprint, p: RootFingerprint) {
+  return { found: p.found, containerSha: !!p.containerSha && p.containerSha === s.containerSha, mEventIdSha: !!p.mEventIdSha && p.mEventIdSha === s.mEventIdSha,
+    revisionSha: !!p.revisionSha && p.revisionSha === s.revisionSha, authorIsExpected: p.authorIsExpected, channelIsExpected: p.channelIsExpected,
+    workspaceIsExpected: p.workspaceIsExpected, cachedRevisionSha: !!p.cachedRevisionSha && p.cachedRevisionSha === s.revisionSha,
+    cachedRevisionAuthorIsExpected: p.cachedRevisionAuthorIsExpected, cachedAuthorIsExpected: p.cachedAuthorIsExpected, cachedState: p.cachedState === 'decrypted' };
+}
 
 /** Pure: is the verified row after a route fault the unchanged authenticated retained copy (not a tampered replacement)? */
 export function judgeRouteRetention(x: RouteRetentionInput): { ok: boolean; reason: string } {
   const s = x.server, p = x.pre;
   if (!s.found || !s.containerSha || !s.mEventIdSha || !s.revisionSha || !s.authorIsExpected || !s.channelIsExpected || !s.workspaceIsExpected) return { ok: false, reason: 'server-original-incomplete' };
-  if (!p.found || p.containerSha !== s.containerSha || p.mEventIdSha !== s.mEventIdSha || p.revisionSha !== s.revisionSha || !p.authorIsExpected
-    || !p.channelIsExpected || !p.workspaceIsExpected || p.cachedRevisionSha !== s.revisionSha || !p.cachedAuthorIsExpected || p.cachedState !== 'decrypted') return { ok: false, reason: 'pre-fault-cache-not-authentic' };
+  const failedPre = Object.entries(fingerprintFields(s, p)).filter(([, v]) => !v).map(([k]) => k);
+  if (failedPre.length) return { ok: false, reason: `pre-fault-cache-not-authentic:${failedPre.join(',')}` };
   for (const k of SAME) if (x.post[k] !== p[k]) return { ok: false, reason: `cache-changed:${k}` };
   if (x.rejectionBefore || !x.rejectionAfter) return { ok: false, reason: 'no-fresh-validation-rejection' };
   if (x.domPre.verifiedRows !== 1 || x.domPost.verifiedRows !== 1) return { ok: false, reason: 'verified-row-count' };
