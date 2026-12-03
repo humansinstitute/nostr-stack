@@ -23,7 +23,7 @@ import { STEPS, UI, blockedSteps, checkSelectors, forcedRollProblems, postRevoca
 import { fingerprintDrift, guardRun, latestEgressProbeProblem, loadedSourceProblem, milestoneGateProblems, newestSourceMtime, observeFingerprint, parseGateManifest, type Component, type Fingerprint, type GateManifest, type Milestone } from './gates';
 import { SIGNER_KIND, dumpProfileLocal, keyMaterialFindings, openProfile, pageSurface, safeScreenshot, scanProfileRequests, writeProfileEvidence, type Profile } from './browser';
 import { ownedContainerId, scanServerSide } from './server-scan';
-import { $, STATUS_TEXT, Session, expandCollapsedTaskLanes, visibleProblems, completeWriteContextIfShown, completeNewDocContextIfNeeded, goDocs, goTasks, passAccessGate, expectDocBody, expectTaskBody, createEncryptedWorkspace, rotateKey, sendThreadMention, sendThreadReply, startThread, verifiedCountBy, assertNoLocalPlaintext, backToWorkspace, connect, editDocumentBody, editTaskDescription, expectRendered, expectDocRendered, expectOriginalMessage, openRecentConversation, visibleVerifiedRecord, expectStatus, invite, login, removeMember, openPanel, sendMessage, syncAndAwaitState, verifiedRecord, visible, waitUntil } from './ui';
+import { $, STATUS_TEXT, Session, expandCollapsedTaskLanes, visibleProblems, completeWriteContextIfShown, completeNewDocContextIfNeeded, goDocs, goTasks, passAccessGate, expectDocBody, expectTaskBody, createEncryptedWorkspace, rotateKey, sendThreadMention, sendThreadReply, startThread, verifiedCountBy, assertNoLocalPlaintext, backToWorkspace, connect, editDocumentBody, editTaskDescription, expectRendered, expectDocRendered, expectOriginalMessage, openRecentConversation, visibleVerifiedRecord, expectStatus, invite, login, revealInviteLanding, removeMember, openPanel, sendMessage, syncAndAwaitState, verifiedRecord, visible, waitUntil } from './ui';
 import { bootstrapIdentities, checkDurableIdentities, runSqlInRunPostgres } from './identities';
 import { towerQuery, apControl, apGet, apHasExecutable, apDailyLogs, apInspect, apSnapshot, emissionCounts, latestInstruction, threadDigestFromTower, windowAudits } from './ap';
 import { CONTROL_PATHS, heldSince, acceptInviteBody, activeSubscriptionProblems, nstackConnectBody, judgeEmissions, judgeThreadReadBinding, lockBody, parseInviteToken, restoreBody, tokenFromInviteLink, tokenMismatches } from './bot';
@@ -237,11 +237,13 @@ async function milestone1(runId: string, flags: Map<string, string>) {
       await invite(A, B, B.npub, session.secretsInMemory);
       await login(B);
       await visible(B, 'joinBanner');
+      const landing = await revealInviteLanding(B);
       await $(B, 'acceptInvite').click();
       await visible(B, 'checkAccess');
       await visible(B, 'composerLocked');
       await assertNoLocalPlaintext(B, scanner, 'before-grant');
       await shot(B, 'm1-3-locked');
+      return `invite landing: onboarding escaped ${landing.onboarding}, connect closed ${landing.connect}`;
     });
 
     await session.step('M1.4', async () => {
@@ -279,6 +281,7 @@ async function milestone1(runId: string, flags: Map<string, string>) {
       await login(C);
       await invite(A, C, C.npub, session.secretsInMemory);
       await login(C);
+      await revealInviteLanding(C);
       await $(C, 'acceptInvite').click();
       await visible(C, 'composerLocked');
       if (await C.page.locator('input[type="file"]:enabled').count()) throw new Error('an enabled file input is available to a member without a grant');

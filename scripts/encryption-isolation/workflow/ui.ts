@@ -1,5 +1,6 @@
 // Normal-UI helpers and the step machinery shared by every milestone. All actions go through the
 // selector contract; page.evaluate is used only for read-only storage inspection (browser.ts).
+import { nip19 } from 'nostr-tools';
 import { CANARY_IDS, type Canaries, type CanaryHit, type CanaryScanner } from './canaries';
 import { STEPS, UI, prerequisiteBlock, type StepStatus, type UiKey } from './contract';
 import { dumpProfileLocal, pageSurface, type Profile } from './browser';
@@ -74,9 +75,85 @@ export const STATUS_TEXT = { unlocked: 'Key held on this device', locked: 'Locke
 export async function visible(profile: Profile, key: UiKey, timeout = 30_000) { await $(profile, key).first().waitFor({ state: 'visible', timeout }); }
 
 /** Signs in through the normal extension button when the sign-in screen is showing; no-op when already signed in. */
-export async function login(profile: Profile) {
-  const button = $(profile, 'loginExtension');
-  if (await button.isVisible()) await button.click();
+/** The app's own persisted sign-in record (public key + method only), read as an oracle; nothing is written. */
+export const AUTO_LOGIN_KEYS = { method: 'nostr_auto_login_method', pubkey: 'nostr_auto_login_pubkey' } as const;
+export const LOGIN_SETTLE_MS = 1_000;
+
+/**
+ * Normal NIP-07 sign-in, stable against the app's boot-time session restore. The sign-in panel renders until init's
+ * stored-session restore finishes, so a visible button is not yet a decision: wait until the button has been hidden
+ * (signed in) or visible-and-enabled (signed out) for LOGIN_SETTLE_MS; click only when settled signed out, with a short
+ * bound, and if the button vanished under the click the app restored the session itself (observed, not retried). In
+ * every path the signed-in identity must then be exactly the profile's current npub via the extension method.
+ */
+export async function login(profile: Profile, timeout = 60_000) {
+  const deadline = Date.now() + timeout;
+  const left = () => Math.max(1, deadline - Date.now());
+  const button = $(profile, 'loginExtension').first();
+  const read = async () => (!(await button.isVisible()) ? 'signed-in' : (await button.isEnabled()) ? 'signed-out' : 'busy');
+  let state = await read();
+  let since = Date.now();
+  while (state === 'busy' || Date.now() - since < LOGIN_SETTLE_MS) {
+    if (Date.now() >= deadline) throw new Error(`sign-in state did not settle within ${timeout} ms (last: ${state})`);
+    await profile.page.waitForTimeout(100);
+    const next = await read();
+    if (next !== state) { state = next; since = Date.now(); }
+  }
+  if (state === 'signed-out') {
+    const clicked = await button.click({ timeout: Math.min(left(), 5_000) }).then(() => true, () => false);
+    if (!clicked && (await button.isVisible())) throw new Error('sign-in button stayed visible but could not be clicked');
+    await button.waitFor({ state: 'hidden', timeout: left() });
+  }
+  await expectSignedInAs(profile, profile.npub, left());
+}
+
+/** The app's persisted sign-in is the extension method for exactly `npub` (polled until the app has written it). */
+export async function expectSignedInAs(profile: Profile, npub: string, timeout = 10_000) {
+  const expected = (nip19.decode(npub).data as string).toLowerCase();
+  const deadline = Date.now() + timeout;
+  let seen: { method: string | null; pubkey: string | null } = { method: null, pubkey: null };
+  for (;;) {
+    seen = await profile.page.evaluate((k) => ({ method: localStorage.getItem(k.method), pubkey: localStorage.getItem(k.pubkey) }), AUTO_LOGIN_KEYS);
+    if (seen.method === 'extension' && seen.pubkey?.toLowerCase() === expected) return;
+    if (seen.pubkey && seen.pubkey.toLowerCase() !== expected) break;
+    if (Date.now() >= deadline) break;
+    await profile.page.waitForTimeout(100);
+  }
+  throw new Error(`signed in as ${seen.pubkey ? `${seen.method ?? 'unknown'}:${seen.pubkey.slice(0, 12)}…` : 'nobody'}, expected extension:${expected.slice(0, 12)}… (${npub.slice(0, 16)}…)`);
+}
+
+/**
+ * Invite landing for a signed-in identity without workspaces: the app reopens its opaque new-user onboarding over the
+ * join banner. Leave it only through normal controls, each at most once: onboarding's "Connect an existing workspace"
+ * escape (the app persists its own 'dismissed' choice; no paid/public setup), then the × of the Connect modal it opens.
+ * An overlay that reappears after its single close fails. Done when Accept invite passes Playwright's actionability
+ * checks (visible, enabled, receives the click: not covered) via a trial click, which performs no action.
+ */
+export async function revealInviteLanding(profile: Profile, timeout = 60_000) {
+  const deadline = Date.now() + timeout;
+  const left = () => Math.max(1, deadline - Date.now());
+  const onboarding = profile.page.locator(`${UI.newUserOnboarding.selector}:visible`);
+  const close = profile.page.locator(`${UI.connectClose.selector}:visible`);
+  const accept = $(profile, 'acceptInvite').first();
+  const done = { onboarding: false, connect: false };
+  for (;;) {
+    if (await onboarding.count()) {
+      if (done.onboarding) throw new Error('new-user onboarding reopened over the invite landing after its Connect-existing escape');
+      done.onboarding = true;
+      await profile.page.locator(`${UI.newUserOnboarding.selector}:visible ${UI.connectExisting.selector}`).first().click({ timeout: left() });
+      await onboarding.first().waitFor({ state: 'hidden', timeout: left() });
+      continue;
+    }
+    if (await close.count()) {
+      if (done.connect) throw new Error('Connect modal reopened over the invite landing after its close');
+      done.connect = true;
+      await close.first().click({ timeout: left() });
+      await close.first().waitFor({ state: 'hidden', timeout: left() });
+      continue;
+    }
+    if (await accept.click({ trial: true, timeout: Math.min(left(), 500) }).then(() => true, () => false)) return { ...done };
+    if (Date.now() >= deadline) throw new Error(`invite landing not actionable within ${timeout} ms (onboarding escaped: ${done.onboarding}, connect closed: ${done.connect})`);
+  }
 }
 
 export async function connect(profile: Profile, url: string) {
