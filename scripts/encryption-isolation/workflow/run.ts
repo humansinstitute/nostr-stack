@@ -26,8 +26,9 @@ import { ownedContainerId, scanServerSide } from './server-scan';
 import { $, STATUS_TEXT, Session, expandCollapsedTaskLanes, visibleProblems, completeWriteContextIfShown, completeNewDocContextIfNeeded, goDocs, goTasks, expectDocBody, expectTaskBody, createEncryptedWorkspace, rotateKey, sendThreadMention, sendThreadReply, startThread, verifiedCountBy, assertNoLocalPlaintext, backToWorkspace, editDocumentBody, editTaskDescription, expectRendered, expectDocRendered, expectOriginalMessage, openRecentConversation, visibleVerifiedRecord, expectStatus, invite, login, revealInviteLanding, trustInviteForConnect, openExactWorkspace, expectNewThreadComposerLocked, checkAccessAfterGrant, clickSyncControl, removeMember, openPanel, sendMessage, syncAndAwaitState, verifiedRecord, visible, waitUntil } from './ui';
 import { bootstrapIdentities, checkDurableIdentities, runSqlInRunPostgres } from './identities';
 import { towerQuery, apControl, apGet, apHasExecutable, apDailyLogs, apInspect, apSnapshot, emissionCounts, latestInstruction, threadDigestFromTower, windowAudits } from './ap';
-import { CONTROL_PATHS, heldSince, acceptInviteBody, activeSubscriptionProblems, nstackConnectBody, judgeEmissions, judgeThreadReadBinding, lockBody, parseInviteToken, restoreBody, tokenFromInviteLink, tokenMismatches } from './bot';
+import { BOT_QUESTION, BOT_QUESTION_MODE, CONTROL_PATHS, heldSince, acceptInviteBody, activeSubscriptionProblems, nstackConnectBody, judgeEmissions, judgeThreadReadBinding, lockBody, parseInviteToken, restoreBody, tokenFromInviteLink, tokenMismatches } from './bot';
 import { answerCarriesFact, assertQuestionExcludesFact } from './canaries';
+import { addMemberToReservedGroup, effectiveWriterPermissions, onlyChannelId, reservedGroupId, writerProblems, type ReservedWriterGroup, type WriterPermission } from './writers';
 import { TAMPER_VARIANTS, loseFirstAcceptedResponse, tamperPulls } from './inject';
 
 const HARNESS = resolve(import.meta.dir, '..');
@@ -182,6 +183,8 @@ async function milestone1(runId: string, flags: Map<string, string>) {
   };
   const shot = (profile: Profile, label: string) => safeScreenshot(profile.page, join(evidence, `${label}-${profile.name}.png`));
   let workspaceId = '';
+  const grantM1Writer = (owner: Profile, label: string, npub: string, group: ReservedWriterGroup, permissions: WriterPermission[]) =>
+    grantWriter({ config: run.config, state: loadRun(runId).state }, owner, { workspaceId, label, npub, group, permissions, evidence });
   // Captured from A's actual verified DOM in M1.2 and required by every later cross-client check.
   let messageId = '';
   let docId = '';
@@ -235,6 +238,9 @@ async function milestone1(runId: string, flags: Map<string, string>) {
       const link = await invite(A, B, B.npub, session.secretsInMemory);
       // Explicit trust decision before any Connect: the invite must name the run's Tower, this workspace and A.
       trustInviteForConnect(link, { workspaceId, inviterHex: ids.userA.pubkeyHex, trustedTowerOrigin: connectUrl ?? A.origin });
+      // Harness 35: B is an explicit Contributor (People) BEFORE any key grant, so the locked checks below are
+      // crypto-gated, not ACL-gated. Product defaults stay View; no key is confirmed here.
+      const writer = await grantM1Writer(A, 'B', B.npub, 'People', ['channel.write', 'task.update', 'doc.write']);
       await login(B);
       await visible(B, 'joinBanner');
       const landing = await revealInviteLanding(B);
@@ -245,7 +251,7 @@ async function milestone1(runId: string, flags: Map<string, string>) {
       await expectNewThreadComposerLocked(B);
       await assertNoLocalPlaintext(B, scanner, 'before-grant');
       await shot(B, 'm1-3-locked');
-      return `invite landing: onboarding escaped ${landing.onboarding}, connect closed ${landing.connect}; workspace ${workspaceId} opened through Connect; locked in the open New thread composer`;
+      return `${writer}; invite landing: onboarding escaped ${landing.onboarding}, connect closed ${landing.connect}; workspace ${workspaceId} opened through Connect; locked in the open New thread composer`;
     });
 
     await session.step('M1.4', async () => {
@@ -286,6 +292,9 @@ async function milestone1(runId: string, flags: Map<string, string>) {
       await login(C);
       const link = await invite(A, C, C.npub, session.secretsInMemory);
       trustInviteForConnect(link, { workspaceId, inviterHex: ids.userA.pubkeyHex, trustedTowerOrigin: connectUrl ?? A.origin });
+      // Harness 35: C is a Contributor too but NEVER receives a key grant, so a locked composer and no plaintext
+      // below can only come from the crypto gate (a View-only C would be locked by the ACL as well).
+      const writer = await grantM1Writer(A, 'C', C.npub, 'People', ['channel.write']);
       await login(C);
       await revealInviteLanding(C);
       await $(C, 'acceptInvite').click();
@@ -297,6 +306,7 @@ async function milestone1(runId: string, flags: Map<string, string>) {
       await C.page.waitForTimeout(2000);
       await assertNoLocalPlaintext(C, scanner, 'no-grant');
       await shot(C, 'm1-6-no-grant');
+      return `${writer}; no key grant; composer locked; no canary`;
     });
 
     await session.step('M1.7', async () => {
@@ -543,6 +553,27 @@ async function captureFailure(session: Session, profiles: readonly Profile[], ev
   for (const row of rows) if (row.visible.length) console.log(`[workflow] visible on ${row.profile} at ${id} failure: ${row.visible.join(' | ')}`);
 }
 
+/**
+ * Harness 35 writer fixture (synthetic identities only): owner A adds an existing member to a reserved
+ * Contribute group through the normal Groups UI, then a read-only oracle proves the effective permissions.
+ * Refuses if the member already held any of them (no hidden widening) or if any is missing afterwards.
+ */
+async function grantWriter(run: { config: RunConfig; state: RunResources }, owner: Profile, input: { workspaceId: string; label: string; npub: string; group: ReservedWriterGroup; permissions: WriterPermission[]; evidence: string }): Promise<string> {
+  const channelId = await onlyChannelId(run, input.workspaceId);
+  const query = { workspaceId: input.workspaceId, npub: input.npub, channelId, permissions: input.permissions };
+  const before = await effectiveWriterPermissions(run, query);
+  const preexisting = Object.entries(before.effective).filter(([, ok]) => ok).map(([p]) => p);
+  if (preexisting.length) throw new Error(`${input.label} already held ${preexisting.join(', ')} before the writer fixture`);
+  const groupId = await reservedGroupId(run, input.workspaceId, input.group);
+  const { status } = await addMemberToReservedGroup(owner, { workspaceId: input.workspaceId, groupId, groupName: input.group, memberNpub: input.npub });
+  const after = await effectiveWriterPermissions(run, query);
+  writeFileSync(join(input.evidence, `writer-${input.label}.json`), JSON.stringify({ group: input.group, groupPrefix: groupId.slice(0, 8), channelPrefix: channelId.slice(0, 8), postStatus: status, before, after }, null, 2) + '\n');
+  const problems = writerProblems(input.label, after, input.group);
+  if (problems.length) throw new Error(problems.join('; '));
+  await backToWorkspace(owner);
+  return `${input.label} ${input.group} via Groups UI (POST ${status}); effective ${input.permissions.join('+')}`;
+}
+
 /** The run Postgres clock (Tower row timestamps come from it, never from the host clock). */
 async function towerClock(run: { config: RunConfig; state: RunResources }): Promise<string> {
   const value = (await towerQuery(run, 'SELECT clock_timestamp()', {}))[0]?.[0];
@@ -561,7 +592,6 @@ async function encIsoJson(args: string[]): Promise<Record<string, unknown>> {
 const hexOf = (npub: string) => nip19.decode(npub).data as string;
 // After the first bot reply, keep watching this long so a duplicate reply would be seen (not a race wait).
 const DUPLICATE_WINDOW_MS = 20_000;
-const BOT_QUESTION = 'What is the code word I mentioned earlier in this thread? Reply with the code word.';
 const NEUTRAL_ROOT = 'Pilot thread';
 
 /** Shared setup for milestone 2: guard, gates, identities, canaries, evidence and the fixed bot facts. */
@@ -699,7 +729,9 @@ async function milestone2(runId: string, flags: Map<string, string>) {
       if (!(await $(A, 'shareHistory').isChecked())) throw new Error('share-history is not checked by default');
       await pending.locator(UI.confirmAccess.selector).click();
       await waitUntil(async () => (await apSnapshot(ref(), workspaceId)).pendingInvites.some((p) => p.bot_pubkey === botHex && p.state === 'installed'), 180_000, 'the bot to self-install its grant');
-      return `bot kind agent; subscription active; accept-invite ${String(accepted.json.state)}; grant installed by the AP poll`;
+      // 6. Harness 35: the bot's reply needs channel.write, so owner A makes it an explicit Agents Contributor.
+      const writer = await grantWriter(ref(), A, { workspaceId, label: 'bot', npub: bot, group: 'Agents', permissions: ['channel.write'], evidence });
+      return `bot kind agent; subscription active; accept-invite ${String(accepted.json.state)}; grant installed by the AP poll; ${writer}`;
     });
 
     await session.step('M2.2', async () => {
@@ -727,9 +759,9 @@ async function milestone2(runId: string, flags: Map<string, string>) {
         ...(answerCarriesFact(replyText, canaries.botFact) ? [] : ['bot reply does not carry the private fact']),
         ...((await verifiedCountBy(A, bot)) !== asked.botRowsBefore + 1 ? ['more than one bot reply'] : []),
       ];
-      evidenceRows.m22 = { instruction: asked.instruction.instruction_uuid, executionId: binding.executionId, sessionId: binding.sessionId, threadReads: binding.threadReads, expectedCount: asked.expected.count, emissions: { ...emissions, botRevisions: emissions.botRevisions.length }, actions: window.actions };
+      evidenceRows.m22 = { questionMode: BOT_QUESTION_MODE, instruction: asked.instruction.instruction_uuid, executionId: binding.executionId, sessionId: binding.sessionId, threadReads: binding.threadReads, expectedCount: asked.expected.count, emissions: { ...emissions, botRevisions: emissions.botRevisions.length }, actions: window.actions };
       if (findings.length) throw new Error(findings.join('; '));
-      return `execution ${binding.executionId}; ${binding.threadReads} thread_read; digest over ${asked.expected.count} signed M ids matched`;
+      return `${BOT_QUESTION_MODE}: execution ${binding.executionId}; ${binding.threadReads} thread_read; digest over ${asked.expected.count} signed M ids matched`;
     });
 
     await session.step('M2.3', async () => {
