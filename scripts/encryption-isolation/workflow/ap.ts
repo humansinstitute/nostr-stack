@@ -6,6 +6,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { RunConfig, RunResources } from '../lib';
 import { ownedContainerId } from './server-scan';
+import { AUTHOR_INSTRUCTIONS_SQL, AUTHOR_MESSAGE_REVISIONS_SQL, parseAuthorInstructions, parseAuthorRevisions, type AuthorInstruction, type AuthorRevision } from './f6a';
 import { AP_SNAPSHOT_SCRIPT, BOT_REPLY_REVISIONS_SQL, ROOT_THREAD_SQL, parseBotReplyRevisions, parseBrokerAudits, parseRootThread, parseToolAudits, recordsDigest, splitEmissionQueries, windowText, type ApSnapshot, type BotReplyRevision, type BrokerAudit, type EmissionCounts, type ToolAudit } from './bot';
 
 export type RunRef = { config: RunConfig; state: RunResources };
@@ -147,6 +148,16 @@ export async function threadOfRoot(run: RunRef, ws: string, rootRecordId: string
 /** Authoritative bot reply revisions in thread T since the Tower clock t0 (read-only; errors fail closed). */
 export async function botReplyRevisions(run: RunRef, binds: { ws: string; ch: string; th: string; bot_hex: string; t0: string }): Promise<BotReplyRevision[]> {
   return parseBotReplyRevisions(await towerQuery(run, BOT_REPLY_REVISIONS_SQL, binds));
+}
+
+/** Harness 56: every message revision by the author since t0 (read-only; malformed rows fail closed). */
+export async function authorMessageRevisions(run: RunRef, binds: { ws: string; author: string; t0: string }): Promise<AuthorRevision[]> {
+  return parseAuthorRevisions(await towerQuery(run, AUTHOR_MESSAGE_REVISIONS_SQL, binds));
+}
+
+/** Harness 56: every instruction by the author since t0 (read-only; malformed rows fail closed). */
+export async function authorInstructions(run: RunRef, binds: { ws: string; author: string; t0: string }): Promise<AuthorInstruction[]> {
+  return parseAuthorInstructions(await towerQuery(run, AUTHOR_INSTRUCTIONS_SQL, binds));
 }
 
 /** The harness author's newest instruction since t0 (the question), as admitted by Tower. */

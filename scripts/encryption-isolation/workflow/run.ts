@@ -25,7 +25,8 @@ import { SIGNER_KIND, dumpProfileLocal, keyMaterialFindings, openProfile, pageSu
 import { ownedContainerId, scanServerSide } from './server-scan';
 import { $, STATUS_TEXT, Session, openRecoveryBackup, openInboxConversation, returnAfterReload, openConversationByIdentity, expectRecordRendered, type ThreadIdentity, expandCollapsedTaskLanes, visibleProblems, completeWriteContextIfShown, completeNewDocContextIfNeeded, goDocs, goTasks, expectDocBody, expectTaskBody, createEncryptedWorkspace, rotateKey, sendThreadMention, sendThreadReply, startThread, assertNoLocalPlaintext, backToWorkspace, editDocumentBody, editTaskDescription, expectRendered, expectDocRendered, expectOriginalMessage, openRecentConversation, visibleVerifiedRecord, expectStatus, invite, login, revealInviteLanding, trustInviteForConnect, openExactWorkspace, expectNewThreadComposerLocked, checkAccessAfterGrant, confirmPendingAccess, clickSyncControl, removeMember, openPanel, sendMessage, syncAndAwaitState, verifiedRecord, visible, waitUntil, logout, passAccessGate, finishManualSync, openReturningMemberWorkspace } from './ui';
 import { bootstrapIdentities, checkDurableIdentities, runSqlInRunPostgres } from './identities';
-import { towerQuery, apControl, apGet, apHasExecutable, apDailyLogs, apInspect, apSnapshot, emissionCounts, latestInstruction, threadDigestFromTower, windowAudits, threadOfRoot, botReplyRevisions } from './ap';
+import { towerQuery, apControl, apGet, apHasExecutable, apDailyLogs, apInspect, apSnapshot, emissionCounts, latestInstruction, threadDigestFromTower, windowAudits, threadOfRoot, botReplyRevisions, authorMessageRevisions, authorInstructions } from './ap';
+import { askAgainClaimProblems, askAgainProblems, newApRows, nothingRanProblems, reconcileEvidenceProblems, withheldContentProblems, withheldNoticeProblems } from './f6a';
 import { BOT_QUESTION, BOT_QUESTION_MODE, CONTROL_PATHS, noBotReplyProblem, oneBotReplyProblem, type BotReplyRevision, heldSince, acceptInviteBody, activeSubscriptionProblems, nstackConnectBody, judgeEmissions, judgeThreadReadBinding, lockBody, parseInviteToken, restoreBody, tokenFromInviteLink, tokenMismatches } from './bot';
 import { answerCarriesFact, assertQuestionExcludesFact } from './canaries';
 import { judgeNotifications, notificationOracleRaw } from './notification-oracle';
@@ -33,6 +34,7 @@ import { addMemberToReservedGroup, effectiveWriterPermissions, onlyChannelId, re
 import { TAMPER_VARIANTS, loseFirstAcceptedResponse, tamperPulls } from './inject';
 import { directAllowlist, fetchAllowedDirect, upstreamErrorCode } from './direct-transport';
 import { classifySyncAck, observeSyncPages, recordSyncPagePath } from './sync-ack';
+import { TRANSCRIPT_ROW_REJECTION, judgeRouteRetention, readDomFingerprint, readRootFingerprint, readRootRowStates, routeRowOutcome, serverRootFingerprint, type DomFingerprint, type RootFingerprint } from './route-retention';
 
 const HARNESS = resolve(import.meta.dir, '..');
 const TOWER_ROOT = resolve(HARNESS, '../..');
@@ -542,15 +544,6 @@ async function scanOnly(runId: string) {
   else if (report.incompleteRequired.length) process.exitCode = 9;
 }
 
-/**
- * F.6a: the offline-composed instruction must exist in Tower with the exact stored stale status
- * ('instruction_stale', workspace-e1-store.ts). A missing row or any other status (e.g. admitted) fails.
- */
-export function staleAdmissionProblem(row: { status: string } | null): string | null {
-  if (!row) return 'no instruction row stored for the offline-composed question';
-  return row.status === 'instruction_stale' ? null : `instruction stored as ${row.status}, expected instruction_stale`;
-}
-
 /** A refused instruction must have NO claim at all (claimed, failed or completed alike), as in F.5. */
 export function anyClaimProblem(claims: readonly { instruction_uuid: string; state: string }[], instructionUuid: string): string | null {
   const claim = claims.find((c) => c.instruction_uuid === instructionUuid);
@@ -871,23 +864,74 @@ async function milestone2(runId: string, flags: Map<string, string>) {
       await $(A2, 'restoreText').fill(backup);
       await $(A2, 'restoreBackup').click();
       await expectStatus(A2, STATUS_TEXT.unlocked);
+      // Harness 56: Tower refuses an old-generation write (409 authority_changed) and never records it; web 2811 re-seals the
+      // content under the new key on its next retry, withholds the agent request locally, and only Ask again sends one.
+      const generationOf = (body: string) => Number(/"policy_generation"\s*:\s*(\d+)/.exec(body)?.[1] ?? NaN);
+      const epochOf = (body: string) => Number(/"active_epoch"\s*:\s*(\d+)/.exec(body)?.[1] ?? NaN);
+      await syncAndAwaitState(A2);
+      const stateBefore = A2.stateBodies.at(-1)!.body;
       await backToWorkspace(A);
       await reopenThread(A); // online, before the offline compose
+      if (!rootThread) throw new Error('thread T is not resolved');
       const t0 = await towerClock(ref());
+      const apBefore = await apSnapshot(ref(), workspaceId);
+      const gateBefore = await encIsoJson(['model-hold', runId, 'status']);
       await A.context.setOffline(true);
       await sendThreadMention(A, bot, BOT_QUESTION);
       await rotateKey(A2);
+      await syncAndAwaitState(A2);
+      const stateAfter = A2.stateBodies.at(-1)!.body;
+      const generationAfter = generationOf(stateAfter);
+      const epochAfter = epochOf(stateAfter);
+      if (!(generationAfter === generationOf(stateBefore) + 1)) throw new Error(`policy generation ${generationOf(stateBefore)} -> ${generationAfter} (expected +1)`);
+      if (!(epochAfter > epochOf(stateBefore))) throw new Error(`active epoch did not advance (${epochOf(stateBefore)} -> ${epochAfter})`);
+      const onlineAt = new Date().toISOString();
       await A.context.setOffline(false);
-      await A.page.locator(UI.staleInstruction.selector).last().waitFor({ state: 'visible', timeout: 180_000 });
-      const stale = await latestInstruction(ref(), workspaceId, aHex, t0);
-      const staleProblem = staleAdmissionProblem(stale);
-      if (staleProblem) throw new Error(staleProblem);
-      const snap = await apSnapshot(ref(), workspaceId);
-      const claimed = anyClaimProblem(snap.claims, stale!.instruction_uuid);
-      if (claimed) throw new Error(claimed);
-      await A.page.locator(UI.askAgain.selector).last().click();
-      await expectOneBotReply(A, t0, 'one bot reply to the explicit resend');
-      return `stale at admission (Tower status ${stale!.status}); one reply after Ask again`;
+      const binds = { ws: workspaceId, author: aHex, t0 };
+      // The re-seal happens on the client's next retry cycle (not inline): bound the wait to several cycles.
+      await waitUntil(async () => (await authorMessageRevisions(ref(), binds)).length > 0, 240_000, 'the offline question stored by Tower after reconnecting');
+      const notices = A.page.locator(UI.withheldInstruction.selector).filter({ visible: true });
+      await notices.first().waitFor({ state: 'visible', timeout: 120_000 }).catch(() => { /* judged below */ });
+      await A.page.waitForTimeout(DUPLICATE_WINDOW_MS);
+      const revisions = await authorMessageRevisions(ref(), binds);
+      const before = await authorInstructions(ref(), binds);
+      const noticeCount = await notices.count();
+      const row = noticeCount ? notices.first().locator('xpath=ancestor::*[@data-e1-state][1]') : null;
+      const rowRecordId = row ? await row.getAttribute('data-record-id') : null;
+      const rowAuthor = row ? await row.getAttribute('data-author-npub') : null;
+      const apHeld = await apSnapshot(ref(), workspaceId);
+      const gateHeld = await encIsoJson(['model-hold', runId, 'status']);
+      const findings = [
+        ...withheldContentProblems({ revisions, instructions: before, thread: rootThread, generationAfter, epochAfter }),
+        ...withheldNoticeProblems({
+          visibleNotices: noticeCount, rowRecordId, rowAuthorIsAuthor: rowAuthor === A.npub,
+          visibleStaleNotices: await A.page.locator(UI.staleInstruction.selector).filter({ visible: true }).count(),
+          storedRecordId: revisions[0]?.record_id ?? null,
+        }),
+        ...reconcileEvidenceProblems(A.requests, A.responses, { onlineAt, generationAfter, threadId: rootThread.threadId }),
+        ...nothingRanProblems(newApRows(apBefore, apHeld), { before: Number(gateBefore.connections), after: Number(gateHeld.connections) }),
+      ];
+      const earlyReply = noBotReplyProblem(await botReplies(t0), 'the bot replied before Ask again');
+      if (earlyReply) findings.push(earlyReply);
+      evidenceRows.f6a = { t0, generationAfter, epochAfter, revisions: revisions.map((r) => ({ record_id: r.record_id, policy_generation: r.policy_generation, epoch: r.epoch })), instructionsBeforeAskAgain: before.length, withheldNotices: noticeCount };
+      if (findings.length) throw new Error(findings.join('; '));
+      const stored = revisions[0]!;
+      // One normal click on Ask again inside the row of exactly the stored question.
+      const askAgain = A.page.locator(`[data-e1-state="verified"][data-author-npub="${A.npub}"][data-record-id="${stored.record_id}"]`).filter({ visible: true }).locator(UI.withheldAskAgain.selector).filter({ visible: true });
+      if ((await askAgain.count()) !== 1) throw new Error(`expected one visible Ask again control on the stored question, found ${await askAgain.count()}`);
+      await askAgain.click();
+      await waitUntil(async () => (await authorInstructions(ref(), binds)).length > 0, 120_000, 'the Ask again instruction admitted by Tower');
+      await expectOneBotReply(A, t0, 'one bot reply to Ask again');
+      await syncAndAwaitState(A2);
+      const currentGeneration = generationOf(A2.stateBodies.at(-1)!.body);
+      const after = await authorInstructions(ref(), binds);
+      const asked = askAgainProblems({ instructions: after, revision: stored, currentGeneration });
+      if (asked.length) throw new Error(asked.join('; '));
+      const instruction = after[0]!;
+      const claimed = askAgainClaimProblems(newApRows(apBefore, await apSnapshot(ref(), workspaceId)), instruction.instruction_uuid);
+      evidenceRows.f6a = { ...(evidenceRows.f6a as object), instruction: instruction.instruction_uuid, instructionsAfterAskAgain: after.length };
+      if (claimed.length) throw new Error(claimed.join('; '));
+      return `re-sealed at generation ${generationAfter}/epoch ${epochAfter} with 0 instructions; withheld notice; Ask again -> instruction ${instruction.instruction_uuid} (deferred initial) -> one reply, claim completed`;
     });
 
     await session.step('F.4', async () => {
@@ -1083,6 +1127,12 @@ async function failures(runId: string, flags: Map<string, string>) {
       // H57: record-sync pages observed in memory (cursor/revision only for matching; never logged) so the routine ack can be classified.
       const tamperedPath = /\/channels\/[^/]+\/messages$/;
       const sync = observeSyncPages(B.context, workspaceId, messageId, (u) => tamperedPath.test(new URL(u).pathname));
+      // H58: the server's authentic original, read-only and hashed (route oracle reference).
+      const serverE1 = (await towerQuery(ref(), "SELECT channel_id, workspace_id, metadata->'e1'->>'container_b64url', metadata->'e1'->'m_event'->>'id', metadata->'e1'->'m_event'->>'pubkey', metadata->'e1'->>'revision_write_uuid' FROM flightdeck_pg_messages WHERE workspace_id = :'ws'::uuid AND id = :'m'::uuid", { ws: workspaceId, m: messageId }))[0];
+      const serverFp = serverRootFingerprint(serverE1 ? { channelId: serverE1[0] ?? '', workspaceId: serverE1[1] ?? '', container: serverE1[2] ?? '', mEventId: serverE1[3] ?? '', pubkey: serverE1[4] ?? '', revision: serverE1[5] ?? '' } : null,
+        { channelId: identity.channelId, workspaceId, authorHex: ids.userA.pubkeyHex });
+      const fpInput = { workspaceId, rootRecordId: messageId, channelId: identity.channelId, authorHex: ids.userA.pubkeyHex, authorNpub: A.npub };
+      const rejectionVisible = async () => (await B.page.getByText(TRANSCRIPT_ROW_REJECTION, { exact: true }).filter({ visible: true }).count()) > 0;
       const forbiddenIds = new Set([workspaceId, identity.channelId, identity.threadId, messageId].map((v) => v.toLowerCase()));
       const recordSyncClients = (requests: readonly { method: string; url: string }[]) => {
         const out = new Set<string>();
@@ -1101,6 +1151,24 @@ async function failures(runId: string, flags: Map<string, string>) {
         await B.page.reload({ waitUntil: 'domcontentloaded' });
         returns.push(await returnAfterReload(B, workspaceId));
         step.stage = 'returned';
+        // H58 route: capture the authenticated pre-fault cache + render from a clean identity open (outside the strict window, before the fault).
+        let routePre: { fp: RootFingerprint; dom: DomFingerprint; rejectionBefore: boolean } | null = null;
+        if (variant === 'route') {
+          await openConversationByIdentity(B, identity);
+          await expectRecordRendered(B, messageId, canaries.message, A.npub, 60_000);
+          routePre = { fp: await readRootFingerprint(B.page, fpInput), dom: await readDomFingerprint(B.page, messageId), rejectionBefore: await rejectionVisible() };
+          step.routePre = { cacheMatchesServer: routePre.fp.containerSha === serverFp.containerSha && routePre.fp.revisionSha === serverFp.revisionSha, verifiedRows: routePre.dom.verifiedRows, rejectionBefore: routePre.rejectionBefore };
+          step.stage = 'route-pre-captured';
+        }
+        // The fresh rejection is the one observed after THIS fault (recorded once); the later re-check still requires identical cache + render.
+        let rejectionSeenAfterFault = false;
+        const retainedAuthentic = async () => {
+          rejectionSeenAfterFault = rejectionSeenAfterFault || await rejectionVisible();
+          const verdict = judgeRouteRetention({ server: serverFp, pre: routePre!.fp, post: await readRootFingerprint(B.page, fpInput), domPre: routePre!.dom,
+            domPost: await readDomFingerprint(B.page, messageId), rejectionBefore: routePre!.rejectionBefore, rejectionAfter: rejectionSeenAfterFault });
+          step.routeRetention = verdict;
+          return verdict;
+        };
         const seen: string[] = [];
         const upstreamFailures: string[] = [];
         const stop = await tamperPulls(B.context, /\/api\/v4\/flightdeck-pg\/workspaces\/[^/]+\/channels\/[^/]+\/messages/, variant, extra.userC.pubkeyHex, seen, towerOnly, upstreamFailures);
@@ -1127,10 +1195,28 @@ async function failures(runId: string, flags: Map<string, string>) {
           if (seen[0] !== messageId) throw new Error(`the tampered pulled row is not the original message (${variant})`);
           step.stage = 'pulled';
           const tampered = B.page.locator(`[data-record-id="${messageId}"]`);
-          await waitUntil(async () => (await tampered.count()) === 0 || (await tampered.first().getAttribute('data-e1-state')) !== 'verified', 30_000, `tampered row not verified (${variant})`)
-            .catch(() => { throw new Error(`tampered row rendered as verified (${variant})`); });
-          if (await verifiedRecord(B, canaries.message).count()) throw new Error(`tampered message canary rendered as verified (${variant})`);
-          results[variant] = (await tampered.count()) ? String(await tampered.first().getAttribute('data-e1-state')) : 'not rendered';
+          const notVerified = async () => (await tampered.count()) === 0 || (await tampered.first().getAttribute('data-e1-state')) !== 'verified';
+          let retained = false;
+          if (variant === 'route') {
+            // Either the original outcome (row not verified) or a fresh DTO rejection with the authenticated copy retained (proved exactly below).
+            // rev2: "not verified" must be POSITIVE (a visible root row unverifiable/verify_failed), never zero rows / not rendered.
+            const outcome = async () => routeRowOutcome(await readRootRowStates(B.page, messageId));
+            await waitUntil(async () => (await outcome()) === 'rejected-shown' || (await rejectionVisible()), 30_000, `tampered row positively unverifiable or rejected (${variant})`)
+              .catch(() => { throw new Error(`tampered row rendered as verified (${variant}): no positive unverifiable row and no fresh validation rejection`); });
+            const shown = await outcome();
+            step.routeOutcome = shown;
+            if (shown === 'verified') {
+              const verdict = await retainedAuthentic();
+              if (!verdict.ok) throw new Error(`tampered row rendered as verified (${variant}): ${verdict.reason}`);
+              retained = true;
+            } else if (shown === 'none') {
+              throw new Error(`tampered route row neither positively unverifiable nor a proved retained authentic copy (${variant}: zero/hidden/other-state rows)`);
+            }
+          } else {
+            await waitUntil(notVerified, 30_000, `tampered row not verified (${variant})`).catch(() => { throw new Error(`tampered row rendered as verified (${variant})`); });
+          }
+          if (!retained && await verifiedRecord(B, canaries.message).count()) throw new Error(`tampered message canary rendered as verified (${variant})`);
+          results[variant] = retained ? 'retained-authentic-copy' : (await tampered.count()) ? String(await tampered.first().getAttribute('data-e1-state')) : 'not rendered';
           Object.assign(step, { stage: 'observing', renderState: results[variant] });
           const until = Date.now() + DUPLICATE_WINDOW_MS;
           while (Date.now() < until && (await unexpected()).length === 0) await B.page.waitForTimeout(500);
@@ -1139,7 +1225,10 @@ async function failures(runId: string, flags: Map<string, string>) {
           step.windowSyncGets = sync.pages.filter((p) => p.at >= windowStartAt).map((p) => ({ status: p.status, itemCount: p.itemCount, originalRecordDelivered: p.originalRecordDelivered }));
           const failed = judged.filter((j) => !j.excluded);
           if (failed.length) throw new Error(`B wrote after a tampered pull (${variant}): ${failed.map((j) => `${j.q.method} ${new URL(j.q.url).pathname} [${j.reason}]`).slice(0, 3).join(', ')}`);
-          if (await tampered.count() && (await tampered.first().getAttribute('data-e1-state')) === 'verified') {
+          if (retained) {
+            const verdict = await retainedAuthentic();
+            if (!verdict.ok) throw new Error(`tampered row rendered as verified (${variant}) during the observation window: ${verdict.reason}`);
+          } else if (await tampered.count() && (await tampered.first().getAttribute('data-e1-state')) === 'verified') {
             // Fail closed either way; say honestly whether an untampered record-sync page delivered the original record inside the window.
             const ingress = sync.pages.some((p) => p.at >= windowStartAt && p.status === 200 && !p.tampered && p.originalRecordDelivered);
             throw new Error(ingress

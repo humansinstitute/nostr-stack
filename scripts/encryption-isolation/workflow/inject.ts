@@ -2,6 +2,7 @@
 // as UI actions). Applied with Playwright context.route on the client's own traffic only.
 import type { BrowserContext, Route } from 'playwright';
 import { fetchAllowedDirect, upstreamErrorCode, type DirectResponse } from './direct-transport';
+import { alterUuidFirstHex } from './route-retention';
 
 export const TAMPER_VARIANTS = ['ciphertext', 'author', 'route', 'metadata'] as const;
 export type TamperVariant = typeof TAMPER_VARIANTS[number];
@@ -35,7 +36,8 @@ export function tamperFirstE1Row(body: unknown, variant: TamperVariant, otherAut
       const e1 = row.metadata.e1;
       if (variant === 'ciphertext' && typeof e1.container_b64url === 'string') e1.container_b64url = flip(e1.container_b64url);
       else if (variant === 'author' && e1.m_event && typeof e1.m_event === 'object') e1.m_event.pubkey = otherAuthorHex;
-      else if (variant === 'route') { if (typeof row.channel_id === 'string') row.channel_id = flip(row.channel_id); if (typeof row.workspace_id === 'string') row.workspace_id = flip(row.workspace_id); }
+      // H58: a VALID UUID differing only in its first hex digit (flip() hit the hyphen at index 18 and produced a malformed id).
+      else if (variant === 'route') { if (typeof row.channel_id === 'string') row.channel_id = alterUuidFirstHex(row.channel_id); if (typeof row.workspace_id === 'string') row.workspace_id = alterUuidFirstHex(row.workspace_id); }
       else if (variant === 'metadata') delete row.metadata.e1;
       else recordId = null; // nothing to tamper for this shape
       return row;
