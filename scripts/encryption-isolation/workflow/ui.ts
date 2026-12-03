@@ -378,6 +378,8 @@ export async function passAccessGate(profile: Profile, appearTimeout = 0, worksp
 
 export async function openPanel(profile: Profile) {
   await passAccessGate(profile);
+  // An open thread view (e.g. after a thread mention) covers the shell and the avatar menu: leave it normally first.
+  await closeOpenThread(profile);
   if (!(await $(profile, 'accessCard').isVisible())) {
     if (!(await $(profile, 'settingsTabEncryption').isVisible())) await openManageWorkspace(profile);
     await $(profile, 'settingsTabEncryption').click();

@@ -626,6 +626,7 @@ async function milestone2(runId: string, flags: Map<string, string>) {
   }
   const scanner = new CanaryScanner(canaries);
   const session = new Session(canaries, r.selectors.missing);
+  session.haltOnFailure = true; // M2: stop at the first failure so a failed F step cannot leave an unsettled instruction for the next one (M2.privacy is still recorded below)
   const evidence = join(run.evidence, `workflow-m2-${stamp()}`);
   mkdirSync(evidence, { recursive: true });
   const ids = run.secrets.identities;
