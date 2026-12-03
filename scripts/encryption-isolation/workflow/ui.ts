@@ -329,6 +329,27 @@ async function clickAvatarEntry(profile: Profile, key: UiKey) {
   await profile.page.locator(`${UI[key].selector}:visible`).first().click();
 }
 
+/**
+ * Log out through the avatar menu, its only normal control (M1-28: the hidden menu entry was clicked directly and timed out). Leaves an open
+ * thread first, then waits for the app's signed-out state, not the click alone: the sign-in button visible and enabled AND the persisted
+ * auto-login cleared. Bounded, no retry. An opaque workspace access gate covering the avatar is not handled here (pass it first, normally).
+ */
+export async function logout(profile: Profile, timeout = 30_000) {
+  await closeOpenThread(profile);
+  await clickAvatarEntry(profile, 'logout');
+  const button = $(profile, 'loginExtension').first();
+  let last = { button: 'hidden', persisted: true };
+  for (const deadline = Date.now() + timeout; Date.now() < deadline;) {
+    const shown = await button.isVisible().catch(() => false);
+    const enabled = shown && await button.isEnabled().catch(() => false);
+    const persisted = await profile.page.evaluate((k) => localStorage.getItem(k.method) !== null || localStorage.getItem(k.pubkey) !== null, AUTO_LOGIN_KEYS).catch(() => true);
+    last = { button: !shown ? 'hidden' : enabled ? 'enabled' : 'disabled', persisted };
+    if (enabled && !persisted) return;
+    await profile.page.waitForTimeout(100);
+  }
+  throw new Error(`logout did not reach the signed-out state within ${timeout} ms: ${JSON.stringify(last)}`);
+}
+
 /** Manage Workspace through whichever normal opener is visible (sidebar option or avatar menu). */
 export async function openManageWorkspace(profile: Profile) {
   await clickAvatarEntry(profile, 'manageWorkspace');

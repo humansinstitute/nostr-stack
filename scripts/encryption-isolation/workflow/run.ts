@@ -23,7 +23,7 @@ import { STEPS, UI, blockedSteps, checkSelectors, forcedRollProblems, postRevoca
 import { fingerprintDrift, guardRun, latestEgressProbeProblem, loadedSourceProblem, milestoneGateProblems, newestSourceMtime, observeFingerprint, parseGateManifest, type Component, type Fingerprint, type GateManifest, type Milestone } from './gates';
 import { SIGNER_KIND, dumpProfileLocal, keyMaterialFindings, openProfile, pageSurface, safeScreenshot, scanProfileRequests, writeProfileEvidence, type Profile } from './browser';
 import { ownedContainerId, scanServerSide } from './server-scan';
-import { $, STATUS_TEXT, Session, expandCollapsedTaskLanes, visibleProblems, completeWriteContextIfShown, completeNewDocContextIfNeeded, goDocs, goTasks, expectDocBody, expectTaskBody, createEncryptedWorkspace, rotateKey, sendThreadMention, sendThreadReply, startThread, verifiedCountBy, assertNoLocalPlaintext, backToWorkspace, editDocumentBody, editTaskDescription, expectRendered, expectDocRendered, expectOriginalMessage, openRecentConversation, visibleVerifiedRecord, expectStatus, invite, login, revealInviteLanding, trustInviteForConnect, openExactWorkspace, expectNewThreadComposerLocked, checkAccessAfterGrant, confirmPendingAccess, clickSyncControl, removeMember, openPanel, sendMessage, syncAndAwaitState, verifiedRecord, visible, waitUntil } from './ui';
+import { $, STATUS_TEXT, Session, expandCollapsedTaskLanes, visibleProblems, completeWriteContextIfShown, completeNewDocContextIfNeeded, goDocs, goTasks, expectDocBody, expectTaskBody, createEncryptedWorkspace, rotateKey, sendThreadMention, sendThreadReply, startThread, verifiedCountBy, assertNoLocalPlaintext, backToWorkspace, editDocumentBody, editTaskDescription, expectRendered, expectDocRendered, expectOriginalMessage, openRecentConversation, visibleVerifiedRecord, expectStatus, invite, login, revealInviteLanding, trustInviteForConnect, openExactWorkspace, expectNewThreadComposerLocked, checkAccessAfterGrant, confirmPendingAccess, clickSyncControl, removeMember, openPanel, sendMessage, syncAndAwaitState, verifiedRecord, visible, waitUntil, logout, passAccessGate } from './ui';
 import { bootstrapIdentities, checkDurableIdentities, runSqlInRunPostgres } from './identities';
 import { towerQuery, apControl, apGet, apHasExecutable, apDailyLogs, apInspect, apSnapshot, emissionCounts, latestInstruction, threadDigestFromTower, windowAudits } from './ap';
 import { BOT_QUESTION, BOT_QUESTION_MODE, CONTROL_PATHS, heldSince, acceptInviteBody, activeSubscriptionProblems, nstackConnectBody, judgeEmissions, judgeThreadReadBinding, lockBody, parseInviteToken, restoreBody, tokenFromInviteLink, tokenMismatches } from './bot';
@@ -316,14 +316,19 @@ async function milestone1(runId: string, flags: Map<string, string>) {
       await $(B, 'lock').click();
       await expectStatus(B, STATUS_TEXT.locked);
       await assertNoLocalPlaintext(B, scanner, 'locked');
-      await $(B, 'logout').first().click();
+      await logout(B);
       B.switchIdentity(extra.userC);
       await login(B);
       await assertNoLocalPlaintext(B, scanner, 'account-switched');
-      await $(B, 'logout').first().click();
+      // Harness 40: C (member without a key grant, M1.6) can land on the opaque workspace access gate, which covers the avatar menu (the only
+      // Log out). Leave it through its normal exact-workspace Continue (only when shown; C loads metadata/ciphertext only), then re-check.
+      await passAccessGate(B, 15_000, workspaceId);
+      await assertNoLocalPlaintext(B, scanner, 'account-switched-loaded');
+      await logout(B);
       B.switchIdentity(ids.userB);
       await login(B);
-      await openPanel(B);
+      // Exact workspace before the panel/unlock, so a multi-workspace gate never chooses another workspace.
+      await openExactWorkspace(B, connectUrl ?? B.origin, workspaceId);
       await $(B, 'unlock').click();
       await expectStatus(B, STATUS_TEXT.unlocked);
       await expectOriginalMessage(B, messageId, canaries.message, A.npub);
