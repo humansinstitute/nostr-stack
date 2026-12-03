@@ -22,6 +22,13 @@ const fixture = (o: Fixture = {}) => `<!doctype html><body>
     const state = { section: o.section || 'deck', selected: o.selected ?? null, detail: Boolean(o.detailOpen), body: '${BODY}', laneOpen: false, editing: false };
     const $ = (s) => document.querySelector(s);
     let restoreTimer = null;
+    // Read-only task editor model (Alpine store 'chat') for the harness 41 readiness/registration guards.
+    window.Alpine = { store: () => ({
+      get editingTask() { return state.detail ? { record_id: '${TASK}', description: state.draft ?? state.body } : null; },
+      get taskRichDescriptionRecordId() { return state.editing ? '${TASK}' : ''; }, get taskRichDescriptionLoadState() { return state.editing ? 'ready' : 'idle'; },
+      taskDescriptionEntryPending: false, get taskDescriptionEditing() { return state.editing; }, isTaskDetailEditing() { return state.editing; },
+      get taskDraftDirty() { return state.draft != null; },
+    }) };
     const render = () => {
       const m = $('#main'); m.innerHTML = '';
       if (state.section === 'docs') { m.innerHTML = '<button type="button" data-testid="new-doc-button">New document</button>'; return; }
@@ -29,13 +36,14 @@ const fixture = (o: Fixture = {}) => `<!doctype html><body>
       if (state.detail) {
         m.innerHTML = '<div class="task-detail-panel"><button type="button" class="task-back-btn" aria-label="Back">Back</button>'
           + '<div class="task-description-section">' + state.body + '</div>'
-          + (state.editing ? '<div data-testid="task-description-input"><div class="ProseMirror" contenteditable="true"></div></div><button type="button" data-testid="task-save">Save</button>'
+          + (state.editing ? '<div data-testid="task-description-input"><div class="ProseMirror" contenteditable="true"></div></div>' + (state.draft != null ? '<button type="button" data-testid="task-save">Save</button>' : '')
                            : '<button type="button" data-testid="task-description-edit">Edit description</button>') + '</div>';
         // Back = returnFromTaskDetail: closes the detail (selection cleared) and returns to the detail's ORIGIN route, which
         // may be the Deck rather than the Tasks board (driver probe TASK-RESTORE-PROBE.md).
-        $('.task-back-btn').onclick = () => { log.push('back'); if (o.backWorks === false) return; state.selected = null; state.detail = false; state.editing = false; if (o.backTo === 'deck') state.section = 'deck'; render(); };
+        $('.task-back-btn').onclick = () => { log.push('back'); if (o.backWorks === false) return; state.selected = null; state.detail = false; state.editing = false; state.draft = null; if (o.backTo === 'deck') state.section = 'deck'; render(); };
         const edit = $('[data-testid=task-description-edit]'); if (edit) edit.onclick = () => { state.editing = true; render(); };
-        const save = $('[data-testid=task-save]'); if (save) save.onclick = () => { log.push('save'); state.body = $('.ProseMirror').textContent; state.editing = false; render(); };
+        const pm = $('.ProseMirror'); if (pm) pm.oninput = () => { const had = state.draft != null; state.draft = pm.textContent; if (!had) { const b = document.createElement('button'); b.type = 'button'; b.dataset.testid = 'task-save'; b.textContent = 'Save'; b.onclick = save; pm.parentElement.after(b); } };
+        const save = () => { log.push('save'); state.body = state.draft; state.draft = null; state.editing = false; render(); };
         return;
       }
       // Board (only while no detail is shown); Backlog collapsed on every board render.
