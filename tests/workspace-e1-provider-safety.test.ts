@@ -519,9 +519,10 @@ describe('F9: focused hardening', () => {
     const evilTags = { pubkey: w.alice.pk, kind: 9340, created_at: 1_796_500_000, content: '', id: 'a'.repeat(64), sig: 'b'.repeat(128), tags: [new Proxy([], { get() { throw new Error('tag'); } })] };
     await rejects(signE1EventWith(throwing(evilTags), 'nstack-epoch-v1', body, 1_796_500_000), INVALID);
 
-    // Duplicate recipients wrap once; outsider or non-member issuers and non-holder inviters are refused.
+    // Duplicate recipients wrap once (plus exactly one self-device grant to the issuer, last); outsider or non-member
+    // issuers and non-holder inviters are refused.
     const dup = await w.aliceRing.prepareEpochRotation({ workspace_uuid: w.wsId, issuerIdentity: w.alice.provider, recipientPubkeys: [w.bob.pk, w.bob.pk, w.alice.pk], currentMemberPubkeys: [w.alice.pk, w.bob.pk] });
-    expect(dup.grantEvents.length).toBe(1);
+    expect(dup.grantEvents.map((g) => JSON.parse(g.content)[3])).toEqual([w.bob.pk, w.alice.pk]);
     w.aliceRing.discardPreparedPolicyChange({ workspace_uuid: w.wsId, candidate_id: dup.candidate_id });
     const outsider = provider();
     await rejects(w.aliceRing.prepareEpochRotation({ workspace_uuid: w.wsId, issuerIdentity: outsider.provider, recipientPubkeys: [], currentMemberPubkeys: [outsider.pk] }), UNVERIFIED);

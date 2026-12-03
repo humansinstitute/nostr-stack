@@ -343,7 +343,8 @@ describe('ENC-02 keyring with external providers, prepared changes and protected
     expect(JSON.stringify(aliceRing.getWorkspaceStatus(wsId))).toBe(before);
     expect(aliceRing.getPreparedPolicyChange(wsId)).toBeNull();
     const ok = await aliceRing.prepareEpochRotation({ workspace_uuid: wsId, issuerIdentity: alice.provider, recipientPubkeys: [bob.pk], currentMemberPubkeys: [alice.pk, bob.pk] });
-    expect(ok.grantEvents.map((g) => g.tags.length)).toEqual([1]);
+    // bob's grant plus the issuer's own self-device grant, each with exactly one tag.
+    expect(ok.grantEvents.map((g) => g.tags.length)).toEqual([1, 1]);
   });
 
   test('every async provider failure leaves committed state, pins and challenges unchanged', async () => {

@@ -769,7 +769,9 @@ export class E1WorkspaceKeyring {
       throw new E1Error(E1_ERROR_CODES.RECIPIENT_UNVERIFIED, 'epoch_roll issuer must be a verified holder and a current member', 409);
     }
     const eligible = new Set([...ws.trusted_holders].filter((pk) => currentMembers.has(pk)));
-    const recipientPubkeys = [...new Set(input.recipientPubkeys)].filter((pk) => pk !== issuerPubkey);
+    // Every roll also grants the new key to the issuer's own identity (exactly once, last), so the issuer's other
+    // devices of that identity can install it; the issuer is already checked as a verified holder and current member.
+    const recipientPubkeys = [...new Set([...input.recipientPubkeys.filter((pk) => pk !== issuerPubkey), issuerPubkey])];
     for (const recipientPubkey of recipientPubkeys) {
       if (!ws.trusted_holders.has(recipientPubkey)) {
         throw new E1Error(
