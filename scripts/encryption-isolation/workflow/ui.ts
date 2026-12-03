@@ -1213,6 +1213,30 @@ export async function createEncryptedWorkspace(profile: Profile, connectUrl: str
   return workspaceId;
 }
 
+/**
+ * Harness 51: a signed-in member's return after a page reload, through the normal UI only. Sign-in settles (login); the exact workspace's access gate
+ * is passed if it appears (bounded appear window); the Encryption card must show that workspace UUID; the custody status must settle to Locked or
+ * Key held; Locked -> normal Unlock, Key held, and the Unlock's required manual full sync completes cleanly and is closed (H45). Any other state fails.
+ */
+export async function returnAfterReload(profile: Profile, workspaceId: string, timeout = 60_000) {
+  if (!UUID_RE.test(workspaceId)) throw new Error('returnAfterReload needs the workspace UUID');
+  await login(profile);
+  await passAccessGate(profile, 10_000, workspaceId);
+  await openPanel(profile);
+  const shown = await $(profile, 'accessCard').getAttribute('data-workspace-id');
+  if (shown !== workspaceId) throw new Error(`after reload: encryption card shows workspace ${shown ?? 'none'}, expected ${workspaceId}`);
+  const statusText = async () => ((await $(profile, 'status').first().textContent().catch(() => '')) ?? '').trim();
+  let status = '';
+  await waitUntil(async () => { status = await statusText(); return status === STATUS_TEXT.locked || status === STATUS_TEXT.unlocked; }, timeout, 'the custody status after reload')
+    .catch(() => { throw new Error(`after reload: custody status "${status || 'none'}" is neither Locked nor Key held`); });
+  if (status === STATUS_TEXT.locked) {
+    await $(profile, 'unlock').click();
+    await expectStatus(profile, STATUS_TEXT.unlocked, timeout);
+    await finishManualSync(profile, { required: true });
+  }
+  return status === STATUS_TEXT.locked ? 'unlocked' : 'key-held';
+}
+
 /** Starts a thread with a root message and opens it (replies then go to the thread composer). */
 export async function startThread(profile: Profile, rootText: string) {
   await sendMessage(profile, rootText);
