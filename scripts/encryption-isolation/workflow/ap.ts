@@ -104,12 +104,15 @@ export async function apHasExecutable(run: RunRef, check: string): Promise<boole
 
 // ---------- Tower Postgres (read-only) ----------
 const BIND = /^[A-Za-z0-9:._+\- -]{1,80}$/;
+const BIND_NAME = /^[a-z_][a-z0-9_]{0,31}$/;
 
 /** One read-only query in the run Postgres with psql -v binds (public values only). Rows are '|' separated. */
 export async function towerQuery(run: RunRef, sql: string, binds: Record<string, string>): Promise<string[][]> {
+  // Checked before anything is executed. Names: a lowercase psql variable identifier (letter or _, then letters, digits
+  // or _; at most 32), e.g. t0, ws, bot_hex. Values: the public BIND alphabet above (unchanged).
+  for (const [key, value] of Object.entries(binds)) if (!BIND_NAME.test(key) || !BIND.test(value)) throw new Error(`unsafe bind ${key}`);
   const pg = await ownedContainerId(run.config.runId, run.state, run.config.names.postgres);
   if (!pg) throw new Error('run postgres container not found or not owned');
-  for (const [key, value] of Object.entries(binds)) if (!/^[a-z_]+$/.test(key) || !BIND.test(value)) throw new Error(`unsafe bind ${key}`);
   const args = Object.entries(binds).flatMap(([key, value]) => ['-v', `${key}=${value}`]);
   const db = run.config.names.database;
   const result = await exec(['docker', 'exec', '-i', pg, 'psql', '-U', db, '-d', db, '-q', '-At', '-F', '|', '-v', 'ON_ERROR_STOP=1', ...args],
