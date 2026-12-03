@@ -210,6 +210,27 @@ export async function openConnectFromShell(profile: Profile, timeout = 30_000) {
  * through normal Connect (reopened from the shell when closed), the signed-in identity checked on the workspace step,
  * then the single row with the exact UUID; finally the encryption card must name that UUID. Never the visual first row.
  */
+/**
+ * Harness 46: a RETURNING member (signed out, signed in again on this device; no workspace selected) reaches a workspace only through the workspace
+ * access gate: after sign-in the app lists the member's Tower workspaces (loadRemoteWorkspaces) and, with no selection, opens the gate
+ * (prepareWorkspaceAccessGate sets showWorkspaceAccessGate and hides Connect; web be922b7 shell-state.js ~1425–1450, workspace-manager.js ~2195–2427).
+ * A Connect surface may show briefly before that list returns, so this helper never takes a Connect fallback: it waits (bounded) for the visible
+ * gate, picks the EXACT workspace row + normal Continue (passAccessGate), then opens the Encryption card and requires its data-workspace-id to equal
+ * the expected UUID. No gate within the bound, a gate error, or another workspace in the card fails. No sleep-then-trust, force or retry.
+ */
+export async function openReturningMemberWorkspace(profile: Profile, workspaceId: string, timeout = 30_000) {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(workspaceId)) throw new Error('openReturningMemberWorkspace needs the workspace UUID');
+  const gate = profile.page.locator(`${UI.accessGate.selector}:visible`).first();
+  await gate.waitFor({ state: 'visible', timeout }).catch(async () => {
+    const connect = await firstVisible($(profile, 'connectUrl').or($(profile, 'connectExisting')).or($(profile, 'connectByoSummary'))).isVisible().catch(() => false);
+    throw new Error(`returning member: no workspace access gate within ${timeout} ms (Connect visible: ${connect})`);
+  });
+  await passAccessGate(profile, 0, workspaceId);
+  await openPanel(profile);
+  const shown = await $(profile, 'accessCard').getAttribute('data-workspace-id');
+  if (shown !== workspaceId) throw new Error(`encryption card shows workspace ${shown ?? 'none'}, expected ${workspaceId}`);
+}
+
 export async function openExactWorkspace(profile: Profile, connectUrl: string, workspaceId: string) {
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(workspaceId)) throw new Error('openExactWorkspace needs the workspace UUID');
   await firstVisible(profile.page.locator(UI.accessGate.selector).or($(profile, 'connectUrl')).or($(profile, 'connectExisting')).or($(profile, 'connectByoSummary')))
