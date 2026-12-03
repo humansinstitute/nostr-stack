@@ -368,8 +368,11 @@ export async function editDocumentBody(profile: Profile, text: string) {
     .catch(async () => { const st = await docState().catch(() => null); throw new Error(`document not editable (edit lease not held or editor not ready): ${JSON.stringify(st)}`); });
   const { mode } = await docState();
   if (mode === 'rich') {
+    // Actual rich mount readiness: still editing, rich load state 'ready', visible editable ProseMirror (not a mounting/preview surface).
+    await profile.page.waitForFunction(() => { const c: any = (window as any).Alpine?.store?.('chat'); const pm = document.querySelector('[data-testid="doc-body-input"] .ProseMirror') as HTMLElement | null;
+      return c?.docEditAccessState === 'editing' && c?.docEditorMode === 'rich' && c?.docRichEditorLoadState === 'ready' && !!pm && pm.getBoundingClientRect().height > 0 && pm.getAttribute('contenteditable') === 'true'; }, null, { timeout: 30_000 })
+      .catch(async () => { const st = await docState().catch(() => null); throw new Error(`rich editor not ready for input: ${JSON.stringify(st)}`); });
     const rich = profile.page.locator(`${UI.docEditor.selector}:visible`).first();
-    await rich.waitFor({ state: 'visible', timeout: 30_000 });
     await rich.fill(text);
   } else {
     const placeholder = profile.page.locator(`${UI.docBlockPlaceholder.selector}:visible`).first();

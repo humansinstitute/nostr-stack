@@ -353,6 +353,9 @@ describe('selector contract and step logic', () => {
     expect(fn.indexOf("!== 'acquiring'")).toBeGreaterThan(-1);
     expect(fn.indexOf("!== 'acquiring'")).toBeLessThan(fn.indexOf("$(profile, 'docModeChip').first().click()"));
     expect(fn).toContain("first.access === 'ready'");
+    // rich input only after actual mount readiness
+    expect(fn.indexOf("docRichEditorLoadState === 'ready'")).toBeGreaterThan(-1);
+    expect(fn.indexOf("docRichEditorLoadState === 'ready'")).toBeLessThan(fn.indexOf('rich.fill(text)'));
   });
 
   test('thread view close: M1.2 needs it and its marker is the thread close button class', () => {
