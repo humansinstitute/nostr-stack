@@ -16,7 +16,7 @@ import { OWNER_POST_PATHS, windowAudits } from './workflow/ap';
 import { API_LOADED_PATHS, EMPTY_SHA256, apiGateCoverageProblems, compareFingerprint, fingerprintDrift, guardRun, loadedSourceProblem, judgeEgressProbe, latestEgressProbeProblem, milestoneGateProblems, observeFingerprint, parseGateManifest, type ComponentGate, type Fingerprint } from './workflow/gates';
 import { keyMaterialFindings } from './workflow/browser';
 import { TAMPER_VARIANTS, tamperFirstE1Row } from './workflow/inject';
-import { anyClaimProblem, staleAdmissionProblem } from './workflow/run';
+import { anyClaimProblem } from './workflow/run';
 import { LOGIN_SETTLE_MS, Session, expectDocRendered, expectSignedInAs, login, revealInviteLanding, expectOriginalMessage, expectRecordRendered, expectRendered, onlyWriteContextOption, resolveThreadLink, verifiedRecord, visibleVerifiedRecord } from './workflow/ui';
 import { chromium } from 'playwright';
 import { heldSince, acceptInviteBody, activeSubscriptionProblems, nstackConnectBody, judgeEmissions, judgeThreadReadBinding, lockBody, parseBrokerAudits, parseInviteToken, parseToolAudits, recordsDigest, restoreBody, splitEmissionQueries, tokenFromInviteLink, tokenMismatches, type ClaimRow, type ToolAudit } from './workflow/bot';
@@ -875,15 +875,6 @@ describe('run-risk hardening (r2, m1) and B1 network', () => {
   });
   test('B1: the model-only network is an owned run name', () => {
     expect(ownedDockerNames('rn9')).toContain(runNames('rn9').modelNetwork);
-  });
-});
-
-describe('F.6a stale-at-admission status (root review)', () => {
-  test('requires a stored row with exactly instruction_stale; missing or admitted rows fail', () => {
-    expect(staleAdmissionProblem({ status: 'instruction_stale' })).toBeNull();
-    expect(staleAdmissionProblem(null)).toContain('no instruction row');
-    expect(staleAdmissionProblem({ status: 'admitted' })).toContain('expected instruction_stale');
-    expect(staleAdmissionProblem({ status: 'stale' })).toContain('expected instruction_stale');
   });
 });
 

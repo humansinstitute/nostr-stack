@@ -19,7 +19,8 @@ export const SIGNER_KIND = 'injected-test-nip07-provider (not a qualified wallet
 export type CapturedRequest = { at: string; method: string; url: string; body: string | null; bodyBase64: string | null };
 export type CapturedFrame = { at: string; url: string; direction: 'sent' | 'received'; payload: string };
 export type CapturedStateBody = { at: string; url: string; body: string };
-export type CapturedResponse = { at: string; method: string; url: string; status: number };
+/** `code`: Harness 56, the public error code of a refused encrypted write (lowercase enum only; nothing else of the body is kept). */
+export type CapturedResponse = { at: string; method: string; url: string; status: number; code?: string };
 export type Profile = {
   name: string;
   origin: string;
@@ -73,7 +74,14 @@ export async function openProfile(input: {
   context.on('response', (response: Response) => {
     if (!isServer(response.url())) return;
     const at = new Date().toISOString();
-    profile.responses.push({ at, method: response.request().method(), url: response.url(), status: response.status() });
+    const entry: CapturedResponse = { at, method: response.request().method(), url: response.url(), status: response.status() };
+    profile.responses.push(entry);
+    if (entry.status === 409 && entry.method === 'POST' && /\/(channels\/[0-9a-f-]{36}\/messages|encryption\/instructions)$/.test(new URL(entry.url).pathname)) {
+      response.json().then((body: unknown) => {
+        const code = (body as { code?: unknown } | null)?.code;
+        if (typeof code === 'string' && /^[a-z_]{1,40}$/.test(code)) entry.code = code;
+      }).catch(() => {});
+    }
     if (/\/encryption\/state(\?|$)/.test(new URL(response.url()).pathname + new URL(response.url()).search) && response.ok()) {
       response.text().then((body) => profile.stateBodies.push({ at, url: response.url(), body })).catch(() => {});
     }
