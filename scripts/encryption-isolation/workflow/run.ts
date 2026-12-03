@@ -616,7 +616,7 @@ async function milestone2(runId: string, flags: Map<string, string>) {
     const apBefore = await apSnapshot(ref(), workspaceId);
     const logsBefore = await apDailyLogs(ref());
     const botRowsBefore = await verifiedCountBy(A, bot);
-    await sendThreadMention(A, bot.slice(0, 12), bot, BOT_QUESTION);
+    await sendThreadMention(A, bot, BOT_QUESTION);
     let instruction: { instruction_uuid: string; m_event_id: string; status: string } | null = null;
     await waitUntil(async () => { instruction = await latestInstruction(ref(), workspaceId, aHex, t0); return instruction?.status === 'admitted'; }, 60_000, `${label}: the question admitted by Tower as an instruction`);
     const queued = await apSnapshot(ref(), workspaceId);
@@ -781,7 +781,7 @@ async function milestone2(runId: string, flags: Map<string, string>) {
       const t0 = await towerClock(ref());
       const repliesBefore = await verifiedCountBy(A, bot);
       await A.context.setOffline(true);
-      await sendThreadMention(A, bot.slice(0, 12), bot, BOT_QUESTION);
+      await sendThreadMention(A, bot, BOT_QUESTION);
       await rotateKey(A2);
       await A.context.setOffline(false);
       await A.page.locator(UI.staleInstruction.selector).last().waitFor({ state: 'visible', timeout: 180_000 });
