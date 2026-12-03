@@ -370,15 +370,24 @@ export async function goTasks(profile: Profile) {
   await closeOpenThread(profile);
   // An open task detail hides the board and its create bar: leave it through the detail's own Back button
   // (returnFromTaskDetail: history-back to its origin route, else Tasks), then continue with the normal Tasks nav.
-  const back = profile.page.locator(`${UI.taskBack.selector}:visible`).first();
-  if (await back.count()) {
-    await back.click();
-    await profile.page.locator('.task-detail-panel:visible').first().waitFor({ state: 'hidden', timeout: 30_000 });
-  }
+  if (await profile.page.locator(`${UI.taskBack.selector}:visible`).count()) await leaveTaskDetail(profile);
   if (await $(profile, 'newTask').first().isVisible()) return expandCollapsedTaskLanes(profile);
   await $(profile, 'navTasks').first().click();
   await $(profile, 'newTask').first().waitFor({ state: 'visible', timeout: 30_000 });
   await expandCollapsedTaskLanes(profile);
+}
+
+/**
+ * Leaves an open task detail through its normal Back control (returnFromTaskDetail -> closeTaskDetail, which also clears
+ * the app's task selection) and requires the detail to be gone. A detail left open, or merely hidden by switching section,
+ * keeps the selection and the app re-opens that detail over the board on the next Tasks visit.
+ */
+export async function leaveTaskDetail(profile: Profile, timeout = 30_000) {
+  const back = profile.page.locator(`${UI.taskBack.selector}:visible`).first();
+  await back.waitFor({ state: 'visible', timeout }).catch(() => { throw new Error('task detail: no visible Back control to leave it'); });
+  await back.click({ timeout });
+  await profile.page.locator('.task-detail-panel').filter({ visible: true }).first().waitFor({ state: 'hidden', timeout })
+    .catch(() => { throw new Error('task detail stayed open after its Back control'); });
 }
 
 /** Kanban lanes may be collapsed (new tasks land in Backlog): open each through its header so task rows are visible. */
@@ -386,7 +395,13 @@ export async function expandCollapsedTaskLanes(profile: Profile) {
   for (let i = 0; i < 8; i += 1) {
     const title = profile.page.locator(`${UI.taskLaneCollapsedTitle.selector}:visible`).first();
     if (!(await title.count())) return;
-    await title.click();
+    await title.click().catch(async (error: Error) => {
+      // Diagnostic only (no retry): a task detail that re-opened over the board removes the lanes mid-click.
+      if (await profile.page.locator('.task-detail-panel').filter({ visible: true }).count()) {
+        throw new Error('task lanes: a task detail re-opened over the board during lane expansion (leftover task selection)');
+      }
+      throw error;
+    });
   }
   throw new Error('task lanes stayed collapsed after their header toggles');
 }
@@ -505,6 +520,7 @@ export async function expectTaskBody(profile: Profile, taskTitle: string, text: 
   await goTasks(profile);
   await visibleVerifiedRecord(profile, taskTitle).first().click();
   await profile.page.locator('.task-description-section').filter({ hasText: text }).first().waitFor({ state: 'visible', timeout });
+  await leaveTaskDetail(profile); // a read helper never leaves the task selected
 }
 
 /** Document body as rendered in the open document (viewer or editor), opened through the document row. */
@@ -624,6 +640,7 @@ export async function editTaskDescription(profile: Profile, taskTitle: string, t
   await $(profile, 'taskDescriptionEditor').first().fill(text);
   await $(profile, 'taskSave').click();
   await $(profile, 'taskSave').waitFor({ state: 'hidden', timeout: 30_000 });
+  await leaveTaskDetail(profile); // after the save completed: clear the selection through the normal Back
 }
 
 /** Document body: mode chip (enter edit, takes the lease) -> type -> mode chip (save and exit). */
