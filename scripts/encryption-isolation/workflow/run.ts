@@ -28,6 +28,7 @@ import { bootstrapIdentities, checkDurableIdentities, runSqlInRunPostgres } from
 import { towerQuery, apControl, apGet, apHasExecutable, apDailyLogs, apInspect, apSnapshot, emissionCounts, latestInstruction, threadDigestFromTower, windowAudits } from './ap';
 import { BOT_QUESTION, BOT_QUESTION_MODE, CONTROL_PATHS, heldSince, acceptInviteBody, activeSubscriptionProblems, nstackConnectBody, judgeEmissions, judgeThreadReadBinding, lockBody, parseInviteToken, restoreBody, tokenFromInviteLink, tokenMismatches } from './bot';
 import { answerCarriesFact, assertQuestionExcludesFact } from './canaries';
+import { judgeNotifications, notificationOracleRaw } from './notification-oracle';
 import { addMemberToReservedGroup, effectiveWriterPermissions, onlyChannelId, reservedGroupId, writerProblems, type ReservedWriterGroup, type WriterPermission } from './writers';
 import { TAMPER_VARIANTS, loseFirstAcceptedResponse, tamperPulls } from './inject';
 
@@ -752,14 +753,20 @@ async function milestone2(runId: string, flags: Map<string, string>) {
       const window = windowAudits(asked.logsBefore, await apDailyLogs(ref()));
       const binding = judgeThreadReadBinding({ before: asked.apBefore, after: apAfter, toolAudits: window.tool, brokerAudits: window.broker, expectedDigest: asked.expected.digest, expectedInstructionUuid: asked.instruction.instruction_uuid });
       const emissions = await emissionCounts(ref(), { ws: workspaceId, bot_hex: botHex, bot_npub: bot, harness_hex: aHex, t0: asked.t0 });
+      // Harness 36: event-bound notification oracle for the one bot reply (exact recipients, items, deliveries, neutral templates).
+      const replyM = emissions.botRevisions.length === 1 ? emissions.botRevisions[0]!.m_event_id : null;
+      const notifications = replyM
+        ? judgeNotifications(await notificationOracleRaw(ref(), { ws: workspaceId, bot_npub: bot, reply_m: replyM, t0: asked.t0 }), { ws: workspaceId, scanner, intendedMentions: 0, titleMode: 'fixed' })
+        : { problems: ['notification: the oracle needs exactly one bot reply revision'], legacyTitleRows: 0, summary: null };
       const findings = [
         ...binding.problems,
         ...judgeEmissions(emissions),
+        ...notifications.problems,
         ...window.actions.filter((action) => action !== 'thread_read').map((action) => `unexpected tool action ${action}`),
         ...(answerCarriesFact(replyText, canaries.botFact) ? [] : ['bot reply does not carry the private fact']),
         ...((await verifiedCountBy(A, bot)) !== asked.botRowsBefore + 1 ? ['more than one bot reply'] : []),
       ];
-      evidenceRows.m22 = { questionMode: BOT_QUESTION_MODE, instruction: asked.instruction.instruction_uuid, executionId: binding.executionId, sessionId: binding.sessionId, threadReads: binding.threadReads, expectedCount: asked.expected.count, emissions: { ...emissions, botRevisions: emissions.botRevisions.length }, actions: window.actions };
+      evidenceRows.m22 = { questionMode: BOT_QUESTION_MODE, notifications: notifications.summary, instruction: asked.instruction.instruction_uuid, executionId: binding.executionId, sessionId: binding.sessionId, threadReads: binding.threadReads, expectedCount: asked.expected.count, emissions: { ...emissions, botRevisions: emissions.botRevisions.length }, actions: window.actions };
       if (findings.length) throw new Error(findings.join('; '));
       return `${BOT_QUESTION_MODE}: execution ${binding.executionId}; ${binding.threadReads} thread_read; digest over ${asked.expected.count} signed M ids matched`;
     });

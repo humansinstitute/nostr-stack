@@ -80,7 +80,24 @@ const a = (path = '') => `http://127.0.0.1:${A?.port}${path}`;
 const d = (path = '') => `http://127.0.0.1:${D?.port}${path}`;
 const ws = (port: number, host = '127.0.0.1') => `ws://${host}:${port}/ws`;
 
+/** Credential-bearing negative fixture built at runtime with the URL API (no literal userinfo in tracked source). */
+function withCredentials(base: string): string {
+  const url = new URL(base);
+  url.username = 'user';
+  url.password = 'pass';
+  return url.href;
+}
+
+/** CONNECT authority with userinfo, assembled at runtime (no literal credential or address-shaped text in tracked source). */
+function withConnectUserinfo(authority: string): string {
+  const [user, pass] = ['u', 'p'];
+  return `${user}:${pass}@${authority}`;
+}
+
 describe('egress allowlist (pure)', () => {
+  test('credential fixtures really carry userinfo', () => {
+    for (const u of [withCredentials('http://127.0.0.1:47920/'), withCredentials('http://127.0.0.1:1')]) expect([new URL(u).username, new URL(u).password]).toEqual(['user', 'pass']);
+  });
   const allow = () => egressAllowlist(['http://127.0.0.1:47920', 'http://127.0.0.1:47918', 'ws://127.0.0.1:47917']);
   test('exact run origins pass, ws/http of the same owned port pass', () => {
     for (const u of ['http://127.0.0.1:47920/src/app.js', 'ws://127.0.0.1:47920/?token=x', 'http://127.0.0.1:47918/api/v4/x', 'ws://127.0.0.1:47917/', 'http://127.0.0.1:47917/',
@@ -89,10 +106,10 @@ describe('egress allowlist (pure)', () => {
   test('public relays, other loopback ports, live 3100, aliases, credentials, other schemes are denied', () => {
     for (const u of ['wss://relay.primal.net/', 'wss://proxy.nostr-relay.app/8c57', 'wss://purplepag.es', 'https://relay.damus.io', 'http://127.0.0.1:3100/health', 'http://127.0.0.1:4173/',
       'http://127.0.0.1:47916/', 'http://127.0.0.1:47919/', 'http://localhost:47920/', 'http://[::1]:47920/', 'http://127.0.0.2:47920/', 'http://0.0.0.0:47920/', 'http://2130706434:47920/',
-      'http://user:pw@127.0.0.1:47920/', 'https://127.0.0.1:47920/', 'wss://127.0.0.1:47920/', 'http://127.0.0.1/', 'ftp://127.0.0.1:47920/', 'not a url']) expect([u, isEgressAllowed(u, allow())]).toEqual([u, false]);
+      withCredentials('http://127.0.0.1:47920/'), 'https://127.0.0.1:47920/', 'wss://127.0.0.1:47920/', 'http://127.0.0.1/', 'ftp://127.0.0.1:47920/', 'not a url']) expect([u, isEgressAllowed(u, allow())]).toEqual([u, false]);
   });
   test('allowlist accepts only explicit-port 127.0.0.1 origins', () => {
-    for (const bad of ['http://localhost:47920', 'http://127.0.0.1', 'https://relay.primal.net', 'http://u:p@127.0.0.1:1', 'file:///tmp']) expect(() => egressAllowlist([bad])).toThrow();
+    for (const bad of ['http://localhost:47920', 'http://127.0.0.1', 'https://relay.primal.net', withCredentials('http://127.0.0.1:1'), 'file:///tmp']) expect(() => egressAllowlist([bad])).toThrow();
   });
   test('blocked label keeps scheme and host:port only', () => {
     expect(egressLabel('wss://relay.primal.net/path?token=secret#frag')).toBe('wss://relay.primal.net');
@@ -261,7 +278,7 @@ describe('deny proxy CONNECT label: strict authority only', () => {
     try {
       const { connect } = await import('node:net');
       const ask = (line: string) => new Promise<string>((done) => { const s = connect(Number(new URL(proxy.url).port), '127.0.0.1', () => s.write(line)); let b = ''; s.on('data', (c) => { b += c; }); s.on('close', () => done(b)); });
-      for (const t of ['relay.example.invalid:443?canarysecret', 'u:canarypw@relay.example.invalid:443', 'relay.example.invalid:443/canarypath']) expect(await ask(`CONNECT ${t} HTTP/1.1\r\n\r\n`)).toStartWith('HTTP/1.1 403');
+      for (const t of ['relay.example.invalid:443?canarysecret', withConnectUserinfo('relay.example.invalid:443'), 'relay.example.invalid:443/canarypath']) expect(await ask(`CONNECT ${t} HTTP/1.1\r\n\r\n`)).toStartWith('HTTP/1.1 403');
       expect(audit.blocked).toEqual({ 'proxy:tunnel://unparseable': 3 });
       expect(JSON.stringify(audit)).not.toMatch(/canary|example/);
     } finally { await proxy.close(); }

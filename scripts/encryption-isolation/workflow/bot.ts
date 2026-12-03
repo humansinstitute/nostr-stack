@@ -311,7 +311,9 @@ export function judgeEmissions(counts: EmissionCounts, intendedMentions = 0): st
   if (counts.foreignAuthorInstructions !== 0) problems.push(`${counts.foreignAuthorInstructions} instruction(s) from an unexpected author`);
   if (counts.botRevisions.length !== 1) problems.push(`expected exactly one bot reply revision, saw ${counts.botRevisions.length}`);
   for (const rev of counts.botRevisions) if (rev.notify_count > intendedMentions) problems.push(`bot reply notifies ${rev.notify_count} recipient(s)`);
-  if (counts.botNotificationItems !== 0) problems.push(`bot triggered ${counts.botNotificationItems} notification item(s)/deliveries`);
+  // Harness 36: human notification items/deliveries are judged event-bound and exactly by notification-oracle.ts (the approved
+  // contract allows one neutral channel-activity notification per eligible human reader). botNotificationItems (category-blind Q4)
+  // stays in the evidence for comparison only.
   if (counts.agentNotifications !== 0) problems.push(`${counts.agentNotifications} agent notification(s) in an encrypted workspace`);
   return problems;
 }
