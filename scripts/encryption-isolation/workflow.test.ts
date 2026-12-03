@@ -17,7 +17,8 @@ import { API_LOADED_PATHS, EMPTY_SHA256, apiGateCoverageProblems, compareFingerp
 import { keyMaterialFindings } from './workflow/browser';
 import { TAMPER_VARIANTS, tamperFirstE1Row } from './workflow/inject';
 import { anyClaimProblem, staleAdmissionProblem } from './workflow/run';
-import { Session, onlyWriteContextOption } from './workflow/ui';
+import { Session, expectRendered, onlyWriteContextOption, verifiedRecord, visibleVerifiedRecord } from './workflow/ui';
+import { chromium } from 'playwright';
 import { heldSince, acceptInviteBody, activeSubscriptionProblems, nstackConnectBody, judgeEmissions, judgeThreadReadBinding, lockBody, parseBrokerAudits, parseInviteToken, parseToolAudits, recordsDigest, restoreBody, splitEmissionQueries, tokenFromInviteLink, tokenMismatches, type ClaimRow, type ToolAudit } from './workflow/bot';
 import { assertNpub, bootstrapIdentities, bootstrapSql, durableIdentityQuery, parseBootstrapOutput, parseDurableRows } from './workflow/identities';
 import { e1ExecutorEnv } from './lib';
@@ -909,4 +910,40 @@ describe('run web env file (init writes, preflight compares byte-for-byte)', () 
     expect(() => webEnvText({ public: pub, webDefines: { SECRET_KEY: 'x' } })).toThrow();
     expect(() => webEnvText({ public: pub, webDefines: { VITE_X: 'a b' } })).toThrow();
   });
+});
+
+describe('verified-record visibility (DOM-only, setContent; no network, no app)', () => {
+  const A = 'npub1aaaa';
+  const X = 'npub1forged';
+  const CANARY = 'enciso message canary-123';
+  const hiddenA = `<article data-e1-state="verified" data-author-npub="${A}" style="display:none">${CANARY}</article>`;
+  const cases: [string, string, boolean][] = [
+    ['hidden verified A first + visible verified A second', `${hiddenA}<div data-e1-state="verified" data-author-npub="${A}">${CANARY}</div>`, true],
+    ['hidden verified A first + visible pending row', `${hiddenA}<div data-e1-state="unverifiable">Decrypting…</div>`, false],
+    ['hidden verified A first + visible verified forged author', `${hiddenA}<div data-e1-state="verified" data-author-npub="${X}">${CANARY}</div>`, false],
+    ['visible unverifiable row containing the canary', `<div data-e1-state="unverifiable" data-author-npub="${A}">${CANARY}</div>`, false],
+    ['single visible verified A', `<div data-e1-state="verified" data-author-npub="${A}">${CANARY}</div>`, true],
+  ];
+  test('expectRendered matches only a VISIBLE verified record by the author; verifiedRecord keeps all matches; clicks hit the visible match', async () => {
+    const browser = await chromium.launch({ channel: process.env.ENC_ISO_BROWSER_CHANNEL || 'chrome', headless: true });
+    try {
+      const page = await browser.newPage();
+      const profile = { page } as never;
+      for (const [name, html, passes] of cases) {
+        await page.setContent(`<body>${html}</body>`);
+        const result = await expectRendered(profile, CANARY, A, 1_000).then(() => true, () => false);
+        expect([name, result]).toEqual([name, passes]);
+      }
+      // global all-matches semantics unchanged: the hidden duplicate still counts
+      await page.setContent(`<body>${cases[0]![1]}</body>`);
+      expect(await verifiedRecord(profile, CANARY, A).count()).toBe(2);
+      expect(await visibleVerifiedRecord(profile, CANARY, A).count()).toBe(1);
+      // visible click control: the click lands on the visible match, not the hidden first one
+      await page.setContent(`<body><article data-e1-state="verified" data-author-npub="${A}" style="display:none" onclick="window.hit='hidden'">${CANARY}</article><div data-e1-state="verified" data-author-npub="${A}" onclick="window.hit='visible'">${CANARY}</div></body>`);
+      await visibleVerifiedRecord(profile, CANARY, A).first().click({ timeout: 1_000 });
+      expect(await page.evaluate(() => (window as any).hit)).toBe('visible');
+    } finally {
+      await browser.close();
+    }
+  }, 30_000);
 });

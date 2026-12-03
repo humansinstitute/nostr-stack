@@ -255,14 +255,14 @@ export async function removeMember(profile: Profile, memberNpub: string) {
 /** Task description as rendered in the task detail (opened through the task row). */
 export async function expectTaskBody(profile: Profile, taskTitle: string, text: string, timeout = 60_000) {
   await goTasks(profile);
-  await verifiedRecord(profile, taskTitle).first().click();
+  await visibleVerifiedRecord(profile, taskTitle).first().click();
   await profile.page.locator('.task-description-section').filter({ hasText: text }).first().waitFor({ state: 'visible', timeout });
 }
 
 /** Document body as rendered in the open document (viewer or editor), opened through the document row. */
 export async function expectDocBody(profile: Profile, docTitle: string, text: string, timeout = 60_000) {
   await goDocs(profile);
-  await verifiedRecord(profile, docTitle).first().click();
+  await visibleVerifiedRecord(profile, docTitle).first().click();
   await profile.page.locator('[data-testid="doc-body-input"], .doc-preview-surface, .doc-rich-editor').filter({ hasText: text }).first().waitFor({ state: 'visible', timeout });
 }
 
@@ -334,7 +334,7 @@ export async function completeNewDocContextIfNeeded(profile: Profile) {
 /** Task description: Edit description -> type -> Save (no blur/Enter commit). */
 export async function editTaskDescription(profile: Profile, taskTitle: string, text: string) {
   await goTasks(profile);
-  await verifiedRecord(profile, taskTitle).first().click();
+  await visibleVerifiedRecord(profile, taskTitle).first().click();
   await $(profile, 'taskDescriptionEdit').click();
   await $(profile, 'taskDescriptionEditor').first().fill(text);
   await $(profile, 'taskSave').click();
@@ -403,8 +403,13 @@ export function verifiedRecord(profile: Profile, text: string, npub?: string) {
   return profile.page.locator(`[data-e1-state="verified"]${author}`).filter({ hasText: text });
 }
 
+/** The visible subset of verifiedRecord (a hidden duplicate, e.g. a feed card behind a modal, must not mask a visible match). */
+export function visibleVerifiedRecord(profile: Profile, text: string, npub?: string) {
+  return verifiedRecord(profile, text, npub).filter({ visible: true });
+}
+
 export async function expectRendered(profile: Profile, text: string, npub?: string, timeout = 60_000) {
-  await verifiedRecord(profile, text, npub).first().waitFor({ state: 'visible', timeout });
+  await visibleVerifiedRecord(profile, text, npub).first().waitFor({ state: 'visible', timeout });
 }
 
 export function hitsIn(scanner: CanaryScanner, source: string, content: string): CanaryHit[] { return scanner.scan(source, content); }
@@ -480,7 +485,7 @@ export async function createEncryptedWorkspace(profile: Profile, connectUrl: str
 export async function startThread(profile: Profile, rootText: string) {
   await sendMessage(profile, rootText);
   await expectRendered(profile, rootText, profile.npub);
-  await verifiedRecord(profile, rootText).first().click();
+  await visibleVerifiedRecord(profile, rootText).first().click();
   await visible(profile, 'threadComposer');
 }
 
