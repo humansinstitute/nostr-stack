@@ -31,6 +31,7 @@ import { answerCarriesFact, assertQuestionExcludesFact } from './canaries';
 import { judgeNotifications, notificationOracleRaw } from './notification-oracle';
 import { addMemberToReservedGroup, effectiveWriterPermissions, onlyChannelId, reservedGroupId, writerProblems, type ReservedWriterGroup, type WriterPermission } from './writers';
 import { TAMPER_VARIANTS, loseFirstAcceptedResponse, tamperPulls } from './inject';
+import { directAllowlist, fetchAllowedDirect, upstreamErrorCode } from './direct-transport';
 
 const HARNESS = resolve(import.meta.dir, '..');
 const TOWER_ROOT = resolve(HARNESS, '../..');
@@ -982,6 +983,8 @@ async function failures(runId: string, flags: Map<string, string>) {
   const profiles: Profile[] = [];
   session.onFailure = (id) => captureFailure(session, profiles, evidence, id);
   const injections: Record<string, unknown> = {};
+  // H53: the injections reach only the run Tower, directly (exact allowlisted origin; never route.fetch through the deny proxy).
+  const towerOnly = directAllowlist([run.config.urls.tower]);
   const dirA = join(run.dir, 'browsers', `workflow-f-A-${stamp()}`);
   const open = async (name: string, role: 'webA' | 'webB', identity: Identity, profileDir: string) => {
     const profile = await openProfile({ name, origin: run.config.urls[role], identity, profileDir, towerOrigin: run.config.urls.tower, headed, extraAllowed: [run.config.urls.relay] });
@@ -1034,11 +1037,13 @@ async function failures(runId: string, flags: Map<string, string>) {
         await B.page.reload({ waitUntil: 'domcontentloaded' });
         returns.push(await returnAfterReload(B, workspaceId));
         const seen: string[] = [];
-        const stop = await tamperPulls(B.context, /\/api\/v4\/flightdeck-pg\/workspaces\/[^/]+\/channels\/[^/]+\/messages/, variant, extra.userC.pubkeyHex, seen);
+        const upstreamFailures: string[] = [];
+        const stop = await tamperPulls(B.context, /\/api\/v4\/flightdeck-pg\/workspaces\/[^/]+\/channels\/[^/]+\/messages/, variant, extra.userC.pubkeyHex, seen, towerOnly, upstreamFailures);
         try {
           const writesBefore = B.requests.filter((q) => q.method !== 'GET').length;
           await openInboxConversation(B, canaries.message);
-          await waitUntil(() => seen.length > 0, 60_000, `a pulled E1 row to tamper (${variant})`);
+          await waitUntil(() => seen.length > 0 || upstreamFailures.length > 0, 60_000, `a pulled E1 row to tamper (${variant})`);
+          if (upstreamFailures.length) throw new Error(`tamper pull did not reach Tower (${variant}): ${upstreamFailures[0]}`);
           if (seen[0] !== messageId) throw new Error(`the tampered pulled row is not the original message (${variant})`);
           const tampered = B.page.locator(`[data-record-id="${messageId}"]`);
           await waitUntil(async () => (await tampered.count()) === 0 || (await tampered.first().getAttribute('data-e1-state')) !== 'verified', 30_000, `tampered row not verified (${variant})`)
@@ -1061,10 +1066,11 @@ async function failures(runId: string, flags: Map<string, string>) {
       await backToWorkspace(A);
       const t0 = await towerClock(ref());
       const t0Host = new Date().toISOString();
-      const lost = await loseFirstAcceptedResponse(A.context, /\/api\/v4\/flightdeck-pg\/workspaces\/[^/]+\/channels\/[^/]+\/messages$/);
+      const lost = await loseFirstAcceptedResponse(A.context, /\/api\/v4\/flightdeck-pg\/workspaces\/[^/]+\/channels\/[^/]+\/messages$/, towerOnly);
       await sendMessage(A, canaries.lostAckMessage);
       const first = await lost.done;
-      if (first.status >= 300) throw new Error(`the injected write was not accepted by Tower (${first.status})`);
+      // H53 rev2 (7e8 B1): only a 2xx proves the write reached and was accepted by Tower; 0 = direct transport refused/failed (never sent).
+      if (first.status < 200 || first.status >= 300) throw new Error(`the injected write was not accepted by Tower (${first.status})`);
       await waitUntil(() => A.requests.some((q) => q.at > t0Host && /\/encryption\/receipts\//.test(q.url)) || A.requests.filter((q) => q.at > t0Host && q.method === 'POST' && /\/messages$/.test(q.url)).length > 1, 120_000, 'receipt reconciliation or an exact retry after the lost response');
       await expectRendered(A, canaries.lostAckMessage, A.npub, 120_000);
       await A.page.waitForTimeout(DUPLICATE_WINDOW_MS);
@@ -1082,12 +1088,14 @@ async function failures(runId: string, flags: Map<string, string>) {
       const before = generationOf(A.stateBodies.at(-1)!.body);
       const policyPattern = /\/api\/v4\/flightdeck-pg\/workspaces\/[^/]+\/encryption\/policy$/;
       let heldBody: Buffer | null = null;
+      let rotationUpstream = '';
       let delivered: () => void;
       const deliveredOnce = new Promise<void>((resolve) => { delivered = resolve; });
       await A.context.route(policyPattern, async (route) => {
         if (route.request().method() !== 'POST') return route.continue();
         heldBody = route.request().postDataBuffer();
-        await route.fetch();          // Tower accepts the rotation...
+        // H53: sent directly to the run Tower (never route.fetch/deny proxy). Tower accepts the rotation...
+        rotationUpstream = await fetchAllowedDirect(route, towerOnly).then((upstream) => (upstream.status >= 200 && upstream.status < 300 ? '' : `upstream ${upstream.status} ${upstreamErrorCode(upstream.body)}`), (error: Error) => error.message.slice(0, 160));
         delivered();
         await new Promise(() => {}); // ...but the browser never sees the response before it crashes.
       });
@@ -1096,6 +1104,7 @@ async function failures(runId: string, flags: Map<string, string>) {
       await visible(A, 'rotationPreview');
       await $(A, 'rotateConfirm').click();
       await deliveredOnce;
+      if (rotationUpstream) throw new Error(`the held rotation POST did not reach Tower: ${rotationUpstream}`);
       await A.context.close().catch(() => {});
       profiles.splice(profiles.indexOf(A), 1);
       A = await open('A-reopened', 'webA', ids.userA, dirA);
