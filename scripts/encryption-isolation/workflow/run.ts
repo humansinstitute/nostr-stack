@@ -23,7 +23,7 @@ import { STEPS, UI, blockedSteps, checkSelectors, forcedRollProblems, postRevoca
 import { fingerprintDrift, guardRun, latestEgressProbeProblem, loadedSourceProblem, milestoneGateProblems, newestSourceMtime, observeFingerprint, parseGateManifest, type Component, type Fingerprint, type GateManifest, type Milestone } from './gates';
 import { SIGNER_KIND, dumpProfileLocal, keyMaterialFindings, openProfile, pageSurface, safeScreenshot, scanProfileRequests, writeProfileEvidence, type Profile } from './browser';
 import { ownedContainerId, scanServerSide } from './server-scan';
-import { $, STATUS_TEXT, Session, expandCollapsedTaskLanes, visibleProblems, completeWriteContextIfShown, completeNewDocContextIfNeeded, goDocs, goTasks, expectDocBody, expectTaskBody, createEncryptedWorkspace, rotateKey, sendThreadMention, sendThreadReply, startThread, verifiedCountBy, assertNoLocalPlaintext, backToWorkspace, editDocumentBody, editTaskDescription, expectRendered, expectDocRendered, expectOriginalMessage, openRecentConversation, visibleVerifiedRecord, expectStatus, invite, login, revealInviteLanding, trustInviteForConnect, openExactWorkspace, expectNewThreadComposerLocked, checkAccessAfterGrant, removeMember, openPanel, sendMessage, syncAndAwaitState, verifiedRecord, visible, waitUntil } from './ui';
+import { $, STATUS_TEXT, Session, expandCollapsedTaskLanes, visibleProblems, completeWriteContextIfShown, completeNewDocContextIfNeeded, goDocs, goTasks, expectDocBody, expectTaskBody, createEncryptedWorkspace, rotateKey, sendThreadMention, sendThreadReply, startThread, verifiedCountBy, assertNoLocalPlaintext, backToWorkspace, editDocumentBody, editTaskDescription, expectRendered, expectDocRendered, expectOriginalMessage, openRecentConversation, visibleVerifiedRecord, expectStatus, invite, login, revealInviteLanding, trustInviteForConnect, openExactWorkspace, expectNewThreadComposerLocked, checkAccessAfterGrant, clickSyncControl, removeMember, openPanel, sendMessage, syncAndAwaitState, verifiedRecord, visible, waitUntil } from './ui';
 import { bootstrapIdentities, checkDurableIdentities, runSqlInRunPostgres } from './identities';
 import { towerQuery, apControl, apGet, apHasExecutable, apDailyLogs, apInspect, apSnapshot, emissionCounts, latestInstruction, threadDigestFromTower, windowAudits } from './ap';
 import { CONTROL_PATHS, heldSince, acceptInviteBody, activeSubscriptionProblems, nstackConnectBody, judgeEmissions, judgeThreadReadBinding, lockBody, parseInviteToken, restoreBody, tokenFromInviteLink, tokenMismatches } from './bot';
@@ -184,7 +184,6 @@ async function milestone1(runId: string, flags: Map<string, string>) {
   let workspaceId = '';
   // Captured from A's actual verified DOM in M1.2 and required by every later cross-client check.
   let messageId = '';
-  let messageThreadPath: string | null = null;
   let docId = '';
 
   try {
@@ -205,7 +204,6 @@ async function milestone1(runId: string, flags: Map<string, string>) {
       await expectRendered(A, canaries.message, A.npub);
       messageId = (await visibleVerifiedRecord(A, canaries.message, A.npub).first().getAttribute('data-record-id')) ?? '';
       if (!/^[0-9a-f-]{36}$/i.test(messageId)) throw new Error('verified message row exposes no record id');
-      { const u = new URL(A.page.url()); messageThreadPath = `${u.pathname}${u.search}${u.hash}`; } // A's own link to the open thread
       await goTasks(A);
       await $(A, 'newTask').fill(canaries.taskTitle);
       await $(A, 'newTask').press('Enter');
@@ -259,7 +257,10 @@ async function milestone1(runId: string, flags: Map<string, string>) {
       if (!(await history.isChecked())) throw new Error('share-history is not checked by default');
       await row.locator(UI.confirmAccess.selector).click();
       const access = await checkAccessAfterGrant(B);
-      const via = await expectOriginalMessage(B, messageId, canaries.message, A.npub, messageThreadPath);
+      // Check access is what turns B's status to 'Key held' (it reads 'Locked' after a boot); require it before any B step.
+      await openPanel(B);
+      await expectStatus(B, STATUS_TEXT.unlocked, 60_000);
+      const via = await expectOriginalMessage(B, messageId, canaries.message, A.npub);
       await goTasks(B);
       await expectRendered(B, canaries.taskTitle, A.npub, 90_000);
       await expectTaskBody(B, canaries.taskTitle, canaries.taskBody, 90_000);
@@ -291,7 +292,6 @@ async function milestone1(runId: string, flags: Map<string, string>) {
       await visible(C, 'checkAccess');
       await openExactWorkspace(C, connectUrl ?? C.origin, workspaceId);
       await expectNewThreadComposerLocked(C);
-      if (await C.page.locator('input[type="file"]:enabled').count()) throw new Error('an enabled file input is available to a member without a grant');
       await $(C, 'paletteOpen').click();
       await $(C, 'searchInput').fill(canaries.message.split(' ').at(-1)!);
       await C.page.waitForTimeout(2000);
@@ -314,7 +314,7 @@ async function milestone1(runId: string, flags: Map<string, string>) {
       await openPanel(B);
       await $(B, 'unlock').click();
       await expectStatus(B, STATUS_TEXT.unlocked);
-      await expectOriginalMessage(B, messageId, canaries.message, A.npub, messageThreadPath);
+      await expectOriginalMessage(B, messageId, canaries.message, A.npub);
     });
 
     await session.step('M1.8', async () => {
@@ -335,10 +335,11 @@ async function milestone1(runId: string, flags: Map<string, string>) {
       await expectRendered(A, canaries.postRollMessage, A.npub);
       await B.context.setOffline(false);
       await openPanel(B);
-      await $(B, 'sync').click();
+      await clickSyncControl(B, 'sync');
       await expectStatus(B, STATUS_TEXT.unlocked, 90_000);
       await B.page.locator(`${UI.notice.selector}:has-text("This device holds the current workspace key.")`).waitFor({ state: 'visible', timeout: 30_000 });
-      await openRecentConversation(B);
+      // Recent shows only a channel's latest thread: valid here because the post-roll message IS the latest (text-ready row).
+      await openRecentConversation(B, 'general', 90_000, canaries.postRollMessage);
       await expectRendered(B, canaries.postRollMessage, A.npub, 90_000);
       // F1: the roll grant was durable on the server; A has nothing left to redeliver.
       await openPanel(A);
@@ -361,7 +362,7 @@ async function milestone1(runId: string, flags: Map<string, string>) {
       await $(A2, 'restoreText').fill(backup);
       await $(A2, 'restoreBackup').click();
       await expectStatus(A2, STATUS_TEXT.unlocked);
-      await expectOriginalMessage(A2, messageId, canaries.message, A.npub, messageThreadPath);
+      await expectOriginalMessage(A2, messageId, canaries.message, A.npub);
       await goTasks(A2);
       await expectRendered(A2, canaries.taskTitle, B.npub, 90_000); // latest task revision author is B (M1.5)
       await expectTaskBody(A2, canaries.taskTitle, canaries.editByB, 90_000);
@@ -375,7 +376,7 @@ async function milestone1(runId: string, flags: Map<string, string>) {
       await sendMessage(A, canaries.afterRevokeByA);
       await expectRendered(A, canaries.afterRevokeByA, A.npub);
       await openPanel(B);
-      await $(B, 'sync').click();
+      await clickSyncControl(B, 'sync');
       await backToWorkspace(B).catch(() => {});
       const composer = $(B, 'composer').first();
       if (await composer.isEditable().catch(() => false)) { await composer.fill(canaries.postRevokeWriteByB); await composer.press('Enter'); }
@@ -950,7 +951,7 @@ async function failures(runId: string, flags: Map<string, string>) {
       const row = $(A, 'pendingItem').and(A.page.locator(`[data-recipient-npub="${B.npub}"]`));
       await row.waitFor({ state: 'visible', timeout: 60_000 });
       await row.locator(UI.confirmAccess.selector).click();
-      await $(B, 'checkAccess').click();
+      await clickSyncControl(B, 'checkAccess');
       await expectRendered(B, canaries.message, A.npub, 90_000);
       const results: Record<string, string> = {};
       for (const variant of TAMPER_VARIANTS) {

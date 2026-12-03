@@ -132,8 +132,12 @@ describe('openExactWorkspace: normal Connect reopened from the shell, exact UUID
 });
 
 // Deck home with New thread; the create panel (inside its backdrop) carries the lock status and the thread composer.
-const composerFixture = (o: { opens?: boolean; chooser?: boolean; editable?: boolean; lockShown?: boolean; strayLock?: boolean } = {}) => `<!doctype html><body>
+// Also always present, as in web 910b660: the hidden Connect QR input (x-if connectStep === 1 inside an x-show modal) and the
+// personal WApp image input (no x-if), both ENABLED; they are unrelated to workspace composer attachments.
+const composerFixture = (o: { opens?: boolean; chooser?: boolean; editable?: boolean; lockShown?: boolean; strayLock?: boolean; attachment?: 'disabled' | 'enabled' | 'missing' } = {}) => `<!doctype html><body>
   <style>.hidden { display: none }</style>
+  <div class="modal connect-modal hidden"><label>Scan workspace QR image <input type="file" accept="image/*" /></label></div>
+  <input id="personal-wapp-image" type="file" accept="image/png,image/jpeg,image/gif,image/webp" />
   <button type="button" class="deck-new-thread-button" aria-label="New thread">+</button>
   ${o.strayLock ? '<p class="thread-composer-status" data-testid="e1-composer-locked" role="status">locked</p>' : ''}
   <div class="modal write-context-modal hidden" id="wc">
@@ -143,7 +147,9 @@ const composerFixture = (o: { opens?: boolean; chooser?: boolean; editable?: boo
   <div class="chat-thread-modal-backdrop hidden" id="bd"><div class="chat-thread-panel thread-create-mode" role="dialog">
     <button class="thread-close-btn" type="button">&times;</button>
     <p class="thread-composer-status ${o.lockShown === false ? 'hidden' : ''}" data-testid="e1-composer-locked" role="status">This encrypted workspace is locked</p>
-    <div class="chat-input" data-chat-composer="thread" contenteditable="${o.editable ? 'true' : 'false'}" role="textbox"></div></div></div>
+    <div class="chat-input" data-chat-composer="thread" contenteditable="${o.editable ? 'true' : 'false'}" role="textbox"></div>
+    <div class="chat-composer-menu"><div class="chat-composer-menu-popover hidden" role="menu">${o.attachment === 'missing' ? '' : `<label class="chat-composer-file-action" role="menuitem">
+      <input type="file" ${o.attachment === 'enabled' ? '' : 'disabled'} multiple aria-label="Choose photos or files to attach to reply" /></label>`}</div></div></div></div>
   <script>
     window.log = [];
     const $ = (s) => document.querySelector(s);
@@ -178,6 +184,24 @@ describe('expectNewThreadComposerLocked: lock asserted only inside the open New 
       expect(await expectNewThreadComposerLocked(profile, 2_000).then(() => null, (e: Error) => e.message)).toContain('editable (contenteditable=true)');
     });
   }, 30_000);
+  test('workspace attachment input ENABLED in the open composer: fails (unrelated enabled QR/personal inputs do not matter)', async () => {
+    await withPage(composerFixture({ attachment: 'enabled' }), async (profile, page) => {
+      expect(await page.locator('input[type="file"]:enabled').count()).toBe(3); // the old global count: QR + personal + attachment
+      expect(await expectNewThreadComposerLocked(profile, 2_000).then(() => null, (e: Error) => e.message)).toContain('composer attachment input is enabled while locked');
+    });
+  }, 30_000);
+  test('unrelated QR/personal file inputs enabled, workspace attachment disabled: passes (the removed global count would have failed)', async () => {
+    await withPage(composerFixture(), async (profile, page) => {
+      expect(await page.locator('input[type="file"]:enabled').count()).toBe(2); // old M1.6 check: guaranteed false failure
+      await expectNewThreadComposerLocked(profile, 5_000);
+      expect(await log(page)).toEqual(['new-thread', 'close']);
+    });
+  }, 30_000);
+  test('no attachment input in the open composer: fails (present+disabled is required)', async () => {
+    await withPage(composerFixture({ attachment: 'missing' }), async (profile) => {
+      expect(await expectNewThreadComposerLocked(profile, 2_000).then(() => null, (e: Error) => e.message)).toContain('expected exactly one in the open New thread composer, found 0');
+    });
+  }, 30_000);
   test('open composer without the lock status: fails', async () => {
     await withPage(composerFixture({ lockShown: false }), async (profile) => {
       expect(await expectNewThreadComposerLocked(profile, 2_000).then(() => null, (e: Error) => e.message)).toContain('composer-locked status not shown');
@@ -186,8 +210,15 @@ describe('expectNewThreadComposerLocked: lock asserted only inside the open New 
 });
 
 describe('checkAccessAfterGrant', () => {
-  test('uses the join banner Check access while it is shown', async () => {
-    await withPage(`<!doctype html><body><button type="button" data-testid="e1-check-access" onclick="window.clicked = true">Check access</button></body>`, async (profile, page) => {
+  test('uses the join banner Check access while it is shown (success: banner hides, the manual sync completes and is closed)', async () => {
+    // Full banner/modal behaviour (errors, terminal states) is covered in sync-modal.test.ts.
+    const html = `<!doctype html><body><style>.hidden { display: none }</style>
+      <section data-testid="e1-join-banner" id="b"><button type="button" data-testid="e1-check-access">Check access</button></section>
+      <div class="sync-progress-modal-overlay hidden" id="m"><div class="sync-progress-modal"><div class="sync-progress-modal-header"><h2>Full workspace sync</h2>
+        <button type="button" class="modal-close" onclick="document.getElementById('m').classList.add('hidden')">&times;</button></div>
+        <p class="sync-progress-modal-copy">Full sync complete.</p></div></div>
+      <script>document.querySelector('[data-testid=e1-check-access]').onclick = () => { window.clicked = true; document.getElementById('b').classList.add('hidden'); document.getElementById('m').classList.remove('hidden'); };</script></body>`;
+    await withPage(html, async (profile, page) => {
       expect(await checkAccessAfterGrant(profile)).toBe('banner');
       expect(await page.evaluate(() => (window as never as { clicked?: boolean }).clicked)).toBe(true);
     });
@@ -207,6 +238,9 @@ describe('contract', () => {
     const html = [UI.workspaceSwitcher.marker, UI.addWorkspace.marker, UI.connectSessionIdentity.marker, UI.threadCreatePanel.marker, UI.threadCreateComposer.marker].join('\n');
     const { missing } = checkSelectors(html);
     for (const key of ['workspaceSwitcher', 'addWorkspace', 'connectSessionIdentity', 'threadCreatePanel', 'threadCreateComposer'] as const) expect(missing).not.toContain(key);
+    expect(checkSelectors(UI.threadAttachmentInput.marker).present).toContain('threadAttachmentInput');
+    expect(checkSelectors(UI.threadAttachmentInput.marker + UI.threadAttachmentInput.marker).missing).toContain('threadAttachmentInput');
+    for (const id of ['M1.3', 'M1.6'] as const) expect(STEPS.find((s) => s.id === id)!.needs).toContain('threadAttachmentInput');
     expect(checkSelectors(`${UI.addWorkspace.marker}${UI.addWorkspace.marker}`).missing).toContain('addWorkspace');
   });
 });

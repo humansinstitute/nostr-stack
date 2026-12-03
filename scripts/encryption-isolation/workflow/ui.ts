@@ -251,6 +251,13 @@ export async function expectNewThreadComposerLocked(profile: Profile, timeout = 
   await panel.locator(UI.composerLocked.selector).first().waitFor({ state: 'visible', timeout }).catch(() => { throw new Error('composer-locked status not shown in the open New thread composer'); });
   const editable = await composer.getAttribute('contenteditable');
   if (editable !== 'false') throw new Error(`thread composer is editable (contenteditable=${editable}) while locked`);
+  // The workspace composer attachment control: the reply attachment input of THIS open composer (inside its menu popover,
+  // so it is read, not opened). Exactly one, and disabled. Unrelated file inputs elsewhere (QR scan, personal WApp image,
+  // workspace avatar) are deliberately not counted.
+  const attachment = panel.locator(UI.threadAttachmentInput.selector);
+  const attachments = await attachment.count();
+  if (attachments !== 1) throw new Error(`composer attachment input: expected exactly one in the open New thread composer, found ${attachments}`);
+  if (!(await attachment.isDisabled())) throw new Error('composer attachment input is enabled while locked');
   await closeOpenThread(profile);
 }
 
@@ -260,7 +267,17 @@ export async function expectNewThreadComposerLocked(profile: Profile, timeout = 
  */
 export async function checkAccessAfterGrant(profile: Profile): Promise<'banner' | 'settings'> {
   const banner = profile.page.locator(`${UI.checkAccess.selector}:visible`).first();
-  if (await banner.count()) { await banner.click(); return 'banner'; }
+  if (await banner.count()) {
+    // The banner hides only when access is current (the pending invite is cleared); an error stays in the banner.
+    await banner.click();
+    const joinBanner = $(profile, 'joinBanner').first();
+    await waitUntil(async () => !(await joinBanner.isVisible()) || Boolean(await visibleAccessError(joinBanner)), 30_000, `the banner Check access result for ${profile.name}`)
+      .catch(() => { throw new Error('banner Check access: access did not become current within the bound (still waiting)'); });
+    const error = await visibleAccessError(joinBanner);
+    if (error) throw new Error(`Check access reported: ${error}`);
+    await finishManualSync(profile, { required: true });
+    return 'banner';
+  }
   await syncAndAwaitState(profile);
   return 'settings';
 }
@@ -392,12 +409,68 @@ export async function waitUntil(condition: () => boolean | Promise<boolean>, tim
   throw new Error(`timed out waiting for ${what}`);
 }
 
-/** Check access, then wait for a fresh encryption-state response body (policy generation evidence). */
-export async function syncAndAwaitState(profile: Profile) {
+/**
+ * The manual full sync that a SUCCESSFUL Check access starts (syncE1Access -> syncNow) shows the "Full workspace sync" modal,
+ * which stays open after completion and intercepts every click. Close it through its normal × only after a clean completion:
+ * the visible label reads "Full sync complete.", no visible sync error and no family row in error. An error or any other
+ * terminal state fails WITHOUT closing (the modal stays for evidence); a busy modal is waited on (bounded), never hidden.
+ * `required`: the caller knows access succeeded, so the modal must appear; otherwise its absence returns 'none'.
+ */
+export async function finishManualSync(profile: Profile, options: { required?: boolean; appearTimeout?: number; doneTimeout?: number } = {}): Promise<'closed' | 'none'> {
+  const { required = false, appearTimeout = 10_000, doneTimeout = 120_000 } = options;
+  const overlay = profile.page.locator(UI.syncModal.selector).filter({ visible: true }).first();
+  if (!(await overlay.waitFor({ state: 'visible', timeout: appearTimeout }).then(() => true, () => false))) {
+    if (required) throw new Error('Check access succeeded but the manual sync modal did not appear within the bound');
+    return 'none';
+  }
+  const close = profile.page.locator(UI.syncModalClose.selector).filter({ visible: true }).first();
+  await close.waitFor({ state: 'visible', timeout: doneTimeout }).catch(() => { throw new Error('manual sync did not reach a terminal phase within the bound'); });
+  const label = ((await overlay.locator('.sync-progress-modal-copy').first().textContent().catch(() => '')) ?? '').trim();
+  const errorShown = (await overlay.locator('.sync-error-text').filter({ visible: true }).count()) > 0;
+  const failedFamilies = await overlay.locator('.sync-progress-family-row[data-status="error"]').count();
+  if (label !== 'Full sync complete.' || errorShown || failedFamilies) {
+    throw new Error(`manual sync did not complete cleanly (label "${label || 'none'}", ${errorShown ? 'sync error shown' : 'no sync error'}, ${failedFamilies} failed families); modal left open`);
+  }
+  await close.click();
+  await overlay.waitFor({ state: 'hidden', timeout: 15_000 }).catch(() => { throw new Error('manual sync modal stayed open after its close'); });
+  return 'closed';
+}
+
+/** Visible encryption error text in a container (app copy only: e1PanelError / e1SecurityAlert). */
+async function visibleAccessError(scope: Locator): Promise<string> {
+  const alert = scope.locator('p.access-alert-error[role="alert"]').filter({ visible: true }).first();
+  return (await alert.count()) ? ((await alert.textContent().catch(() => '')) ?? '').trim() : '';
+}
+
+/**
+ * A normal Check access click whose outcome is not asserted (e.g. a removed member's denied re-check): when a manual sync
+ * does start it must still finish cleanly and is closed; when none starts, nothing else happens.
+ */
+export async function clickSyncControl(profile: Profile, key: 'sync' | 'checkAccess') {
+  await $(profile, key).first().click();
+  return finishManualSync(profile);
+}
+
+const CURRENT_KEY_NOTICE = 'This device holds the current workspace key.';
+
+/**
+ * Settings > Encryption Check access, then a fresh encryption-state response (policy generation evidence) and the card's
+ * result: an error is reported verbatim; "holds the current workspace key" means syncNow started the manual sync, which must
+ * finish cleanly and is closed; any other result returns without a modal (no success path).
+ */
+export async function syncAndAwaitState(profile: Profile): Promise<string> {
   const before = profile.stateBodies.length;
   await openPanel(profile);
   await $(profile, 'sync').click();
   await waitUntil(() => profile.stateBodies.length > before, 30_000, `a fresh encryption state response for ${profile.name}`);
+  const card = $(profile, 'accessCard').first();
+  const notice = $(profile, 'notice').filter({ visible: true }).first();
+  await waitUntil(async () => Boolean(await visibleAccessError(card)) || (await notice.count()) > 0, 30_000, `a Check access result for ${profile.name}`);
+  const error = await visibleAccessError(card);
+  if (error) throw new Error(`Check access reported: ${error}`);
+  const result = ((await notice.textContent().catch(() => '')) ?? '').trim();
+  if (result === CURRENT_KEY_NOTICE) await finishManualSync(profile, { required: true });
+  return result;
 }
 
 /** Members list (admins): Manage Workspace -> Groups & Members -> members sub-tab. */
@@ -617,7 +690,7 @@ export async function expectRecordRendered(profile: Profile, recordId: string, t
  * thread). Every local action uses the remaining budget; only an actually shown access gate (passAccessGate) keeps its own
  * bounded wait, so this phase is bounded by `timeout` plus, at most, that gate's own bound.
  */
-export async function openRecentConversation(profile: Profile, channelLabel = 'general', timeout = 90_000) {
+export async function openRecentConversation(profile: Profile, channelLabel = 'general', timeout = 90_000, expectedText?: string) {
   const deadline = Date.now() + timeout;
   const left = () => Math.max(1, deadline - Date.now());
   const close = profile.page.locator(`${UI.threadClose.selector}:visible`).first();
@@ -626,9 +699,13 @@ export async function openRecentConversation(profile: Profile, channelLabel = 'g
     await profile.page.locator('.chat-thread-modal-backdrop:visible').first().waitFor({ state: 'hidden', timeout: left() });
   }
   await passAccessGate(profile);
-  const rows = profile.page.locator(`${UI.recentChannelRow.selector}:visible`).filter({ hasText: `# ${channelLabel}` });
-  if (!(await rows.count())) await $(profile, 'navDeck').first().click({ timeout: left() });
-  await rows.first().waitFor({ state: 'visible', timeout: left() });
+  // With expectedText, the row is ready only once it SHOWS that text (decrypted latest thread); a click before that no-ops.
+  const labelled = profile.page.locator(`${UI.recentChannelRow.selector}:visible`).filter({ hasText: `# ${channelLabel}` });
+  const rows = expectedText ? labelled.filter({ hasText: expectedText }) : labelled;
+  if (!(await labelled.count())) await $(profile, 'navDeck').first().click({ timeout: left() });
+  await rows.first().waitFor({ state: 'visible', timeout: left() }).catch(() => {
+    throw new Error(`Recent channels: no visible '# ${channelLabel}' row${expectedText ? ' showing the expected text' : ''} within the budget`);
+  });
   const count = await rows.count();
   if (count !== 1) throw new Error(`Recent channels: expected exactly one visible '# ${channelLabel}' row, found ${count}`);
   await rows.first().click({ timeout: left() });
@@ -643,28 +720,72 @@ export function resolveThreadLink(threadPath: string, profileOrigin: string): st
   return url.toString();
 }
 
+/** Route evidence without content: the path plus query parameter NAMES, with values kept only when they are UUIDs. */
+export function routeEvidence(url: string): string {
+  try {
+    const parsed = new URL(url);
+    const query = [...parsed.searchParams.entries()].map(([key, value]) => (UUID_RE.test(value) ? `${key}=${value}` : key));
+    return `${parsed.pathname}${query.length ? `?${query.join('&')}` : ''}`;
+  } catch { return 'unparseable'; }
+}
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 /**
- * The ORIGINAL message (exact record id) through normal UI in two fully awaited, sequential phases (no overlapping actions):
- * (1) the Recent channels row, budget min(remaining, 30s); (2) only if (1) failed or did not show the record, the creator's
- * captured thread link on this profile's origin with the remaining budget. Honest bound: `timeout` plus, at most, an
- * actually shown access gate's own wait inside phase (1). Only the exact record id by the author can pass.
+ * The Deck Inbox CHAT card of one thread, opened by a normal click once it is ready: exactly one visible card that SHOWS
+ * the expected text (one card per thread, so an older original keeps its own card after newer threads; before decryption
+ * the card does not show the text and a click would no-op). Errors carry counts only, never the text.
  */
-export async function expectOriginalMessage(profile: Profile, recordId: string, text: string, npub: string, threadPath: string | null, timeout = 90_000) {
+export async function openInboxConversation(profile: Profile, expectedText: string, timeout = 90_000) {
   const deadline = Date.now() + timeout;
   const left = () => Math.max(1, deadline - Date.now());
-  const phaseEnd = Date.now() + Math.min(left(), 30_000);
-  const phaseLeft = () => Math.max(1, phaseEnd - Date.now());
-  let viaRecent = false;
+  await closeOpenThread(profile);
+  await passAccessGate(profile);
+  const cards = profile.page.locator(UI.inboxChatCard.selector).filter({ visible: true });
+  if (!(await cards.count())) await $(profile, 'navDeck').first().click({ timeout: left() });
+  const ready = cards.filter({ hasText: expectedText });
+  await ready.first().waitFor({ state: 'visible', timeout: left() }).catch(async () => {
+    throw new Error(`Inbox: no visible chat card shows the expected text within the budget (${await cards.count()} chat cards visible)`);
+  });
+  const count = await ready.count();
+  if (count !== 1) throw new Error(`Inbox: expected exactly one visible chat card showing the expected text, found ${count}`);
+  await ready.first().click({ timeout: left() });
+}
+
+/** Rendered E1 state of one record id (ids and states only): visible/hidden, data-e1-state, whether the author matches. */
+async function recordStateEvidence(profile: Profile, recordId: string, npub: string): Promise<string> {
+  const rows = profile.page.locator(`[data-record-id="${recordId}"]`);
+  const count = await rows.count().catch(() => 0);
+  const states: string[] = [];
+  for (let i = 0; i < Math.min(count, 5); i += 1) {
+    const row = rows.nth(i);
+    const visible = await row.isVisible().catch(() => false);
+    const state = (await row.getAttribute('data-e1-state').catch(() => null)) ?? 'none';
+    const author = await row.getAttribute('data-author-npub').catch(() => null);
+    states.push(`${visible ? 'visible' : 'hidden'}:${state}:author-${author ? (author === npub ? 'match' : 'other') : 'none'}`);
+  }
+  return count ? states.join(',') : 'not rendered';
+}
+
+/**
+ * The ORIGINAL message (exact record id, verified, by the author) through the normal Deck Inbox CHAT card of its thread.
+ * One path, one budget; there is no reload or captured-URL fallback (a Deck send never writes the thread into the route).
+ * A failure names the stage, the route (path and UUID values only) and the record's rendered state; no content.
+ */
+export async function expectOriginalMessage(profile: Profile, recordId: string, text: string, npub: string, timeout = 90_000): Promise<'inbox-card'> {
+  if (!UUID_RE.test(recordId)) throw new Error('expectOriginalMessage needs the record UUID');
+  const deadline = Date.now() + timeout;
+  const left = () => Math.max(1, deadline - Date.now());
   try {
-    await openRecentConversation(profile, 'general', phaseLeft());
-    await expectRecordRendered(profile, recordId, text, npub, phaseLeft());
-    viaRecent = true;
-  } catch { viaRecent = false; }
-  if (viaRecent) return 'recent-row';
-  if (!threadPath) throw new Error('original message not visible via the Recent channels row and no captured thread link');
-  await profile.page.goto(resolveThreadLink(threadPath, profile.origin), { waitUntil: 'domcontentloaded', timeout: left() });
-  await expectRecordRendered(profile, recordId, text, npub, left());
-  return 'thread-link';
+    await openInboxConversation(profile, text, left());
+  } catch (error) {
+    throw new Error(`original message ${recordId}: ${(error as Error).message.split('\n')[0]} [route ${routeEvidence(profile.page.url())}]`);
+  }
+  try {
+    await expectRecordRendered(profile, recordId, text, npub, left());
+  } catch {
+    throw new Error(`original message ${recordId}: the opened view has no visible verified row by the author (rendered: ${await recordStateEvidence(profile, recordId, npub)}) [route ${routeEvidence(profile.page.url())}]`);
+  }
+  return 'inbox-card';
 }
 
 export async function expectRendered(profile: Profile, text: string, npub?: string, timeout = 60_000) {

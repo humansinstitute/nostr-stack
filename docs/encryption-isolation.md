@@ -194,6 +194,21 @@ bun scripts/encryption-isolation/enc-iso.ts model-hold <run> hold|release|status
   4. **After the grant (M1.4):** the banner's Check access while it is still shown, otherwise Settings > Encryption Check access.
 
   No store injection, backend seeding or API shortcut is used, and access control and grants are unchanged. Whether a member without a grant sees exactly one writable channel in the chooser depends on the workspace and is reported by the step if not.
+- **Composer attachments, not Files (known limit).**
+  - M1.3 and M1.6 assert the workspace composer attachment control inside the open New thread composer: the reply attachment input is present and disabled.
+  - Unrelated file inputs (Connect QR scan, personal WApp image, workspace avatar) are not counted.
+  - The Files section upload is not UI-guarded in encrypted workspaces; refusal is enforced by the central E1 request gate. No runtime file or media upload is qualified by this workflow.
+- **Check access finishes the manual sync through its normal close.**
+  - A SUCCESSFUL Check access (the banner hides, or the card reads "This device holds the current workspace key.") starts a manual full sync (`syncE1Access` → `syncNow`). Its "Full workspace sync" modal stays open after completion and intercepts every click.
+  - The driver waits (bounded) for it and closes it once through its × only after a clean completion: the label reads "Full sync complete.", no sync error is shown and no family row is in error.
+  - Any other terminal state, or a missing modal after a known success, fails with the modal left open.
+  - A Check access error is reported verbatim.
+  - There is no forced click and no store write.
+  - After the grant (M1.4), the encryption card must read "Key held on this device" before any further B step. B's status reads "Locked" after a boot until Check access.
+- **Original message (M1.4, M1.7, M1.9).** The exact original record is opened through its thread's Deck Inbox CHAT card. The Inbox keeps one card per thread, so an older original keeps its own card after later threads, such as the post-roll message. The driver waits, within the step budget, for exactly one visible chat card that SHOWS the expected text (before decryption a click no-ops), clicks it once, then requires the exact record id, `verified`, by the author.
+  - There is no reload or captured-URL fallback: a Deck send never writes the thread into the route (`syncRoute: false`).
+  - Failures name the stage, the route (path and UUID values only) and the record's rendered state, never content.
+  - Recent channels shows only a channel's latest thread, so it is used only for that (M1.8), and also only once its row shows the expected text.
 - **Restricted executor.** For the bot milestone, initialise with `--with-model --e1-executor`. The Autopilot then gets `WINGMAN_E1_RESTRICTED_EXECUTOR_HOST=1`, which means no native agent sessions on that instance. `up` checks that `pi` and `node` resolve inside the image.
 
 - **Run guard.** Only `egress-v1` runs are accepted. The web source must be the gated isolated checkout, never the canonical live-watched one (a symlink to it counts as the canonical one).
