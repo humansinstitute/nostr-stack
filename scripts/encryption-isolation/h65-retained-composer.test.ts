@@ -70,7 +70,7 @@ describe('H65 retained new-thread composer (exact lost-write context; ONE Send a
     const opened = { ...good(), deckThreadComposerOpen: false, deckThreadCreateRequestId: '', activeThreadId: REC, deckThreadTowerId: TH, deckThreadChannelId: CH };
     const want = { workspaceId: WS, recordId: REC, threadUuid: TH, channelId: CH };
     await withPage(page(opened, []), async (p) => { expect(await readOpenedThread(profile(p), want)).toEqual({ composerClosed: true, activeThreadIsRecord: true, towerThreadIsM: true, channelIsM: true, workspace: true }); });
-    const misses: [Partial<Store>, string][] = [[{ deckThreadComposerOpen: true }, 'composerClosed'], [{ deckThreadCreateRequestId: REC }, 'composerClosed'],
+    const misses: [Partial<Store>, string][] = [[{ deckThreadComposerOpen: true }, 'composerClosed'], [{ deckThreadComposerOpen: undefined }, 'composerClosed'], [{ deckThreadCreateRequestId: REC }, 'composerClosed'],
       [{ activeThreadId: randomUUID() }, 'activeThreadIsRecord'], [{ deckThreadTowerId: randomUUID() }, 'towerThreadIsM'], [{ deckThreadChannelId: randomUUID() }, 'channelIsM'], [{ currentWorkspace: { workspaceId: randomUUID() } }, 'workspace']];
     for (const [patch, key] of misses) await withPage(page({ ...opened, ...patch }, []), async (p) => { expect((await readOpenedThread(profile(p), want) as any)[key]).toBe(false); });
   }, 60_000);

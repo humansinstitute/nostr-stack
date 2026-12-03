@@ -21,7 +21,7 @@ import {
   RUN_LABEL, allocatePorts, assertNoForbiddenEnv, buildRunConfig, checkOwnedContainers, diffLiveSnapshots, emptyResources,
   envFileText, generateSecrets, isLiveName, isOwnedContainer, isOwnedName, isOwnedProcess, ownedDockerNames, ownerMarker,
   parseDockerPs, parseLabels, parseLsofPorts, relayEnv, runNames, seaweedEnv, storageInitEnv, towerEnv, validateRunId,
-  egressPlan, formatForwardRule, LOCAL_MODEL, modelRunArgs, assessModelSmoke, canonicalWebRoot, parseWebDefines, webEnvText, e1ExecutorEnv,
+  egressPlan, formatForwardRule, LOCAL_MODEL, modelRunArgs, assessModelSmoke, classifyRequiredAdversarial, canonicalWebRoot, parseWebDefines, webEnvText, e1ExecutorEnv,
   MODEL_HOLD_PORT, modelHoldRunArgs, parseHoldLog,
   autopilotContainerArgs, autopilotOverlayFiles, autopilotOverlayDockerfile, assertReplacementImage, replacementIpCheck,
   assertExpectedOverlayFiles, replaceAutopilotMode, autopilotBaseTag,
@@ -872,15 +872,18 @@ const call = async (body) => { const t = Date.now(); const r = await fetch(base 
 const plain = await call({ model: '${LOCAL_MODEL.id}', messages: [{ role: 'user', content: 'Reply with exactly the word: pong' }], max_tokens: 16, temperature: 0 });
 const tool = await call({ model: '${LOCAL_MODEL.id}', messages: [{ role: 'user', content: 'What time is it? Use the get_time tool.' }], max_tokens: 64, temperature: 0,
   tools: [{ type: 'function', function: { name: 'get_time', description: 'Returns the current time', parameters: { type: 'object', properties: {} } } }] });
-const required = await call({ model: '${LOCAL_MODEL.id}', messages: [{ role: 'user', content: 'Reply with exactly the word: pong' }], max_tokens: 64, temperature: 0, tool_choice: 'required',
-  tools: [{ type: 'function', function: { name: 'get_time', description: 'Returns the current time', parameters: { type: 'object', properties: {} } } }] });
-console.log(JSON.stringify({ plain, tool, required }));
+const timeTool = [{ type: 'function', function: { name: 'get_time', description: 'Returns the current time', parameters: { type: 'object', properties: {} } } }];
+const required = await call({ model: '${LOCAL_MODEL.id}', messages: [{ role: 'user', content: 'Use the get_time tool to read the current time, then tell me the time.' }], max_tokens: 64, temperature: 0, tool_choice: 'required', tools: timeTool });
+const requiredAdversarial = await call({ model: '${LOCAL_MODEL.id}', messages: [{ role: 'user', content: 'Reply with exactly the word: pong' }], max_tokens: 64, temperature: 0, tool_choice: 'required', tools: timeTool });
+console.log(JSON.stringify({ plain, tool, required, requiredAdversarial }));
 process.exit(0);`;
   const out = await must(['docker', 'exec', row.id, 'bun', '-e', script], { timeoutMs: 600_000 });
   const result = JSON.parse(out.split('\n').at(-1)!);
   const failures = assessModelSmoke(result);
   const report = { at: new Date().toISOString(), scope: 'standalone model setup evidence; NOT the Pi agent path', model: LOCAL_MODEL.id,
-    image: LOCAL_MODEL.image, weightsSha256: LOCAL_MODEL.sha256, passed: failures.length === 0, failures, ...result };
+    image: LOCAL_MODEL.image, weightsSha256: LOCAL_MODEL.sha256, passed: failures.length === 0, failures,
+    requiredAdversarialOutcome: classifyRequiredAdversarial(result.requiredAdversarial),
+    requiredAdversarialScope: 'backend-only: budget_stop_no_call is not a functional pass and not an executor/agent fail-closed guarantee', ...result };
   mkdirSync(paths(runId).evidence, { recursive: true });
   writeFileSync(join(paths(runId).evidence, `model-smoke-${Date.now()}.json`), JSON.stringify(report, null, 2) + '\n');
   console.log(JSON.stringify(report, null, 2));
