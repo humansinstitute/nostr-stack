@@ -14,6 +14,9 @@ export class Session {
   readonly secretsInMemory: string[] = [];
   /** Called before a failing step is recorded (visible-state capture while the pages are still open). */
   onFailure: ((id: string) => Promise<void>) | null = null;
+  /** Opt-in: after the first failure, later steps are recorded 'blocked' without running their bodies (unless { always: true }). */
+  haltOnFailure = false;
+  private haltedBy: string | null = null;
 
   constructor(readonly canaries: Canaries, readonly missing: readonly UiKey[]) {}
 
@@ -25,7 +28,7 @@ export class Session {
     return out.slice(0, 600);
   }
 
-  async step(id: string, body: () => Promise<string | void>) {
+  async step(id: string, body: () => Promise<string | void>, options: { always?: boolean } = {}) {
     const spec = STEPS.find((s) => s.id === id);
     if (!spec) throw new Error(`unknown step ${id}`);
     const at = new Date().toISOString();
@@ -36,6 +39,7 @@ export class Session {
     };
     const missing = spec.needs.filter((key) => this.missing.includes(key));
     if (missing.length) return record('blocked', `missing UI selectors: ${missing.join(', ')}`);
+    if (this.haltOnFailure && this.haltedBy && !options.always) return record('blocked', `halted after first failure (${this.haltedBy}); body not run`);
     const prerequisite = prerequisiteBlock(spec, this.results);
     if (prerequisite) return record('blocked', prerequisite);
     try {
@@ -43,6 +47,7 @@ export class Session {
     } catch (error) {
       if (this.onFailure) await this.onFailure(id).catch(() => {});
       record('fail', (error as Error).message);
+      if (this.haltOnFailure && !this.haltedBy && !options.always) this.haltedBy = id;
     }
   }
 }
@@ -260,9 +265,32 @@ export async function expectTaskBody(profile: Profile, taskTitle: string, text: 
 }
 
 /** Document body as rendered in the open document (viewer or editor), opened through the document row. */
-export async function expectDocBody(profile: Profile, docTitle: string, text: string, timeout = 60_000) {
+/**
+ * Documents carry their E1 markers on the open document's header (.doc-editor-header), while the title is the separate
+ * visible H1 and list rows carry no markers. Verified-rendered = a VISIBLE verified header by the author with the EXPECTED
+ * record id (when given) AND the exact visible title. Returns the header's record id (captured by the creator).
+ */
+export async function expectDocRendered(profile: Profile, docTitle: string, npub?: string, timeout = 60_000, expectedDocId?: string): Promise<string> {
+  const author = npub ? `[data-author-npub="${npub}"]` : '';
+  const id = expectedDocId ? `[data-record-id="${expectedDocId}"]` : '';
+  const header = profile.page.locator(`${UI.docHeader.selector}[data-e1-state="verified"]${author}${id}`).filter({ visible: true }).first();
+  await header.waitFor({ state: 'visible', timeout });
+  const escaped = docTitle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  await profile.page.locator(UI.docTitleDisplay.selector).filter({ visible: true }).filter({ hasText: new RegExp(`^\\s*${escaped}\\s*$`) }).first().waitFor({ state: 'visible', timeout });
+  const recordId = (await header.getAttribute('data-record-id')) ?? '';
+  if (!/^[0-9a-f-]{36}$/i.test(recordId)) throw new Error('verified document header exposes no record id');
+  return recordId;
+}
+
+/** Opens the document through its single visible Docs list row with the exact title (normal click), THEN verifies the header id/author, title and body. */
+export async function expectDocBody(profile: Profile, docTitle: string, text: string, timeout = 60_000, expectedDocId?: string, npub?: string) {
   await goDocs(profile);
-  await visibleVerifiedRecord(profile, docTitle).first().click();
+  const rows = profile.page.locator(`${UI.docListItem.selector}:visible`).filter({ hasText: docTitle });
+  await rows.first().waitFor({ state: 'visible', timeout });
+  const count = await rows.count();
+  if (count !== 1) throw new Error(`document list: expected exactly one visible row for the title, found ${count}`);
+  await rows.first().click();
+  await expectDocRendered(profile, docTitle, npub, timeout, expectedDocId);
   await profile.page.locator('[data-testid="doc-body-input"], .doc-preview-surface, .doc-rich-editor').filter({ hasText: text }).first().waitFor({ state: 'visible', timeout });
 }
 
@@ -406,6 +434,67 @@ export function verifiedRecord(profile: Profile, text: string, npub?: string) {
 /** The visible subset of verifiedRecord (a hidden duplicate, e.g. a feed card behind a modal, must not mask a visible match). */
 export function visibleVerifiedRecord(profile: Profile, text: string, npub?: string) {
   return verifiedRecord(profile, text, npub).filter({ visible: true });
+}
+
+/** A visible verified row with this exact record id, by the author, containing the text (never a different/latest record). */
+export async function expectRecordRendered(profile: Profile, recordId: string, text: string, npub: string, timeout = 60_000) {
+  if (!/^[0-9a-f-]{36}$/i.test(recordId)) throw new Error('expectRecordRendered needs the record UUID');
+  await profile.page.locator(`[data-record-id="${recordId}"][data-e1-state="verified"][data-author-npub="${npub}"]`).filter({ visible: true }).filter({ hasText: text }).first().waitFor({ state: 'visible', timeout });
+}
+
+/**
+ * The single visible '# <channel>' Deck Recent channels row (normal click: the app opens the chat view, channel and its
+ * thread). Every local action uses the remaining budget; only an actually shown access gate (passAccessGate) keeps its own
+ * bounded wait, so this phase is bounded by `timeout` plus, at most, that gate's own bound.
+ */
+export async function openRecentConversation(profile: Profile, channelLabel = 'general', timeout = 90_000) {
+  const deadline = Date.now() + timeout;
+  const left = () => Math.max(1, deadline - Date.now());
+  const close = profile.page.locator(`${UI.threadClose.selector}:visible`).first();
+  if (await close.count()) {
+    await close.click({ timeout: left() });
+    await profile.page.locator('.chat-thread-modal-backdrop:visible').first().waitFor({ state: 'hidden', timeout: left() });
+  }
+  await passAccessGate(profile);
+  const rows = profile.page.locator(`${UI.recentChannelRow.selector}:visible`).filter({ hasText: `# ${channelLabel}` });
+  if (!(await rows.count())) await $(profile, 'navDeck').first().click({ timeout: left() });
+  await rows.first().waitFor({ state: 'visible', timeout: left() });
+  const count = await rows.count();
+  if (count !== 1) throw new Error(`Recent channels: expected exactly one visible '# ${channelLabel}' row, found ${count}`);
+  await rows.first().click({ timeout: left() });
+  await profile.page.locator('.chat-thread-modal-backdrop:visible').first().waitFor({ state: 'visible', timeout: Math.min(left(), 30_000) }).catch(() => {});
+}
+
+/** The creator's captured thread link resolved on THIS profile's origin; any link pointing elsewhere is refused. */
+export function resolveThreadLink(threadPath: string, profileOrigin: string): string {
+  const base = new URL(profileOrigin);
+  const url = new URL(threadPath, base);
+  if (url.origin !== base.origin) throw new Error(`thread link resolves to ${url.origin}, not this profile's origin ${base.origin}`);
+  return url.toString();
+}
+
+/**
+ * The ORIGINAL message (exact record id) through normal UI in two fully awaited, sequential phases (no overlapping actions):
+ * (1) the Recent channels row, budget min(remaining, 30s); (2) only if (1) failed or did not show the record, the creator's
+ * captured thread link on this profile's origin with the remaining budget. Honest bound: `timeout` plus, at most, an
+ * actually shown access gate's own wait inside phase (1). Only the exact record id by the author can pass.
+ */
+export async function expectOriginalMessage(profile: Profile, recordId: string, text: string, npub: string, threadPath: string | null, timeout = 90_000) {
+  const deadline = Date.now() + timeout;
+  const left = () => Math.max(1, deadline - Date.now());
+  const phaseEnd = Date.now() + Math.min(left(), 30_000);
+  const phaseLeft = () => Math.max(1, phaseEnd - Date.now());
+  let viaRecent = false;
+  try {
+    await openRecentConversation(profile, 'general', phaseLeft());
+    await expectRecordRendered(profile, recordId, text, npub, phaseLeft());
+    viaRecent = true;
+  } catch { viaRecent = false; }
+  if (viaRecent) return 'recent-row';
+  if (!threadPath) throw new Error('original message not visible via the Recent channels row and no captured thread link');
+  await profile.page.goto(resolveThreadLink(threadPath, profile.origin), { waitUntil: 'domcontentloaded', timeout: left() });
+  await expectRecordRendered(profile, recordId, text, npub, left());
+  return 'thread-link';
 }
 
 export async function expectRendered(profile: Profile, text: string, npub?: string, timeout = 60_000) {
