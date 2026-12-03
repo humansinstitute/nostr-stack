@@ -87,8 +87,9 @@ The policy is container network configuration, so it persists across restarts. `
 `replace-autopilot <run>` activates a reviewed Autopilot source change on an existing run without `up` or `down`:
 - `prepare --revision <commit> --expect-files src/a.ts[,...]` requires a descendant of the active revision whose diff changes only
   runtime sources under `src/` (tests and docs are ignored; dependency, lockfile, recipe, script, deletion or rename changes are
-  refused); the required `--expect-files` pins the exact reviewed file set and refuses any other runtime file. It builds a candidate tag `FROM` the exact recorded run image plus
-  those files (no `RUN`, `--network none`), then verifies, with short-lived network-none probe containers, the revision label, the
+  refused); the required `--expect-files` pins the exact reviewed file set and refuses any other runtime file. It tags the exact recorded run image with an owned local base tag
+  (`<run tag>-base-<id12>`, checked to name that image before and after the build; BuildKit cannot build FROM a bare image id) and
+  builds a candidate tag `FROM` it plus those files (no `RUN`, `--network none`, `--pull=false`), then verifies, with short-lived network-none probe containers, the revision label, the
   same non-root user and uid/gid, Pi and Node versions, command, health check, workdir and env, and each copied file's hash and
   owner/mode (a modified file must match the run image; an added file must be root-owned 644). No run container changes.
 - `activate --image <sha256:id> --confirm-quiesced` (a prepared or backed-up image of the run) backs up `run.json`, `state.json`
