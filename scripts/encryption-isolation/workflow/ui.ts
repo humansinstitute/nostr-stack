@@ -330,12 +330,29 @@ async function clickAvatarEntry(profile: Profile, key: UiKey) {
 }
 
 /**
+ * Harness 44: the Connect modal (e.g. 'Choose or create a workspace' shown to C after the M1.7 account switch, M1-32) is opaque and covers the avatar
+ * menu. When it is visible, close it through its normal × (connectClose -> closeConnectModal), the same control revealInviteLanding uses: ONE click,
+ * then it must be hidden within the bound and must not be visible again right after. No retry, force, unhide or state write; a modal the app keeps
+ * open (closeConnectModal is a no-op while connecting/listing/creating) or reopens fails with that reason.
+ */
+export async function closeConnectModalIfShown(profile: Profile, timeout = 15_000): Promise<boolean> {
+  const close = profile.page.locator(`${UI.connectClose.selector}:visible`);
+  if (!(await close.count())) return false;
+  await close.first().click({ timeout });
+  await close.first().waitFor({ state: 'hidden', timeout }).catch(() => { throw new Error('Connect modal stayed open after its normal close'); });
+  if (await close.count()) throw new Error('Connect modal visible again right after its normal close');
+  return true;
+}
+
+/**
  * Log out through the avatar menu, its only normal control (M1-28: the hidden menu entry was clicked directly and timed out). Leaves an open
- * thread first, then waits for the app's signed-out state, not the click alone: the sign-in button visible and enabled AND the persisted
- * auto-login cleared. Bounded, no retry. An opaque workspace access gate covering the avatar is not handled here (pass it first, normally).
+ * thread and a visible Connect modal first (both cover the avatar), then waits for the app's signed-out state, not the click alone: the sign-in
+ * button visible and enabled AND the persisted auto-login cleared. Bounded, no retry. An opaque workspace access gate covering the avatar is not
+ * handled here (pass it first, normally).
  */
 export async function logout(profile: Profile, timeout = 30_000) {
   await closeOpenThread(profile);
+  await closeConnectModalIfShown(profile);
   await clickAvatarEntry(profile, 'logout');
   const button = $(profile, 'loginExtension').first();
   let last = { button: 'hidden', persisted: true };
