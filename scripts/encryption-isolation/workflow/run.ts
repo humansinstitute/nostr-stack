@@ -236,7 +236,7 @@ async function milestone1(runId: string, flags: Map<string, string>) {
     await session.step('M1.3', async () => {
       // F12: every synthetic identity signs in (durable identity) before it is exposed in an invite.
       await login(B);
-      const link = await invite(A, B, B.npub, session.secretsInMemory);
+      const link = await invite(A, B, B.npub, session.secretsInMemory, { workspaceId, inviterHex: ids.userA.pubkeyHex, trustedTowerOrigin: connectUrl ?? A.origin });
       // Explicit trust decision before any Connect: the invite must name the run's Tower, this workspace and A.
       trustInviteForConnect(link, { workspaceId, inviterHex: ids.userA.pubkeyHex, trustedTowerOrigin: connectUrl ?? A.origin });
       // Harness 35: B is an explicit Contributor (People) BEFORE any key grant, so the locked checks below are
@@ -292,7 +292,7 @@ async function milestone1(runId: string, flags: Map<string, string>) {
     await session.step('M1.6', async () => {
       const C = await open('C', 'webB', extra.userC);
       await login(C);
-      const link = await invite(A, C, C.npub, session.secretsInMemory);
+      const link = await invite(A, C, C.npub, session.secretsInMemory, { workspaceId, inviterHex: ids.userA.pubkeyHex, trustedTowerOrigin: connectUrl ?? A.origin });
       trustInviteForConnect(link, { workspaceId, inviterHex: ids.userA.pubkeyHex, trustedTowerOrigin: connectUrl ?? A.origin });
       // Harness 35: C is a Contributor too but NEVER receives a key grant, so a locked composer and no plaintext
       // below can only come from the crypto gate (a View-only C would be locked by the ACL as well).
@@ -984,7 +984,7 @@ async function failures(runId: string, flags: Map<string, string>) {
       await sendMessage(A, canaries.message);
       await expectRendered(A, canaries.message, A.npub);
       await login(B);
-      await invite(A, B, B.npub, session.secretsInMemory);
+      await invite(A, B, B.npub, session.secretsInMemory, { workspaceId, inviterHex: ids.userA.pubkeyHex, trustedTowerOrigin: connectUrl ?? A.origin });
       await login(B);
       await $(B, 'acceptInvite').click();
       await openPanel(A);

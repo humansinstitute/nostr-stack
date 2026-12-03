@@ -875,12 +875,19 @@ export async function assertNoLocalPlaintext(profile: Profile, scanner: CanarySc
   if (found.length) throw new Error(`plaintext canaries present: ${found.map((h) => `${h.id}@${h.source}`).join(', ')}`);
 }
 
-export async function invite(owner: Profile, recipient: Profile, recipientNpub: string, secretsInMemory: string[]): Promise<string> {
+export async function invite(owner: Profile, recipient: Profile, recipientNpub: string, secretsInMemory: string[], expected: InviteExpectation): Promise<string> {
   await openPanel(owner);
+  // Harness 39: the panel keeps showing the PREVIOUS invite link while a new invite is generated (M1-27: C was navigated to B's M1.3 link,
+  // read before A's invite for C existed). Fence: exact workspace and recipient before the ONE submit; the previous link is kept only in
+  // memory to be refused; the recipient is navigated only after awaitNewInviteLink accepts the new link.
+  const shown = await $(owner, 'accessCard').getAttribute('data-workspace-id');
+  if (shown !== expected.workspaceId) throw new Error(`invite: Encryption panel shows workspace ${shown ?? 'none'}, expected ${expected.workspaceId}`);
+  const previous = await currentInviteLink(owner);
   await $(owner, 'inviteNpub').fill(recipientNpub);
+  if ((await $(owner, 'inviteNpub').inputValue()) !== recipientNpub) throw new Error('invite: recipient input does not hold the exact recipient npub');
+  const since = new Date().toISOString();
   await $(owner, 'inviteSubmit').click();
-  await visible(owner, 'inviteLink');
-  const link = await $(owner, 'inviteLink').inputValue();
+  const link = await awaitNewInviteLink(owner, { ...expected, previous, recipientHex: nip19.decode(recipientNpub).data as string, since });
   secretsInMemory.push(link, new URL(link).hash);
   // The bare token and its decoded invite secret are client-only too (scanned for in every request).
   const token = tokenFromInviteLink(link);
@@ -893,6 +900,90 @@ export async function invite(owner: Profile, recipient: Profile, recipientNpub: 
   return link;
 }
 
+
+export type InviteExpectation = { workspaceId: string; inviterHex: string; trustedTowerOrigin: string };
+
+/** The app's own success text set by e1InviteMember once the new link exists (e1Run clears it when the operation starts). */
+export const INVITE_SUCCESS_NOTICE = 'Send this link to them privately';
+
+async function currentInviteLink(owner: Profile): Promise<string> {
+  const input = $(owner, 'inviteLink').filter({ visible: true });
+  return (await input.count()) ? ((await input.first().inputValue().catch(() => '')) ?? '') : '';
+}
+
+/** Structured fields of an invite anchor (IA) event as defined by the SDK's verifyInviteAnchorEvent (13 strings). Metadata only: the Tower
+ *  already verified and accepted the signed event; this reads its declared fields, it does not re-verify the signature. */
+export type InviteAnchorFields = { id: string; pubkey: string; workspace: string; inviter: string; recipient: string; mode: string };
+export function inviteAnchorFields(event: unknown): InviteAnchorFields | null {
+  if (!event || typeof event !== 'object') return null;
+  const e = event as { id?: unknown; pubkey?: unknown; kind?: unknown; tags?: unknown; content?: unknown };
+  if (typeof e.id !== 'string' || typeof e.pubkey !== 'string' || e.kind !== 9340 || typeof e.content !== 'string') return null;
+  if (JSON.stringify(e.tags) !== JSON.stringify([['protocol', 'nstack-invite-anchor-v1']])) return null;
+  let ia: unknown;
+  try { ia = JSON.parse(e.content); } catch { return null; }
+  if (!Array.isArray(ia) || ia.length !== 13 || !ia.every((v) => typeof v === 'string') || ia[0] !== 'nstack-invite-anchor' || ia[1] !== '1') return null;
+  return { id: e.id, pubkey: e.pubkey, workspace: ia[2], inviter: ia[4], recipient: ia[5], mode: ia[6] };
+}
+
+/** Owner POST to EXACTLY …/workspaces/<workspaceId>/encryption/invite-anchors sent at/after `since` and answered 2xx, as structured IA fields. */
+export function acceptedInviteAnchors(owner: Pick<Profile, 'requests' | 'responses'>, workspaceId: string, since: string): InviteAnchorFields[] {
+  const isAnchorPost = (method: string, url: string) => method === 'POST'
+    && /^\/api\/v4\/flightdeck-pg\/workspaces\/([0-9a-f-]{36})\/encryption\/invite-anchors$/.exec(new URL(url).pathname)?.[1] === workspaceId;
+  return owner.requests.filter((req) => req.at >= since && isAnchorPost(req.method, req.url)).flatMap((req) => {
+    const ok = owner.responses.some((res) => res.at >= req.at && res.url === req.url && isAnchorPost(res.method, res.url) && res.status >= 200 && res.status < 300);
+    if (!ok || !req.body) return [];
+    try { const fields = inviteAnchorFields((JSON.parse(req.body) as { anchor_event?: unknown }).anchor_event); return fields ? [fields] : []; } catch { return []; }
+  });
+}
+
+/**
+ * Completion fence for ONE invite submit (bounded, no retry, no sleep-then-trust). Returns the visible link only when ALL hold:
+ *  - it differs from the link shown before the submit and parses as an invite naming the expected workspace, inviter and Tower
+ *    (a new link naming anything else fails at once);
+ *  - its anchor event id equals the anchor of an owner POST to exactly …/workspaces/<workspaceId>/encryption/invite-anchors answered 2xx
+ *    after the submit, whose structured IA fields are exact: IA[2] = the card's workspace (= token workspace), IA[4] = event pubkey = token
+ *    inviter = expected inviter, IA[5] = the recipient pubkey, IA[6] = 'known_recipient' (the token itself has no recipient field);
+ *  - the app finished the operation: recipient input cleared, the success notice shown, and busy ended (busy-disabled controls enabled).
+ * A visible error in the Encryption card, or a non-2xx POST to this workspace's members / invite-anchors, fails immediately. Errors never
+ * contain the link or token.
+ */
+export async function awaitNewInviteLink(owner: Profile, expected: InviteExpectation & { previous: string; recipientHex: string; since: string }, timeoutMs = 30_000): Promise<string> {
+  const deadline = Date.now() + timeoutMs;
+  const card = $(owner, 'accessCard').filter({ visible: true }).first();
+  const wsPath = `/workspaces/${expected.workspaceId}/`;
+  let last: Record<string, unknown> = {};
+  while (Date.now() < deadline) {
+    const cardError = (await card.count()) ? await visibleAccessError(card) : '';
+    if (cardError) throw new Error(`invite failed in the Encryption card: ${cardError}`);
+    const bad = owner.responses.find((res) => res.at >= expected.since && res.method === 'POST' && new URL(res.url).pathname.includes(wsPath)
+      && /\/(members|encryption\/invite-anchors)$/.test(new URL(res.url).pathname) && (res.status < 200 || res.status >= 300));
+    if (bad) throw new Error(`invite request failed: POST ${new URL(bad.url).pathname.replace(/[0-9a-f-]{36}/g, ':id')} -> ${bad.status}`);
+    const link = await currentInviteLink(owner);
+    const changed = Boolean(link) && link !== expected.previous;
+    let anchorMatches = false; let anchorBound = false;
+    if (changed) {
+      let token: InviteToken;
+      try { token = parseInviteToken(tokenFromInviteLink(link)); } catch { throw new Error('invite: the new link is not a valid invite link'); }
+      const problems = tokenMismatches(token, { workspaceId: expected.workspaceId, inviterHex: expected.inviterHex, towerOrigin: expected.trustedTowerOrigin });
+      if (problems.length) throw new Error(`invite: the new link names a different context: ${problems.join('; ')}`);
+      const anchor = acceptedInviteAnchors(owner, expected.workspaceId, expected.since).find((a) => a.id === token.anchorEventId);
+      anchorMatches = Boolean(anchor);
+      anchorBound = Boolean(anchor && anchor.workspace === expected.workspaceId && anchor.workspace === token.workspaceId
+        && anchor.inviter === anchor.pubkey && anchor.inviter === token.inviterPubkey && anchor.inviter === expected.inviterHex
+        && anchor.recipient === expected.recipientHex && anchor.mode === 'known_recipient');
+    }
+    const npubInput = $(owner, 'inviteNpub').filter({ visible: true });
+    const inputCleared = (await npubInput.count()) === 1 && (await npubInput.first().inputValue().catch(() => 'x')) === '';
+    const notice = $(owner, 'notice').filter({ visible: true });
+    const noticeShown = (await notice.count()) === 1 && ((await notice.first().innerText().catch(() => '')) ?? '').trim().startsWith(INVITE_SUCCESS_NOTICE);
+    const busyEnded = await $(owner, 'inviteKindAgent').first().isEnabled().catch(() => false)
+      && (!(await $(owner, 'refreshPending').count()) || await $(owner, 'refreshPending').first().isEnabled().catch(() => false));
+    last = { changed, anchorMatches, anchorBound, inputCleared, noticeShown, busyEnded };
+    if (changed && anchorMatches && anchorBound && inputCleared && noticeShown && busyEnded) return link;
+    await owner.page.waitForTimeout(250);
+  }
+  throw new Error(`new invite link not ready within ${Math.round(timeoutMs / 1000)}s: ${JSON.stringify(last)}`);
+}
 
 /** Fresh encrypted workspace through Connect > New workspace > Encrypted; returns its UUID from the access card. */
 /** A fresh device whose identity already has workspaces gets the access gate first: leave it through its normal Connect/create escape. */
