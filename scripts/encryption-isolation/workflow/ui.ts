@@ -343,21 +343,27 @@ export async function editTaskDescription(profile: Profile, taskTitle: string, t
 
 /** Document body: mode chip (enter edit, takes the lease) -> type -> mode chip (save and exit). */
 /**
- * Document body edit through the normal mode chip (acquires the edit lease), then whichever editor the app shows:
- * the rich editor, or the block editor (empty doc: its "Start writing…" placeholder; otherwise its single existing
- * block, several -> fail), typing into the block textarea and committing (Ctrl+Enter), then the chip again saves.
+ * Document body edit through the normal mode chip, state-aware: the chip is clicked only when the document is not
+ * already editing (a new document opens editing, so a first chip click would save and exit). Then wait for the held
+ * edit state AND an editable mode ('rich' or 'block'; the 'preview' surface and its placeholder are not ready).
+ * Rich: fill the editor. Block: the "Start writing…" placeholder (empty doc) or its single existing block (several ->
+ * fail), type into the block textarea and commit (Ctrl+Enter). Then the chip saves and exits.
  */
 export async function editDocumentBody(profile: Profile, text: string) {
-  await $(profile, 'docModeChip').first().click();
-  const rich = profile.page.locator(`${UI.docEditor.selector}:visible`).first();
-  const placeholder = profile.page.locator(`${UI.docBlockPlaceholder.selector}:visible`).first();
-  const blocks = profile.page.locator(`${UI.docBlock.selector}:visible`);
-  await rich.or(placeholder).or(blocks.first()).waitFor({ state: 'visible', timeout: 30_000 });
-  await profile.page.waitForFunction(() => (window as any).Alpine?.store?.('chat')?.docEditAccessState === 'editing', null, { timeout: 30_000 })
-    .catch(() => { throw new Error('document did not enter edit mode (edit lease not held)'); });
-  if (await rich.count()) {
+  const docState = () => profile.page.evaluate(() => { const c: any = (window as any).Alpine?.store?.('chat'); return { access: c?.docEditAccessState ?? null, mode: c?.docEditorMode ?? null }; });
+  if ((await docState()).access !== 'editing') await $(profile, 'docModeChip').first().click();
+  await profile.page.waitForFunction(() => { const c: any = (window as any).Alpine?.store?.('chat');
+    return c?.docEditAccessState === 'editing' && (c?.docEditorMode === 'rich' || c?.docEditorMode === 'block'); }, null, { timeout: 30_000 })
+    .catch(async () => { const st = await docState().catch(() => null); throw new Error(`document not editable (edit lease not held or editor not ready): ${JSON.stringify(st)}`); });
+  const { mode } = await docState();
+  if (mode === 'rich') {
+    const rich = profile.page.locator(`${UI.docEditor.selector}:visible`).first();
+    await rich.waitFor({ state: 'visible', timeout: 30_000 });
     await rich.fill(text);
   } else {
+    const placeholder = profile.page.locator(`${UI.docBlockPlaceholder.selector}:visible`).first();
+    const blocks = profile.page.locator(`${UI.docBlock.selector}:visible`);
+    await placeholder.or(blocks.first()).waitFor({ state: 'visible', timeout: 30_000 });
     if (await placeholder.count()) await placeholder.click();
     else {
       const count = await blocks.count();
