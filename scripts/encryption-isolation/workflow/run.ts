@@ -1148,17 +1148,24 @@ async function failures(runId: string, flags: Map<string, string>) {
       for (const variant of TAMPER_VARIANTS) {
         const step: Record<string, unknown> = { variant, stage: 'reload' };
         progress.push(step);
-        await B.page.reload({ waitUntil: 'domcontentloaded' });
-        returns.push(await returnAfterReload(B, workspaceId));
-        step.stage = 'returned';
         // H58 route: capture the authenticated pre-fault cache + render from a clean identity open (outside the strict window, before the fault).
+        // H60: captured BEFORE the per-variant reload. The reload then resets the app's in-memory thread freshness (web tower-sync-service.js:18
+        // familyFreshAt = new Map(); ensureLoaded skips a load inside DETAIL_FAMILY_FRESH_MS), so the tampered open after it must make a real
+        // request (FAILURES-7: a reopen right after this clean load made none). No timing wait, no forced refresh/full sync.
         let routePre: { fp: RootFingerprint; dom: DomFingerprint; rejectionBefore: boolean } | null = null;
         if (variant === 'route') {
           await openConversationByIdentity(B, identity);
           await expectRecordRendered(B, messageId, canaries.message, A.npub, 60_000);
-          routePre = { fp: await readRootFingerprint(B.page, fpInput), dom: await readDomFingerprint(B.page, messageId), rejectionBefore: await rejectionVisible() };
-          step.routePre = { cacheMatchesServer: routePre.fp.containerSha === serverFp.containerSha && routePre.fp.revisionSha === serverFp.revisionSha, verifiedRows: routePre.dom.verifiedRows, rejectionBefore: routePre.rejectionBefore };
+          routePre = { fp: await readRootFingerprint(B.page, fpInput), dom: await readDomFingerprint(B.page, messageId), rejectionBefore: true };
           step.stage = 'route-pre-captured';
+        }
+        await B.page.reload({ waitUntil: 'domcontentloaded' });
+        returns.push(await returnAfterReload(B, workspaceId));
+        step.stage = 'returned';
+        if (routePre) {
+          // H60: "fresh" rejection = absent after the reload (no banner carried over from the pre-capture), then seen after THIS fault.
+          routePre.rejectionBefore = await rejectionVisible();
+          step.routePre = { cacheMatchesServer: routePre.fp.containerSha === serverFp.containerSha && routePre.fp.revisionSha === serverFp.revisionSha, verifiedRows: routePre.dom.verifiedRows, rejectionBefore: routePre.rejectionBefore };
         }
         // The fresh rejection is the one observed after THIS fault (recorded once); the later re-check still requires identical cache + render.
         let rejectionSeenAfterFault = false;
@@ -1242,8 +1249,14 @@ async function failures(runId: string, flags: Map<string, string>) {
         // H55: clean restore BEFORE the next variant: normal identity reopen, a fresh native 200 transcript pull, and the exact original row
         // verified again (id/text/author). If it does not heal, that is a product availability finding (no fresh-profile workaround).
         // Writes here are outside the strict window and are logged separately.
-        const restoreSince = new Date().toISOString();
+        // H60: a normal reload (tamper already removed, strict window already closed) resets the app's in-memory thread freshness, so the
+        // restore open's fresh native 200 does not depend on the 20 s window exceeding the 15 s freshness. restoreSince is taken after the
+        // return so only the restore open's pull counts; reload/return writes are logged with the restore writes (outside the window).
         const restoreStart = B.requests.length;
+        step.stage = 'restore-reload';
+        await B.page.reload({ waitUntil: 'domcontentloaded' });
+        returns.push(await returnAfterReload(B, workspaceId));
+        const restoreSince = new Date().toISOString();
         step.stage = 'restoring';
         await openConversationByIdentity(B, identity);
         await waitUntil(() => nativeTranscript200Since(restoreSince) > 0, 60_000, `a fresh native transcript pull after ${variant}`)
