@@ -199,6 +199,7 @@ export function prerequisiteBlock(step: StepSpec, results: ReadonlyMap<string, S
 }
 
 type TimedUrl = { at: string; url: string };
+type SocketOpen = { at: string; url: string; allowed: boolean };
 type TimedResponse = TimedUrl & { status: number };
 
 // Tower routes that are public by design and carry no workspace data.
@@ -239,6 +240,65 @@ export function unclassifiedAfterRevocation(responses: readonly TimedResponse[],
 /** Positive evidence: at least one fresh request naming a protected id was denied after removal. */
 export function postRevocationDenials(responses: readonly TimedResponse[], ids: ReadonlySet<string>, revokedAt: string): number {
   return responses.filter((r) => r.at > revokedAt && (r.status === 401 || r.status === 403 || r.status === 404) && [...ids].some((id) => r.url.toLowerCase().includes(id))).length;
+}
+
+/** Socket URL for evidence: scheme, host, path and query KEYS only (values, e.g. the Vite dev ws token, are never kept). */
+export function redactSocketUrl(raw: string): string {
+  try {
+    const url = new URL(raw);
+    const keys = [...url.searchParams.keys()];
+    return `${url.protocol}//${url.host}${url.pathname}${keys.length ? `?${keys.map((k) => `${encodeURIComponent(k)}=<redacted>`).join('&')}` : ''}${url.hash ? '#<redacted>' : ''}`;
+  } catch { return 'unparseable'; }
+}
+
+/** The only frames the Vite dev client exchanges on an idle socket (web 9d24b23 served by web-server.mjs; vite 6.4.1 /@vite/client). Exact bytes. */
+const DEV_CLIENT_FRAMES: Readonly<Record<string, string>> = { received: '{"type":"connected"}', sent: '{"type":"ping"}' };
+const DEV_CLIENT_TOKEN = /^[A-Za-z0-9_-]{8,64}$/;
+type SocketFrame = { at: string; url: string; direction: string; payload: string };
+
+/**
+ * Harness 49 rev2: judges WebSockets from the route layer's OPEN log, cross-checked with captured frames, both keyed by exact full URL.
+ * Denied opens (closed by the egress boundary before connecting) are counted separately, not as streams. An allowed URL is dev-client
+ * housekeeping ONLY IF: it is the profile's own web origin mapped http->ws / https->wss, path exactly "/", no credentials or hash, the query is
+ * exactly one `token` parameter (Vite dev ws token); it has at least one frame; EVERY frame is exactly {"type":"connected"} received or
+ * {"type":"ping"} sent; and the received "connected" count equals the number of allowed opens (one per connection). Frames on a URL without an
+ * observed allowed open, zero-frame allowed sockets and everything else are unverified (fail-closed). Reports carry redacted URLs only.
+ */
+export function classifySockets(opens: readonly SocketOpen[], frames: readonly SocketFrame[], webOrigin: string): {
+  unverified: string[]; housekeeping: { socket: string; opens: number; received: number; sent: number }[]; egressDenied: Record<string, number>;
+} {
+  const web = new URL(webOrigin);
+  const expectedProtocol = web.protocol === 'https:' ? 'wss:' : web.protocol === 'http:' ? 'ws:' : '';
+  const egressDenied: Record<string, number> = {};
+  const allowedOpens = new Map<string, number>();
+  for (const open of opens) {
+    if (open.allowed) allowedOpens.set(open.url, (allowedOpens.get(open.url) ?? 0) + 1);
+    else { const label = redactSocketUrl(open.url); egressDenied[label] = (egressDenied[label] ?? 0) + 1; }
+  }
+  const framesByUrl = new Map<string, SocketFrame[]>();
+  for (const frame of frames) framesByUrl.set(frame.url, [...(framesByUrl.get(frame.url) ?? []), frame]);
+  const unverified: string[] = [];
+  const housekeeping: { socket: string; opens: number; received: number; sent: number }[] = [];
+  for (const url of framesByUrl.keys()) if (!allowedOpens.has(url)) unverified.push(`${redactSocketUrl(url)} (frames without an observed allowed open)`);
+  for (const [raw, count] of allowedOpens) {
+    const label = redactSocketUrl(raw);
+    const seen = framesByUrl.get(raw) ?? [];
+    let url: URL;
+    try { url = new URL(raw); } catch { unverified.push(`${label} (unparseable socket URL)`); continue; }
+    const params = [...url.searchParams];
+    const received = seen.filter((f) => f.direction === 'received').length;
+    const problem = !expectedProtocol || url.protocol !== expectedProtocol || url.host !== web.host ? 'not the profile web origin'
+      : url.pathname !== '/' ? 'path is not /'
+      : url.username || url.password || url.hash ? 'credentials or hash'
+      : params.length !== 1 || params[0]![0] !== 'token' || !DEV_CLIENT_TOKEN.test(params[0]![1]) ? 'query is not exactly the dev ws token'
+      : seen.length === 0 ? 'opened, no frames'
+      : seen.some((f) => !Object.hasOwn(DEV_CLIENT_FRAMES, f.direction) || DEV_CLIENT_FRAMES[f.direction] !== f.payload) ? 'frame is not exact dev-client connected/ping'
+      : received !== count ? `connected frames ${received} != allowed opens ${count}`
+      : '';
+    if (problem) { unverified.push(`${label} (${problem})`); continue; }
+    housekeeping.push({ socket: label, opens: count, received, sent: seen.length - received });
+  }
+  return { unverified, housekeeping, egressDenied };
 }
 
 /** Streaming endpoints the profile opened at any time (SSE/WebSocket); frames are not inspectable here. */

@@ -19,7 +19,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { canonicalWebRoot, diffLiveSnapshots, isOwnedProcess, newIdentity, validateRunId, type Identity, type LiveSnapshot, type RunConfig, type RunResources, type RunSecrets } from '../lib';
 import { CanaryScanner, canaryRef, generateCanaries, CANARY_IDS, type Canaries } from './canaries';
-import { STEPS, UI, blockedSteps, checkSelectors, forcedRollProblems, postRevocationDenials, postRevocationLeaks, protectedIds, streamsUsed, unclassifiedAfterRevocation, type StepStatus, type UiKey } from './contract';
+import { STEPS, UI, blockedSteps, checkSelectors, forcedRollProblems, postRevocationDenials, postRevocationLeaks, protectedIds, streamsUsed, classifySockets, redactSocketUrl, unclassifiedAfterRevocation, type StepStatus, type UiKey } from './contract';
 import { fingerprintDrift, guardRun, latestEgressProbeProblem, loadedSourceProblem, milestoneGateProblems, newestSourceMtime, observeFingerprint, parseGateManifest, type Component, type Fingerprint, type GateManifest, type Milestone } from './gates';
 import { SIGNER_KIND, dumpProfileLocal, keyMaterialFindings, openProfile, pageSurface, safeScreenshot, scanProfileRequests, writeProfileEvidence, type Profile } from './browser';
 import { ownedContainerId, scanServerSide } from './server-scan';
@@ -411,12 +411,16 @@ async function milestone1(runId: string, flags: Map<string, string>) {
       const leaks = postRevocationLeaks(B.responses, ids, revokedAt);
       if (leaks.length) throw new Error(`removed member still served: ${JSON.stringify(leaks.slice(0, 5))}`);
       if (postRevocationDenials(B.responses, ids, revokedAt) === 0) throw new Error('no denied request observed for the removed member; revocation not exercised');
-      const streams = streamsUsed(B.responses, B.frames.map((f) => new URL(f.url).pathname));
+      // H49: HTTP streams stay fail-closed. Sockets come from the route layer's open log (from before the first navigation), cross-checked with
+      // frames; only B's own web origin dev-client housekeeping passes. A service worker would hide its sockets, so any registration fails too.
+      const sockets = classifySockets(B.socketOpens, B.frames, B.origin);
+      const serviceWorkers = B.context.serviceWorkers().map((worker) => `${redactSocketUrl(worker.url())} (service worker: its sockets are not observable)`);
+      const streams = [...streamsUsed(B.responses, []), ...sockets.unverified, ...serviceWorkers];
       if (streams.length) throw new Error(`removed member used streams (${streams.join(', ')}); a dedicated stream probe is required to judge them`);
       const roll = forcedRollProblems([...A.requests, ...B.requests], A.stateBodies, revokedAt);
       if (roll.length) throw new Error(roll.join('; '));
       const unclassified = unclassifiedAfterRevocation(B.responses, ids, revokedAt);
-      writeFileSync(join(evidence, 'revocation.json'), JSON.stringify({ revokedAt, protectedIdCount: ids.size, unclassifiedAfterRevocation: unclassified, streams: 'not_exercised (E1 UI pull-only)' }, null, 2) + '\n');
+      writeFileSync(join(evidence, 'revocation.json'), JSON.stringify({ revokedAt, protectedIdCount: ids.size, unclassifiedAfterRevocation: unclassified, streams: 'not_exercised (E1 UI pull-only)', devClientSockets: sockets.housekeeping, egressDeniedSockets: sockets.egressDenied, serviceWorkers: 0 }, null, 2) + '\n');
       if (await verifiedRecord(B, canaries.afterRevokeByA).count()) throw new Error('removed member rendered content written after removal');
       if (await verifiedRecord(A, canaries.postRevokeWriteByB).count()) throw new Error('write by removed member reached A');
       const retained = await verifiedRecord(B, canaries.message).count();
