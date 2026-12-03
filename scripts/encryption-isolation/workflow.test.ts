@@ -341,6 +341,12 @@ describe('selector contract and step logic', () => {
     expect(checkSelectors('<button class="task-back-btn"></button><button class="task-back-btn"></button>').missing).toContain('taskBack');
   });
 
+  test('document block editor controls are contract keys for the doc-writing steps', () => {
+    for (const id of ['M1.2', 'M1.5']) for (const key of ['docBlockPlaceholder', 'docBlock', 'docBlockEditor'] as const) expect(STEPS.find((s) => s.id === id)!.needs).toContain(key);
+    const html = '<div class="doc-block doc-block-placeholder"></div><div class="doc-block-row"></div><textarea class="doc-block-editor"></textarea>';
+    for (const key of ['docBlockPlaceholder', 'docBlock', 'docBlockEditor'] as const) expect(checkSelectors(html).present).toContain(key);
+  });
+
   test('thread view close: M1.2 needs it and its marker is the thread close button class', () => {
     expect(STEPS.find((s) => s.id === 'M1.2')!.needs).toContain('threadClose');
     expect(checkSelectors('<button class="thread-close-btn"></button>').present).toContain('threadClose');

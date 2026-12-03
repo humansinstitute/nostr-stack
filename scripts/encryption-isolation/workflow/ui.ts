@@ -342,9 +342,34 @@ export async function editTaskDescription(profile: Profile, taskTitle: string, t
 }
 
 /** Document body: mode chip (enter edit, takes the lease) -> type -> mode chip (save and exit). */
+/**
+ * Document body edit through the normal mode chip (acquires the edit lease), then whichever editor the app shows:
+ * the rich editor, or the block editor (empty doc: its "Start writing…" placeholder; otherwise its single existing
+ * block, several -> fail), typing into the block textarea and committing (Ctrl+Enter), then the chip again saves.
+ */
 export async function editDocumentBody(profile: Profile, text: string) {
   await $(profile, 'docModeChip').first().click();
-  await $(profile, 'docEditor').first().fill(text);
+  const rich = profile.page.locator(`${UI.docEditor.selector}:visible`).first();
+  const placeholder = profile.page.locator(`${UI.docBlockPlaceholder.selector}:visible`).first();
+  const blocks = profile.page.locator(`${UI.docBlock.selector}:visible`);
+  await rich.or(placeholder).or(blocks.first()).waitFor({ state: 'visible', timeout: 30_000 });
+  await profile.page.waitForFunction(() => (window as any).Alpine?.store?.('chat')?.docEditAccessState === 'editing', null, { timeout: 30_000 })
+    .catch(() => { throw new Error('document did not enter edit mode (edit lease not held)'); });
+  if (await rich.count()) {
+    await rich.fill(text);
+  } else {
+    if (await placeholder.count()) await placeholder.click();
+    else {
+      const count = await blocks.count();
+      if (count !== 1) throw new Error(`document body: expected exactly one existing block, found ${count}`);
+      await blocks.first().click();
+    }
+    const editor = profile.page.locator(`${UI.docBlockEditor.selector}:visible`).first();
+    await editor.waitFor({ state: 'visible', timeout: 15_000 });
+    await editor.fill(text);
+    await editor.press('Control+Enter');
+    await editor.waitFor({ state: 'hidden', timeout: 15_000 });
+  }
   await $(profile, 'docModeChip').first().click();
 }
 
