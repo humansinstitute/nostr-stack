@@ -1290,6 +1290,53 @@ export async function expectExactRowFailed(profile: Profile, recordId: string, t
   if ((await rows.count()) !== 1) throw new Error(`expected exactly one visible row of the exact record, found ${await rows.count()}`);
 }
 
+/**
+ * Harness 65: the retained Deck new-thread composer after a lost thread-create response (web f79bede: sendDeckThread passes
+ * clientRequestId = deckThreadCreateRequestId, which resetDeckThreadCreateState clears only on success/close; a second Send reuses the
+ * retained failed row and its frozen pg_create_command, chat-message-manager.js ~2719/2800-2830). Read-only Alpine store + DOM booleans:
+ * exactly one visible thread composer, composer open, request id == the lost M record_uuid, composer channel == M channel_uuid, current
+ * workspace, and the store draft and the composer text both equal the original body. Never returns the body.
+ */
+export async function readRetainedThreadComposer(profile: Profile, input: { workspaceId: string; recordId: string; channelId: string; body: string }) {
+  const composers = profile.page.locator(UI.threadComposer.selector);
+  const count = await composers.count();
+  const domBodySame = count === 1 && ((await composers.first().innerText().catch(() => '')) ?? '').trim() === input.body.trim();
+  const store = await profile.page.evaluate((i) => {
+    const s = (window as any).Alpine?.store?.('chat');
+    return { composerOpen: s?.deckThreadComposerOpen === true, requestIdIsRecord: String(s?.deckThreadCreateRequestId ?? '') === i.recordId,
+      channelIsLost: String(s?.deckThreadComposerChannelId ?? '') === i.channelId, workspace: String(s?.currentWorkspace?.workspaceId ?? '') === i.workspaceId,
+      storeBodySame: String(s?.threadInput ?? '').trim() === i.body.trim() };
+  }, input);
+  const errorShown = (await profile.page.locator(UI.threadCreateError.selector).filter({ visible: true }).count()) > 0;
+  return { composers: count, domBodySame, errorShown, ...store };
+}
+
+/** Harness 65: waits (bounded) for the exact retained new-thread composer; any missing fact fails with the flags (no fallback composer). */
+export async function expectRetainedThreadComposer(profile: Profile, input: { workspaceId: string; recordId: string; channelId: string; body: string }, timeout = 60_000) {
+  let flags = await readRetainedThreadComposer(profile, input);
+  const ok = (f: typeof flags) => f.composers === 1 && f.domBodySame && f.errorShown && f.composerOpen && f.requestIdIsRecord && f.channelIsLost && f.workspace && f.storeBodySame;
+  await waitUntil(async () => ok(flags = await readRetainedThreadComposer(profile, input)), timeout, 'the retained new-thread composer of the lost write')
+    .catch(() => { throw new Error(`the retained new-thread composer is not the exact lost write context (${JSON.stringify(flags)})`); });
+  return flags;
+}
+
+/** Harness 65: after the Send again, the Deck composer is closed and the opened thread is the lost write's (read-only store; booleans). */
+export async function readOpenedThread(profile: Profile, input: { workspaceId: string; recordId: string; threadUuid: string; channelId: string }) {
+  return profile.page.evaluate((i) => {
+    const s = (window as any).Alpine?.store?.('chat');
+    return { composerClosed: s?.deckThreadComposerOpen === false && String(s?.deckThreadCreateRequestId ?? '') === '', activeThreadIsRecord: String(s?.activeThreadId ?? '') === i.recordId,
+      towerThreadIsM: String(s?.deckThreadTowerId ?? '') === i.threadUuid, channelIsM: String(s?.deckThreadChannelId ?? '') === i.channelId,
+      workspace: String(s?.currentWorkspace?.workspaceId ?? '') === i.workspaceId };
+  }, input);
+}
+
+/** Harness 65: ONE normal Send again: Enter in the single visible thread composer (index.html: sendDeckThread while the Deck composer is open). */
+export async function sendAgainRetainedComposer(profile: Profile) {
+  const composers = profile.page.locator(UI.threadComposer.selector);
+  if ((await composers.count()) !== 1) throw new Error(`Send again: expected exactly one visible thread composer, found ${await composers.count()}`);
+  await composers.first().press('Enter');
+}
+
 /** Harness 62: ONE normal Resend on the exact failed row: its actions menu, then the visible, enabled "Resend" (no force, no store call). */
 export async function resendExactRow(profile: Profile, recordId: string) {
   const row = exactMessageRow(profile, recordId);

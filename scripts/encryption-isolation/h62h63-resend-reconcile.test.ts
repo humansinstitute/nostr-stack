@@ -33,7 +33,7 @@ const err = (fn: () => unknown) => { try { fn(); return ''; } catch (e) { return
 describe('H62 parseLostMessageWrite (signed request DTO; M verified)', () => {
   test('returns the exact record id, M id, operation and revision from the real manifest layout; hashes the exact bytes', () => {
     const b = body(); const m = JSON.parse(b.toString()).e1.m_event;
-    expect(parseLostMessageWrite(b, { workspaceId: WS, authorHex: AHEX })).toEqual({ recordId: REC, mEventId: m.id, operationUuid: OP, revisionWriteUuid: REV, bodySha: sha256Hex(b)! });
+    expect(parseLostMessageWrite(b, { workspaceId: WS, authorHex: AHEX })).toEqual({ recordId: REC, mEventId: m.id, operationUuid: OP, revisionWriteUuid: REV, bodySha: sha256Hex(b)!, channelId: CH, threadMode: 'root', threadUuid: TH });
   });
   test('refuses: no m_event, other kind/tag, bad signature, other signer/author, other workspace, other family, update, short manifest, bad uuid', () => {
     const tampered = { ...mEvent(), content: manifest({ h: header({ 6: randomUUID() }) }) };
@@ -195,11 +195,11 @@ describe('H62 headless fixtures (exact row, one Resend, read-only failed-row com
         tx.oncomplete = () => { db.close(); window.seeded = true; }; };</script>`;
     const input = { workspaceId: WS, recordId: REC, mEventId: lost.mEventId };
     const cases: [unknown, Record<string, boolean>][] = [
-      [{ record_id: REC, sync_status: 'failed', body: 'SECRET', pg_create_command: { version: 1, json, e1: { record_uuid: REC } } }, { found: true, syncFailed: true, hasE1Command: true, commandMEvent: true }],
-      [{ record_id: REC, sync_status: 'failed', pg_create_command: { version: 1, json } }, { found: true, syncFailed: true, hasE1Command: false, commandMEvent: true }],
-      [{ record_id: REC, sync_status: 'failed', pg_create_command: null }, { found: true, syncFailed: true, hasE1Command: false, commandMEvent: false }],
-      [{ record_id: REC, sync_status: 'synced', pg_create_command: { version: 1, json: '{"e1":{"m_event":{"id":"other"}}}', e1: {} } }, { found: true, syncFailed: false, hasE1Command: true, commandMEvent: false }],
-      [{ record_id: randomUUID(), sync_status: 'failed' }, { found: false, syncFailed: false, hasE1Command: false, commandMEvent: false }],
+      [{ record_id: REC, sync_status: 'failed', body: 'SECRET', pg_thread_create_draft: '{"body":"SECRET"}', pg_create_command: { version: 1, json, e1: { record_uuid: REC } } }, { found: true, syncFailed: true, hasE1Command: true, commandMEvent: true, threadCreateDraft: true, noThreadId: true }],
+      [{ record_id: REC, sync_status: 'failed', pg_create_command: { version: 1, json } }, { found: true, syncFailed: true, hasE1Command: false, commandMEvent: true, threadCreateDraft: false, noThreadId: true }],
+      [{ record_id: REC, sync_status: 'failed', pg_thread_create_draft: true, pg_thread_id: TH, pg_create_command: null }, { found: true, syncFailed: true, hasE1Command: false, commandMEvent: false, threadCreateDraft: false, noThreadId: false }],
+      [{ record_id: REC, sync_status: 'synced', pg_thread_create_draft: '', pg_create_command: { version: 1, json: '{"e1":{"m_event":{"id":"other"}}}', e1: {} } }, { found: true, syncFailed: false, hasE1Command: true, commandMEvent: false, threadCreateDraft: false, noThreadId: true }],
+      [{ record_id: randomUUID(), sync_status: 'failed' }, { found: false, syncFailed: false, hasE1Command: false, commandMEvent: false, threadCreateDraft: false, noThreadId: false }],
     ];
     for (const [value, want] of cases) {
       await withPage(seed(value), async (page) => {
@@ -218,11 +218,16 @@ describe('H62/H63 run.ts wiring (static order; no receipt wait, no regex generat
   const f2 = slice("await session.step('F.2'", "await session.step('F.3'");
   const f3 = slice("await session.step('F.3'", '  } finally {');
   const order = (s: string, ...needles: string[]) => { let at = -1; for (const n of needles) { const i = s.indexOf(n, at + 1); expect(i, n).toBeGreaterThan(at); at = i; } };
-  test('F.2: proved 2xx -> DTO record id -> exact row failed -> frozen E1 command -> ONE Resend -> exact record verified -> window -> judges', () => {
-    order(f2, 'loseFirstAcceptedResponse(', 'if (first.status < 200 || first.status >= 300)', 'parseLostMessageWrite(first.body', 'expectExactRowFailed(A, write.recordId)',
-      'readFailedRowCommand(', 'resendExactRow(A, write.recordId)', 'expectRecordRendered(A, write.recordId', 'waitForTimeout(DUPLICATE_WINDOW_MS)', 'judgeResendReplay(', 'judgeLostWriteFinal(', 'if (!replay.ok)', 'if (!final.ok)');
-    expect(f2.match(/resendExactRow\(/g)).toHaveLength(1);
-    expect(f2).not.toMatch(/encryption\\\/receipts|receipt reconciliation|force: true|Alpine|\.store\(/);
+  test('F.2 (H65): proved 2xx -> DTO record id -> root thread -> exact retained composer -> frozen E1 command -> ONE Send again -> exact record verified -> window -> judges', () => {
+    order(f2, 'loseFirstAcceptedResponse(', 'if (first.status < 200 || first.status >= 300)', 'parseLostMessageWrite(first.body', "if (write.threadMode !== 'root')", 'expectRetainedThreadComposer(A,',
+      'readFailedRowCommand(', 'healed-without-resend', 'frozen.threadCreateDraft', 'sendAgainRetainedComposer(A)', 'expectRecordRendered(A, write.recordId', 'readOpenedThread(A', 'waitForTimeout(DUPLICATE_WINDOW_MS)', 'judgeResendReplay(', 'judgeLostWriteFinal(', 'if (!replay.ok)', 'if (!final.ok)');
+    expect(f2.match(/sendAgainRetainedComposer\(/g)).toHaveLength(1);
+    // H65: the post-check must wait for ALL opened-thread booleans and fail with its named error (not merely read them).
+    expect(f2).toContain('Object.values(opened = await readOpenedThread(A, openedInput)).every(Boolean)');
+    expect(f2).toContain('channelId: write.channelId };');
+    order(f2, 'waitForTimeout(DUPLICATE_WINDOW_MS)', 'const openedAfter = await readOpenedThread(A, openedInput)', 'if (!Object.values(openedAfter).every(Boolean))', 'judgeResendReplay(');
+    expect(f2).toContain("after Send again the opened thread is not the lost write's");
+    expect(f2).not.toMatch(/resendExactRow|expectExactRowFailed|encryption\\\/receipts|receipt reconciliation|force: true|Alpine|\.store\(|sendMessage\(A, canaries\.lostAckMessage\)[\s\S]*sendMessage\(A/);
   });
   test('Resend is only ever located inside the exact record row (never a global Resend)', () => {
     const ui = readFileSync(join(import.meta.dir, 'workflow/ui.ts'), 'utf8');

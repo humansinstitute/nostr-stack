@@ -22,7 +22,7 @@ export const sha256Hex = (b: Buffer | null | undefined) => (b && b.length ? crea
 
 const json = (b: Buffer | null | undefined): any => { try { return b && b.length ? JSON.parse(b.toString('utf8')) : null; } catch { return null; } };
 
-export type LostMessageWrite = { recordId: string; mEventId: string; operationUuid: string; revisionWriteUuid: string; bodySha: string };
+export type LostMessageWrite = { recordId: string; mEventId: string; operationUuid: string; revisionWriteUuid: string; bodySha: string; channelId: string; threadMode: string; threadUuid: string };
 
 /** The exact record identity of the accepted-but-unacknowledged message, from its signed request DTO (M verified; author/workspace/family/create). */
 export function parseLostMessageWrite(body: Buffer | null, expected: { workspaceId: string; authorHex: string }): LostMessageWrite {
@@ -44,7 +44,8 @@ export function parseLostMessageWrite(body: Buffer | null, expected: { workspace
   if (!UUID.test(H[6]!) || !UUID.test(H[7]!)) fail('manifest record/revision uuid invalid');
   if (String(a[4]).toLowerCase() !== expected.authorHex.toLowerCase()) fail('manifest author is not the expected author');
   if (a[7] !== 'create' || typeof a[8] !== 'string' || !UUID.test(a[8])) fail('manifest is not a create with an operation uuid');
-  return { recordId: H[6]!, mEventId: String(m.id), operationUuid: a[8] as string, revisionWriteUuid: H[7]!, bodySha: sha256Hex(body)! };
+  // H65: H[12] channel_uuid, H[13] thread_uuid, H[19] thread_mode ('root' = a new Deck thread).
+  return { recordId: H[6]!, mEventId: String(m.id), operationUuid: a[8] as string, revisionWriteUuid: H[7]!, bodySha: sha256Hex(body)!, channelId: H[12]!, threadMode: H[19]!, threadUuid: H[13]! };
 }
 
 export type ResendFlags = {
@@ -79,9 +80,9 @@ export function judgeLostWriteFinal(x: { revisionsSince: number; verifiedRecordI
 }
 
 /** Read-only page IndexedDB check of the exact failed own row: failed, and its frozen create command is E1 and carries the lost M (booleans only). */
-export async function readFailedRowCommand(page: Page, input: { workspaceId: string; recordId: string; mEventId: string }): Promise<{ found: boolean; syncFailed: boolean; hasE1Command: boolean; commandMEvent: boolean }> {
+export async function readFailedRowCommand(page: Page, input: { workspaceId: string; recordId: string; mEventId: string }): Promise<{ found: boolean; syncFailed: boolean; hasE1Command: boolean; commandMEvent: boolean; threadCreateDraft: boolean; noThreadId: boolean }> {
   return page.evaluate(async (i) => {
-    const none = { found: false, syncFailed: false, hasE1Command: false, commandMEvent: false };
+    const none = { found: false, syncFailed: false, hasE1Command: false, commandMEvent: false, threadCreateDraft: false, noThreadId: false };
     const name = (await indexedDB.databases()).map((d) => d.name ?? '').find((n) => n.startsWith('wingman-fd-ws-pg:') && n.endsWith(`::id:${i.workspaceId}`));
     if (!name) return none;
     const db: IDBDatabase | null = await new Promise((res) => { const r = indexedDB.open(name); r.onsuccess = () => res(r.result); r.onerror = () => res(null); r.onupgradeneeded = () => { r.transaction?.abort(); res(null); }; });
@@ -96,7 +97,9 @@ export async function readFailedRowCommand(page: Page, input: { workspaceId: str
     const cmd = row.pg_create_command;
     let mId = '';
     try { mId = String(JSON.parse(String(cmd?.json ?? ''))?.e1?.m_event?.id ?? ''); } catch { mId = ''; }
-    return { found: true, syncFailed: row.sync_status === 'failed', hasE1Command: !!cmd && typeof cmd === 'object' && !!cmd.e1, commandMEvent: !!mId && mId === i.mEventId };
+    // H65: a Deck new-thread draft keeps a non-empty pg_thread_create_draft snapshot (string) and has no server thread id yet.
+    return { found: true, syncFailed: row.sync_status === 'failed', hasE1Command: !!cmd && typeof cmd === 'object' && !!cmd.e1, commandMEvent: !!mId && mId === i.mEventId,
+      threadCreateDraft: typeof row.pg_thread_create_draft === 'string' && row.pg_thread_create_draft.length > 0, noThreadId: !row.pg_thread_id };
   }, input);
 }
 
