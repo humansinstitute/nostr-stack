@@ -17,3 +17,6 @@ b2514a9818c02167ccfadac1eb6b44774565473a:tests/storage-provider-setup.test.ts:ge
 # 7bf0b8c H49 synthetic fixtures: public fake Vite dev ws token literals (AbC123_x-yZ9, OtherTok3n_1) in a pure unit test; not credentials.
 7bf0b8c75213ea232aff8d53461a9f0bc4146c6c:scripts/encryption-isolation/h49-stream-classify.test.ts:generic-api-key:8
 7bf0b8c75213ea232aff8d53461a9f0bc4146c6c:scripts/encryption-isolation/h49-stream-classify.test.ts:generic-api-key:38
+# Canonical cherry-pick of the same two public H49 synthetic test fixtures.
+34c2cc59a87d188f03b41664b738f0fa06328157:scripts/encryption-isolation/h49-stream-classify.test.ts:generic-api-key:38
+34c2cc59a87d188f03b41664b738f0fa06328157:scripts/encryption-isolation/h49-stream-classify.test.ts:generic-api-key:8
