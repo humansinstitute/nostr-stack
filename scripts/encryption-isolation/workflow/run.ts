@@ -23,7 +23,7 @@ import { STEPS, UI, blockedSteps, checkSelectors, forcedRollProblems, postRevoca
 import { fingerprintDrift, guardRun, latestEgressProbeProblem, loadedSourceProblem, milestoneGateProblems, newestSourceMtime, observeFingerprint, parseGateManifest, type Component, type Fingerprint, type GateManifest, type Milestone } from './gates';
 import { SIGNER_KIND, dumpProfileLocal, keyMaterialFindings, openProfile, pageSurface, safeScreenshot, scanProfileRequests, writeProfileEvidence, type Profile } from './browser';
 import { ownedContainerId, scanServerSide } from './server-scan';
-import { $, STATUS_TEXT, Session, expandCollapsedTaskLanes, visibleProblems, completeWriteContextIfShown, completeNewDocContextIfNeeded, goDocs, goTasks, passAccessGate, expectDocBody, expectTaskBody, createEncryptedWorkspace, rotateKey, sendThreadMention, sendThreadReply, startThread, verifiedCountBy, assertNoLocalPlaintext, backToWorkspace, connect, editDocumentBody, editTaskDescription, expectRendered, expectDocRendered, expectOriginalMessage, openRecentConversation, visibleVerifiedRecord, expectStatus, invite, login, revealInviteLanding, removeMember, openPanel, sendMessage, syncAndAwaitState, verifiedRecord, visible, waitUntil } from './ui';
+import { $, STATUS_TEXT, Session, expandCollapsedTaskLanes, visibleProblems, completeWriteContextIfShown, completeNewDocContextIfNeeded, goDocs, goTasks, expectDocBody, expectTaskBody, createEncryptedWorkspace, rotateKey, sendThreadMention, sendThreadReply, startThread, verifiedCountBy, assertNoLocalPlaintext, backToWorkspace, editDocumentBody, editTaskDescription, expectRendered, expectDocRendered, expectOriginalMessage, openRecentConversation, visibleVerifiedRecord, expectStatus, invite, login, revealInviteLanding, trustInviteForConnect, openExactWorkspace, expectNewThreadComposerLocked, checkAccessAfterGrant, removeMember, openPanel, sendMessage, syncAndAwaitState, verifiedRecord, visible, waitUntil } from './ui';
 import { bootstrapIdentities, checkDurableIdentities, runSqlInRunPostgres } from './identities';
 import { towerQuery, apControl, apGet, apHasExecutable, apDailyLogs, apInspect, apSnapshot, emissionCounts, latestInstruction, threadDigestFromTower, windowAudits } from './ap';
 import { CONTROL_PATHS, heldSince, acceptInviteBody, activeSubscriptionProblems, nstackConnectBody, judgeEmissions, judgeThreadReadBinding, lockBody, parseInviteToken, restoreBody, tokenFromInviteLink, tokenMismatches } from './bot';
@@ -234,16 +234,20 @@ async function milestone1(runId: string, flags: Map<string, string>) {
     await session.step('M1.3', async () => {
       // F12: every synthetic identity signs in (durable identity) before it is exposed in an invite.
       await login(B);
-      await invite(A, B, B.npub, session.secretsInMemory);
+      const link = await invite(A, B, B.npub, session.secretsInMemory);
+      // Explicit trust decision before any Connect: the invite must name the run's Tower, this workspace and A.
+      trustInviteForConnect(link, { workspaceId, inviterHex: ids.userA.pubkeyHex, trustedTowerOrigin: connectUrl ?? A.origin });
       await login(B);
       await visible(B, 'joinBanner');
       const landing = await revealInviteLanding(B);
       await $(B, 'acceptInvite').click();
       await visible(B, 'checkAccess');
-      await visible(B, 'composerLocked');
+      // The app never adopts the invite's workspace (ENC05 later feature): normal Connect to the trusted Tower, exact UUID.
+      await openExactWorkspace(B, connectUrl ?? B.origin, workspaceId);
+      await expectNewThreadComposerLocked(B);
       await assertNoLocalPlaintext(B, scanner, 'before-grant');
       await shot(B, 'm1-3-locked');
-      return `invite landing: onboarding escaped ${landing.onboarding}, connect closed ${landing.connect}`;
+      return `invite landing: onboarding escaped ${landing.onboarding}, connect closed ${landing.connect}; workspace ${workspaceId} opened through Connect; locked in the open New thread composer`;
     });
 
     await session.step('M1.4', async () => {
@@ -254,14 +258,14 @@ async function milestone1(runId: string, flags: Map<string, string>) {
       const history = $(A, 'shareHistory');
       if (!(await history.isChecked())) throw new Error('share-history is not checked by default');
       await row.locator(UI.confirmAccess.selector).click();
-      await $(B, 'checkAccess').click();
+      const access = await checkAccessAfterGrant(B);
       const via = await expectOriginalMessage(B, messageId, canaries.message, A.npub, messageThreadPath);
       await goTasks(B);
       await expectRendered(B, canaries.taskTitle, A.npub, 90_000);
       await expectTaskBody(B, canaries.taskTitle, canaries.taskBody, 90_000);
       await expectDocBody(B, canaries.docTitle, canaries.docBody, 90_000, docId, A.npub);
       await shot(B, 'm1-4-history');
-      return `original message via ${via}; doc ${docId}`;
+      return `access checked via ${access}; original message via ${via}; doc ${docId}`;
     });
 
     await session.step('M1.5', async () => {
@@ -279,11 +283,14 @@ async function milestone1(runId: string, flags: Map<string, string>) {
     await session.step('M1.6', async () => {
       const C = await open('C', 'webB', extra.userC);
       await login(C);
-      await invite(A, C, C.npub, session.secretsInMemory);
+      const link = await invite(A, C, C.npub, session.secretsInMemory);
+      trustInviteForConnect(link, { workspaceId, inviterHex: ids.userA.pubkeyHex, trustedTowerOrigin: connectUrl ?? A.origin });
       await login(C);
       await revealInviteLanding(C);
       await $(C, 'acceptInvite').click();
-      await visible(C, 'composerLocked');
+      await visible(C, 'checkAccess');
+      await openExactWorkspace(C, connectUrl ?? C.origin, workspaceId);
+      await expectNewThreadComposerLocked(C);
       if (await C.page.locator('input[type="file"]:enabled').count()) throw new Error('an enabled file input is available to a member without a grant');
       await $(C, 'paletteOpen').click();
       await $(C, 'searchInput').fill(canaries.message.split(' ').at(-1)!);
@@ -516,26 +523,6 @@ export function staleAdmissionProblem(row: { status: string } | null): string | 
 export function anyClaimProblem(claims: readonly { instruction_uuid: string; state: string }[], instructionUuid: string): string | null {
   const claim = claims.find((c) => c.instruction_uuid === instructionUuid);
   return claim ? `the refused instruction was claimed (state ${claim.state})` : null;
-}
-
-/**
- * Fresh profile, existing workspace (restore): the access gate's exact row when the gate is shown, otherwise the Connect row
- * with the same UUID; then the encryption card must name that UUID. Never the visual first row.
- */
-async function openExactWorkspace(profile: Profile, connectUrl: string, workspaceId: string) {
-  if (!/^[0-9a-f-]{36}$/i.test(workspaceId)) throw new Error('openExactWorkspace needs the workspace UUID');
-  await profile.page.locator(`${UI.accessGate.selector}:visible`).or($(profile, 'connectUrl')).or($(profile, 'connectExisting')).or($(profile, 'connectByoSummary')).first()
-    .waitFor({ state: 'visible', timeout: 30_000 }).catch(() => {});
-  if (await profile.page.locator(`${UI.accessGate.selector}:visible`).count()) {
-    await passAccessGate(profile, 0, workspaceId);
-  } else {
-    await connect(profile, connectUrl);
-    await profile.page.locator(`${UI.workspaceRow.selector}[data-workspace-id="${workspaceId}"]`).click();
-    await passAccessGate(profile, 30_000, workspaceId);
-  }
-  await openPanel(profile);
-  const shown = await $(profile, 'accessCard').getAttribute('data-workspace-id');
-  if (shown !== workspaceId) throw new Error(`encryption card shows workspace ${shown ?? 'none'}, expected ${workspaceId}`);
 }
 
 /** On a failing step: masked screenshot and canary-scrubbed visible problems for every open profile (appended to failures.json). */

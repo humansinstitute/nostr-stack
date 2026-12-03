@@ -3,8 +3,9 @@
 import { nip19 } from 'nostr-tools';
 import { CANARY_IDS, type Canaries, type CanaryHit, type CanaryScanner } from './canaries';
 import { STEPS, UI, prerequisiteBlock, type StepStatus, type UiKey } from './contract';
+import type { Locator } from 'playwright';
 import { dumpProfileLocal, pageSurface, type Profile } from './browser';
-import { parseInviteToken, tokenFromInviteLink } from './bot';
+import { parseInviteToken, tokenFromInviteLink, tokenMismatches, type InviteToken } from './bot';
 
 // ---------- step machinery ----------
 export type StepResult = { id: string; title: string; status: StepStatus; detail: string; at: string };
@@ -70,6 +71,9 @@ export async function visibleProblems(profile: Profile): Promise<string[]> {
 }
 
 export const $ = (profile: Profile, key: UiKey) => profile.page.locator(UI[key].selector);
+/** First VISIBLE match of a locator union. The web keeps hidden controls in the DOM (x-show), e.g. the onboarding
+ *  "Connect an existing workspace" button before Connect's own controls; a plain .first() would pick that hidden one. */
+export const firstVisible = (locator: Locator) => locator.filter({ visible: true }).first();
 export const STATUS_TEXT = { unlocked: 'Key held on this device', locked: 'Locked on this device', waiting: 'No key on this device' } as const;
 
 export async function visible(profile: Profile, key: UiKey, timeout = 30_000) { await $(profile, key).first().waitFor({ state: 'visible', timeout }); }
@@ -161,15 +165,104 @@ export async function connect(profile: Profile, url: string) {
   // form inside "Add an existing NStack". Open each only when the URL field is not already visible.
   const urlField = $(profile, 'connectUrl');
   if (!(await urlField.isVisible())) {
-    await $(profile, 'connectExisting').or($(profile, 'connectByoSummary')).first().waitFor({ state: 'visible', timeout: 30_000 });
+    await firstVisible($(profile, 'connectExisting').or($(profile, 'connectByoSummary'))).waitFor({ state: 'visible', timeout: 30_000 });
     if (await $(profile, 'connectExisting').isVisible()) await $(profile, 'connectExisting').click();
     if (!(await urlField.isVisible())) await $(profile, 'connectByoSummary').click();
   }
   await urlField.fill(url);
   await $(profile, 'connectSubmit').click();
   const confirm = $(profile, 'connectConfirm');
-  await confirm.or($(profile, 'createSubmit')).or($(profile, 'workspaceRow')).first().waitFor({ state: 'visible', timeout: 30_000 });
+  await firstVisible(confirm.or($(profile, 'createSubmit')).or($(profile, 'workspaceRow'))).waitFor({ state: 'visible', timeout: 30_000 });
   if (await confirm.isVisible()) await confirm.click();
+}
+
+/**
+ * Explicit host trust decision for an invite, made BEFORE any Connect: the token must name the run's own trusted Tower
+ * origin, the exact created workspace and the inviting holder. The driver never connects to the token's host; it
+ * connects only to its configured Tower URL. Any mismatch declines (throws) with the reasons and touches no control.
+ */
+export function trustInviteForConnect(link: string, expected: { workspaceId: string; inviterHex: string; trustedTowerOrigin: string }): InviteToken {
+  const token = parseInviteToken(tokenFromInviteLink(link));
+  const problems = tokenMismatches(token, { workspaceId: expected.workspaceId, inviterHex: expected.inviterHex, towerOrigin: expected.trustedTowerOrigin });
+  if (token.towerBaseUrl === '') problems.push('invite names no Tower origin');
+  if (problems.length) throw new Error(`invite declined before Connect: ${problems.join('; ')}`);
+  return token;
+}
+
+/**
+ * Connect for a signed-in identity whose invite landing closed it: reuse a Connect that is already showing its
+ * URL form, else the sidebar workspace switcher's "Add workspace..." (the normal explicit opener). No other opener.
+ */
+export async function openConnectFromShell(profile: Profile, timeout = 30_000) {
+  const form = firstVisible($(profile, 'connectUrl').or($(profile, 'connectByoSummary')).or($(profile, 'connectExisting')));
+  if (await form.isVisible()) return;
+  const add = profile.page.locator(`${UI.addWorkspace.selector}:visible`).first();
+  if (!(await add.count())) {
+    await $(profile, 'workspaceSwitcher').first().click({ timeout });
+    await add.waitFor({ state: 'visible', timeout });
+  }
+  await add.click({ timeout });
+  await form.waitFor({ state: 'visible', timeout }).catch(() => { throw new Error('"Add workspace..." did not open Connect'); });
+}
+
+/**
+ * Fresh profile, existing workspace: the access gate's exact row when the gate is shown, otherwise the trusted Tower
+ * through normal Connect (reopened from the shell when closed), the signed-in identity checked on the workspace step,
+ * then the single row with the exact UUID; finally the encryption card must name that UUID. Never the visual first row.
+ */
+export async function openExactWorkspace(profile: Profile, connectUrl: string, workspaceId: string) {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(workspaceId)) throw new Error('openExactWorkspace needs the workspace UUID');
+  await firstVisible(profile.page.locator(UI.accessGate.selector).or($(profile, 'connectUrl')).or($(profile, 'connectExisting')).or($(profile, 'connectByoSummary')))
+    .waitFor({ state: 'visible', timeout: 30_000 }).catch(() => {});
+  if (await profile.page.locator(`${UI.accessGate.selector}:visible`).count()) {
+    await passAccessGate(profile, 0, workspaceId);
+  } else {
+    await openConnectFromShell(profile);
+    await connect(profile, connectUrl);
+    const identity = ((await $(profile, 'connectSessionIdentity').first().innerText({ timeout: 30_000 }).catch(() => '')) ?? '').replace(/\s+/g, ' ').trim();
+    if (!identity.includes(profile.npub)) throw new Error(`Connect workspace step is signed in as "${identity || 'unknown'}", expected ${profile.npub}`);
+    const rows = profile.page.locator(`${UI.workspaceRow.selector}[data-workspace-id="${workspaceId}"]`);
+    await rows.first().waitFor({ state: 'visible', timeout: 30_000 }).catch(() => {});
+    const exact = await rows.count();
+    if (exact !== 1) throw new Error(`Connect lists ${exact} rows for workspace ${workspaceId} (${await $(profile, 'workspaceRow').count()} rows in total); the driver never picks another`);
+    await rows.click();
+    await passAccessGate(profile, 30_000, workspaceId);
+  }
+  await openPanel(profile);
+  const shown = await $(profile, 'accessCard').getAttribute('data-workspace-id');
+  if (shown !== workspaceId) throw new Error(`encryption card shows workspace ${shown ?? 'none'}, expected ${workspaceId}`);
+}
+
+/**
+ * The composer lock, observed only with the real New thread composer open: Deck > New thread (single scope/channel
+ * chooser when shown), then inside the open create panel the lock status must be visible and the thread composer
+ * not editable. Leaves through the panel's normal close.
+ */
+export async function expectNewThreadComposerLocked(profile: Profile, timeout = 30_000) {
+  await backToWorkspace(profile);
+  await $(profile, 'newThread').first().click({ timeout });
+  const panel = profile.page.locator(`${UI.threadCreatePanel.selector}:visible`).first();
+  const context = profile.page.locator(`${UI.writeContext.selector}:visible`).first();
+  await panel.or(context).waitFor({ state: 'visible', timeout }).catch(() => { throw new Error('New thread opened neither its composer nor the location chooser'); });
+  if (!(await panel.count()) && await context.count()) await chooseOnlyWriteContext(profile);
+  await panel.waitFor({ state: 'visible', timeout }).catch(() => { throw new Error('the New thread composer panel did not open'); });
+  const composer = panel.locator(UI.threadCreateComposer.selector).first();
+  await composer.waitFor({ state: 'attached', timeout });
+  await panel.locator(UI.composerLocked.selector).first().waitFor({ state: 'visible', timeout }).catch(() => { throw new Error('composer-locked status not shown in the open New thread composer'); });
+  const editable = await composer.getAttribute('contenteditable');
+  if (editable !== 'false') throw new Error(`thread composer is editable (contenteditable=${editable}) while locked`);
+  await closeOpenThread(profile);
+}
+
+/**
+ * After a holder confirms: the join banner's Check access while it is still shown (pending invite in this tab),
+ * otherwise Settings > Encryption Check access for the selected workspace. Both are normal controls.
+ */
+export async function checkAccessAfterGrant(profile: Profile): Promise<'banner' | 'settings'> {
+  const banner = profile.page.locator(`${UI.checkAccess.selector}:visible`).first();
+  if (await banner.count()) { await banner.click(); return 'banner'; }
+  await syncAndAwaitState(profile);
+  return 'settings';
 }
 
 /** Opens an avatar-menu entry: the menu is opened first when the entry is hidden. */
@@ -611,7 +704,7 @@ export async function invite(owner: Profile, recipient: Profile, recipientNpub: 
 /** A fresh device whose identity already has workspaces gets the access gate first: leave it through its normal Connect/create escape. */
 async function escapeAccessGateToConnect(profile: Profile) {
   const gate = profile.page.locator(`${UI.accessGate.selector}:visible`).first();
-  await gate.or($(profile, 'connectUrl')).or($(profile, 'connectExisting')).or($(profile, 'connectByoSummary')).first()
+  await firstVisible(gate.or($(profile, 'connectUrl')).or($(profile, 'connectExisting')).or($(profile, 'connectByoSummary')))
     .waitFor({ state: 'visible', timeout: 30_000 }).catch(() => {});
   const state = await accessGateState(profile);
   if (state.step === 'none') return;
