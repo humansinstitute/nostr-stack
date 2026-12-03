@@ -696,12 +696,66 @@ export async function completeNewDocContextIfNeeded(profile: Profile) {
 }
 
 /** Task description: Edit description -> type -> Save (no blur/Enter commit). */
-export async function editTaskDescription(profile: Profile, taskTitle: string, text: string) {
+/** Read-only view of the app's task editor model (Alpine store 'chat'; web app.js editTaskDescription / mountTaskRichDescriptionEditor). Never written. */
+type TaskEditorModel = { editingId: string | null; richRecordId: string | null; loadState: string | null; entryPending: boolean; descriptionEditing: boolean; detailEditing: boolean; description: string | null; dirty: boolean };
+const taskEditorModel = (profile: Profile): Promise<TaskEditorModel> => profile.page.evaluate(() => {
+  const c: any = (window as any).Alpine?.store?.('chat');
+  return {
+    editingId: c?.editingTask?.record_id ?? null, richRecordId: c?.taskRichDescriptionRecordId ?? null, loadState: c?.taskRichDescriptionLoadState ?? null,
+    entryPending: Boolean(c?.taskDescriptionEntryPending), descriptionEditing: Boolean(c?.taskDescriptionEditing),
+    detailEditing: Boolean(typeof c?.isTaskDetailEditing === 'function' && c.isTaskDetailEditing()), description: typeof c?.editingTask?.description === 'string' ? c.editingTask.description : null,
+    dirty: Boolean(c?.taskDraftDirty),
+  };
+});
+
+/**
+ * Task description edit pinned to the chosen row (harness 41; M1-29 symptom: Save never appeared after the fill; per the c872 audit the cause is a
+ * product late create-ack reset (WEB42), which this does NOT fix or hide: the post-fill checks fail instead). The record id comes from the
+ * chosen visible verified row; ONE Edit description click; ONE fill only after the app's editor is ready FOR THAT RECORD (editingTask and
+ * the rich editor bound to it, load 'ready', entry finished, description and detail editing, one visible contenteditable editor). After the
+ * fill the app must have registered it (editingTask.description = the text, draft dirty, Save visible and enabled) before the ONE Save;
+ * otherwise it fails bounded, never refilling or clicking a hidden Save. Errors carry guard booleans/states only, never text.
+ */
+export async function editTaskDescription(profile: Profile, taskTitle: string, text: string, timeout = 30_000) {
   await goTasks(profile);
-  await visibleVerifiedRecord(profile, taskTitle).first().click();
-  await $(profile, 'taskDescriptionEdit').click();
-  await $(profile, 'taskDescriptionEditor').first().fill(text);
-  await $(profile, 'taskSave').click();
+  const row = visibleVerifiedRecord(profile, taskTitle).first();
+  const recordId = await row.getAttribute('data-record-id', { timeout });
+  if (!recordId || !/^[0-9a-f-]{36}$/i.test(recordId)) throw new Error('task edit: the chosen task row has no record id');
+  await row.click();
+  let model = await taskEditorModel(profile);
+  await waitUntil(async () => (model = await taskEditorModel(profile)).editingId === recordId, timeout, 'the chosen task detail')
+    .catch(() => { throw new Error(`task edit: the open detail is not the chosen record (detail open: ${model.editingId !== null})`); });
+  await $(profile, 'taskDescriptionEdit').filter({ visible: true }).first().click({ timeout });
+  const editor = $(profile, 'taskDescriptionEditor').filter({ visible: true });
+  let guards: Record<string, boolean> = {};
+  await waitUntil(async () => {
+    model = await taskEditorModel(profile);
+    if (model.editingId !== recordId) throw new Error('task edit: the detail switched away from the chosen record before the editor was ready');
+    if (model.loadState === 'error') throw new Error('task edit: the description editor failed to load');
+    const editors = await editor.count();
+    guards = {
+      recordBound: model.richRecordId === recordId, loaded: model.loadState === 'ready', entryDone: !model.entryPending,
+      editing: model.descriptionEditing && model.detailEditing, oneEditor: editors === 1,
+      editable: editors === 1 && (await editor.first().getAttribute('contenteditable')) === 'true',
+    };
+    return Object.values(guards).every(Boolean);
+  }, timeout, 'the task description editor').catch((error: Error) => {
+    if (error.message.startsWith('task edit:')) throw error;
+    throw new Error(`task edit: description editor not ready ${JSON.stringify(guards)}`);
+  });
+  await editor.first().fill(text);
+  const save = $(profile, 'taskSave').filter({ visible: true });
+  let registered: Record<string, boolean> = {};
+  await waitUntil(async () => {
+    model = await taskEditorModel(profile);
+    const saves = await save.count();
+    registered = {
+      sameRecord: model.editingId === recordId, descriptionMatches: (model.description ?? '').trim() === text.trim(), dirty: model.dirty,
+      saveVisible: saves === 1, saveEnabled: saves === 1 && (await save.first().isEnabled()),
+    };
+    return Object.values(registered).every(Boolean);
+  }, timeout, 'the task description input').catch(() => { throw new Error(`task edit: description input not registered ${JSON.stringify(registered)}`); });
+  await save.first().click();
   await $(profile, 'taskSave').waitFor({ state: 'hidden', timeout: 30_000 });
   await leaveTaskDetail(profile); // after the save completed: clear the selection through the normal Back
 }
