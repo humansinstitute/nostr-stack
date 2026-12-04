@@ -294,6 +294,7 @@ async function apply(sql:Db,ctx:Context,w:any,actor:any,r:any,op:Op) {
  const ownerColumn=t.policy.owner_column;
  const scope=current??{created_by_actor_id:actor.id,container_id:input.container_id??null,...ownerColumn?{[ownerColumn]:input.data?.[ownerColumn]}:{}};
  if(!await rowAllowed(sql,ctx,w,actor,t,r.manifest,scope,kind==='update'?'update':kind==='delete'?'delete':'insert')) fail('unavailable',404);
+ if(kind==='insert'&&r.manifest.verbs[t.policy.insert??'']==='resource.manage'&&!await rowAllowed(sql,ctx,w,actor,t,r.manifest,scope))fail('unavailable',404);
  if(current&&!await rowAllowed(sql,ctx,w,actor,t,r.manifest,current)) fail('unavailable',404);
  if(t.edit_session_required&&kind!=='insert'){
   if(input.edit_session!==undefined)validateEditSessionProof(input.edit_session);

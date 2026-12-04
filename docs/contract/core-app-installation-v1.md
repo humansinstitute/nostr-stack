@@ -207,13 +207,13 @@ membership removal still requires resource ownership transfer first; this change
 does not add an ownership transfer API.
 
 A manifest may add a verb such as `inventory.manage:"resource.manage"` for
-`update_own`, `update_any`, `delete_own` or `delete_any`. It cannot use this alias
-for read or insert. An authored table can select write for own mutations and
+`insert`, `update_own`, `update_any`, `delete_own` or `delete_any`. It cannot use this alias
+for read. An authored table can select write for own mutations and
 manage for any mutations, while collaborative tables explicitly retain write
 for any. This is app policy: NStack contains no message/moderation workflow.
 The current exact resource `can_manage` permission is enforced both at the row
 policy layer and in the trusted SQL writer, including its older signature.
-The writer obtains the immutable resource and creator from the actual stored
+For updates/deletions the writer obtains the immutable resource and creator from the actual stored
 row, evaluates current membership, actor/group/workspace grants and opt-in
 manage inheritance, and treats a tombstone payload as deletion even if the
 caller mislabels the operation. Legacy namespace adapters refuse the alias;
@@ -225,3 +225,14 @@ approved existing table policy cannot be remapped, including from write to
 manage. A secure initial manifest or new table can use the new alias; this is
 not an arbitrary policy-migration mechanism. Independent consumers are authored
 chat rows with moderators and inventory/design records with supervisors.
+
+A manager-only `insert` policy supports app-owned supervisor catalog creation or
+producer/configuration rows. It requires current `can_manage` and `can_read` on
+the exact inserted resource, since the operation returns the row. The trusted
+writer derives scope from the actual inserted payload and binds its workspace,
+creator and key to the authenticated operation; a separate writer container
+argument cannot substitute another resource. Missing, foreign, revoked or
+manage-only-without-read authority fails closed. Read and manage inheritance are
+evaluated independently across each explicit edge. Ordinary write-based inserts
+retain their existing semantics. No app producer identity or workflow is built
+into NStack.

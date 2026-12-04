@@ -161,8 +161,8 @@ describe.skipIf(!fixture)('bounded member creation and manager mutation authorit
   expect((await request('resources/'+id+'/grants',{expected_revision:'2',grants:[]},'recipient')).status).toBe(200);
   expect((await request('tables/protected/rows/head',{...patch,client_mutation_id:randomUUID(),expected_row_version:'2',edit_session:proof},'manager','PATCH')).status).toBe(404);
  });
- test('manifest refuses manager read/insert and retains immutable existing policy mapping',()=>{
-  for(const op of ['read','insert']){const m=manifest('inventory');(m.tables.authored.policy as any)[op]='inventory.manage';expect(()=>validateManifest(m)).toThrow();}
+ test('manifest refuses manager read and retains immutable existing policy mapping',()=>{
+  for(const op of ['read']){const m=manifest('inventory');(m.tables.authored.policy as any)[op]='inventory.manage';expect(()=>validateManifest(m)).toThrow();}
  });
  test('manager cannot forge signed author content or bypass deletion policy with mislabeled SQL operation',async()=>{
   const id=randomUUID();expect((await transaction([create(id),row('deletions','tombstone',id,'Keep')],'member')).status).toBe(200);
@@ -188,6 +188,48 @@ describe.skipIf(!fixture)('bounded member creation and manager mutation authorit
   await sql`DELETE FROM flightdeck_pg_group_memberships WHERE workspace_id=${workspace} AND group_id=${group} AND actor_id=${actorIds.manager}`;
   await expect(direct('2')).rejects.toMatchObject({message:'resource_manage_denied'});
  });
+ test('manager-only insert is a signed initial policy and enforces exact current authority in HTTP and both SQL writers',async()=>{
+  const label='catalog',m=manifest(label);m.tables.authored.policy.insert=label+'.manage';
+  expect((await request('installation',{manifest:m,manifest_sha256:digest(m),expected_version:0,expected_sha256:null},'owner','POST',label)).status).toBe(200);
+  const id=randomUUID();expect((await request('resources/'+id,{expected_revision:'0'},'member','PUT',label)).status).toBe(200);
+  const grants=[forActor('owner',true,true,false),forActor('manager',true,false,true),forActor('recipient',false,false,true)];
+  expect((await request('resources/'+id+'/grants',{expected_revision:'1',grants},'member','POST',label)).status).toBe(200);
+  const insert=(key:string,actor:string,body?:any)=>request('tables/authored/rows/'+key,body??{client_mutation_id:randomUUID(),expected_row_version:'0',container_id:id,data:{title:'Supervisor catalog'}},actor,'POST',label);
+  expect((await insert('forged-config','owner')).status).toBe(404);
+  expect((await insert('unreadable-config','recipient')).status).toBe(404);
+  expect((await insert('owned-config','member')).status).toBe(200);
+  const intent={client_mutation_id:randomUUID(),expected_row_version:'0',container_id:id,data:{title:'Approved catalog'}};
+  expect((await insert('managed-config','manager',intent)).status).toBe(200);
+  expect((await insert('managed-config','manager',intent)).body.replayed).toBe(true);
+  expect((await insert('managed-config','manager')).status).toBe(409);
+  const direct=(key:string,actor:string,container=id,writerContainer=id,workspaceId=workspace,withProof=false)=>connection().begin(async tx=>{
+   const db=tx as unknown as Db,payload={id:key,workspace_id:workspaceId,container_id:container,created_by_actor_id:actorIds[actor],updated_by_actor_id:actorIds[actor],row_version:'1',title:'SQL catalog',created_at:new Date().toISOString(),updated_at:new Date().toISOString()};
+   if(withProof)return db`SELECT nstack_app.write_row(${workspace}::uuid,${npub(label)},'authored',${key},${db.json(payload)}::jsonb,0::bigint,${actorIds[actor]}::uuid,${writerContainer}::uuid,false,NULL::jsonb)`;
+   return db`SELECT nstack_app.write_row(${workspace}::uuid,${npub(label)},'authored',${key},${db.json(payload)}::jsonb,0::bigint,${actorIds[actor]}::uuid,${writerContainer}::uuid,false)`;
+  });
+  await expect(direct('sql-forged','owner')).rejects.toMatchObject({message:'resource_manage_denied'});
+  await expect(direct('sql-unreadable','recipient')).rejects.toMatchObject({message:'resource_manage_denied'});
+  await direct('sql-approved','manager');
+  await direct('sql-approved-new','manager',id,id,workspace,true);
+  await expect(direct('sql-forged-new','owner',id,id,workspace,true)).rejects.toMatchObject({message:'resource_manage_denied'});
+  expect((await request('tables/authored/rows/sql-approved',undefined,'manager','GET',label)).status).toBe(200);
+  // The physical inserted scope wins over a caller-supplied writer container.
+  await expect(direct('sql-foreign','manager',randomUUID(),id)).rejects.toMatchObject({message:'resource_manage_denied'});
+  await expect(direct('sql-foreign-workspace','manager',id,id,randomUUID())).rejects.toMatchObject({message:'resource_manage_denied'});
+  const parent=randomUUID(),child=randomUUID(),group=randomUUID();
+  const createIntent={client_mutation_id:randomUUID(),expected_access_revision:(await request('resources/graph',undefined,'member','GET',label)).body.access_revision,ops:[create(parent),create(child,parent,['manage'])]};
+  expect((await request('resources/transaction',createIntent,'member','POST',label)).status).toBe(200);
+  await sql`INSERT INTO flightdeck_pg_groups(id,workspace_id,name,kind) VALUES(${group},${workspace},'Catalog supervisors','custom')`;
+  await sql`INSERT INTO flightdeck_pg_group_memberships(workspace_id,group_id,actor_id) VALUES(${workspace},${group},${actorIds.manager})`;
+  expect((await request('resources/'+parent+'/grants',{expected_revision:'1',grants:[{principal_type:'group',principal_id:group,read:false,write:false,manage:true}]},'member','POST',label)).status).toBe(200);
+  expect((await request('resources/'+child+'/grants',{expected_revision:'1',grants:[forActor('manager',true,false,false)]},'member','POST',label)).status).toBe(200);
+  expect((await insert('group-catalog','manager',{client_mutation_id:randomUUID(),expected_row_version:'0',container_id:child,data:{title:'Inherited manage with direct read'}})).status).toBe(200);
+  await sql`DELETE FROM flightdeck_pg_group_memberships WHERE workspace_id=${workspace} AND group_id=${group} AND actor_id=${actorIds.manager}`;
+  expect((await insert('revoked-group-catalog','manager',{client_mutation_id:randomUUID(),expected_row_version:'0',container_id:child,data:{title:'Denied'}})).status).toBe(404);
+  expect((await request('resources/'+id+'/grants',{expected_revision:'2',grants:[forActor('manager',true,true,false)]},'member','POST',label)).status).toBe(200);
+  expect((await insert('revoked-config','manager')).status).toBe(404);
+  await expect(direct('sql-revoked','manager')).rejects.toMatchObject({message:'resource_manage_denied'});
+ });
  test('secure initial manifest remains additive-only through ordinary v2 upgrade',async()=>{
   const old=manifest('inventory'),next=structuredClone(old);next.version=2;
   (next.tables.authored.columns as any).extra={type:'text',max_len:32,nullable:true};
@@ -201,7 +243,7 @@ describe.skipIf(!fixture)('bounded member creation and manager mutation authorit
   await sql.unsafe('ALTER TABLE nstack_app_resources DISABLE TRIGGER core_resource_admission');
   try{expect((await inspectMemberAuthority(sql)).member).toBe(false);expect((await transaction([create(randomUUID())],'member')).status).toBe(503);}
   finally{await sql.unsafe('ALTER TABLE nstack_app_resources ENABLE ALWAYS TRIGGER core_resource_admission');}
-  await sql.unsafe("CREATE OR REPLACE FUNCTION nstack_app.assert_manage_mutation(w uuid,a text,t text,k text,actor uuid,remove boolean) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,nstack_app AS $$ BEGIN RETURN; END $$");
+  await sql.unsafe("CREATE OR REPLACE FUNCTION nstack_app.assert_manage_mutation(w uuid,a text,t text,k text,actor uuid,remove boolean,inserted jsonb) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,nstack_app AS $$ BEGIN RETURN; END $$");
   try{expect((await inspectMemberAuthority(sql)).manager).toBe(false);expect((await request('tables/authored/rows/sql-policy',undefined,'member')).status).toBe(503);}
   finally{await sql.unsafe(readFileSync(new URL('../src/app-data/manage-policy.sql',import.meta.url),'utf8'));}
  });

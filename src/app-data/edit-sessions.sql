@@ -75,7 +75,7 @@ DECLARE b nstack_app.bindings; q text; r jsonb; names text; values_sql text; upd
  SELECT * INTO STRICT b FROM nstack_app.bindings WHERE workspace_id=w AND app_npub=a AND logical_table=t FOR SHARE;
  IF b.state<>'active' THEN RAISE EXCEPTION 'app_data_binding_fenced'; END IF;
  IF b.edit_session_required AND v>0 THEN PERFORM nstack_app.assert_edit_session(w,a,t,k,actor,proof); END IF;
- IF v>0 THEN PERFORM nstack_app.assert_manage_mutation(w,a,t,k,actor,remove OR d->>'deleted_at' IS NOT NULL); END IF;
+ PERFORM nstack_app.assert_manage_mutation(w,a,t,k,actor,remove OR d->>'deleted_at' IS NOT NULL,CASE WHEN v=0 THEN d ELSE NULL::jsonb END);
  q:=format('%I.%I',b.schema_name,b.physical_table);
  IF v=0 THEN
    SELECT string_agg(format('%I',key),',' ORDER BY key),string_agg(format('(jsonb_populate_record(NULL::%s,$1)).%I',q,key),',' ORDER BY key) INTO names,values_sql FROM jsonb_object_keys(d) key;

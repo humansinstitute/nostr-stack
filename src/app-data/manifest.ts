@@ -85,7 +85,7 @@ export function validateManifest(m:any): asserts m is Manifest {
     }
     if(t.policy.mode==='container') {
       if(!t.policy.read||!t.policy.insert) fail('policy_verbs_required');
-      for(const [op,v] of Object.entries(t.policy)) if(op!=='mode'&&(typeof v!=='string'||!m.verbs[v]||!(op==='read'?readAliases:op==='insert'?writeAliases:[...writeAliases,...manageAliases]).includes(m.verbs[v]))) fail('bad_policy_verb');
+      for(const [op,v] of Object.entries(t.policy)) if(op!=='mode'&&(typeof v!=='string'||!m.verbs[v]||!(op==='read'?readAliases:[...writeAliases,...manageAliases]).includes(m.verbs[v]))) fail('bad_policy_verb');
     }
     for(const fk of t.foreign_keys??[]) {
       fields(fk,['columns','table','references','on_delete']);
