@@ -1,7 +1,7 @@
 import { test, expect } from 'bun:test';
 import { chromium } from 'playwright';
 import { createHash } from 'node:crypto';
-import { generateSecretKey, getPublicKey, finalizeEvent, verifyEvent, nip19, nip44 } from 'nostr-tools';
+import { generateSecretKey, getPublicKey, finalizeEvent, verifyEvent, nip19 } from 'nostr-tools';
 import { buildNstackConsoleHtml, consoleAsset } from '../src/nstack-console';
 
 // Entirely disposable HTTP fixtures. No request reaches a real Tower or workspace.
@@ -16,7 +16,7 @@ test('workspace console: signed bootstrap, isolation, consent boundaries, storag
   const apps: Record<string, any[]> = { 'fixture-owner-a': [{ app_npub: appNpub, app_name: 'Example Notes', enabled: true, capabilities: ['notes'] }] };
   const writes: { path: string; body: any }[] = [], requests: string[] = [], signedEvents: any[] = [];
   let inventoryUnavailable = false, inventoryDenied = false;
-  let delayApps = false, releaseApps: (() => void) | undefined, responseLoss = false, typedUnavailable = false, rejectWrap = false;
+  let delayApps = false, releaseApps: (() => void) | undefined, typedUnavailable = false;
   const server = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
     const url = new URL(req.url), path = url.pathname;
     if(path==='/favicon.ico')return new Response(null,{status:204});
@@ -35,20 +35,6 @@ test('workspace console: signed bootstrap, isolation, consent boundaries, storag
     if (path === '/api/v4/flightdeck-pg/workspaces') return Response.json({ workspaces: [{ identity: { workspace_id: 'typed-fixture', workspace_owner_npub: 'human-owner-not-service', workspace_service_npub: 'typed-service', app_npub: appNpub }, label: 'Example Typed Workspace', v4_workspace_id: 'fixture-a' }, { identity: { workspace_id: 'typed-shared-fixture', workspace_owner_npub: 'human-owner-not-service', workspace_service_npub: 'other-typed-service', app_npub: appNpub }, label: 'Example Shared Typed Workspace', v4_workspace_id: 'fixture-a' }] });
     if (path.includes('/typed-fixture/storage-usage')) return Response.json({ categories: [{ label: 'Database', status: 'measured', bytes: 1024, measurement: 'Logical estimate' }, { label: 'Git', status: 'unavailable', bytes: null, reason: 'No attribution' }], total_description: 'Partial estimate' });
     if (path === '/api/v4/workspaces' && req.method === 'GET') return Response.json({ workspaces });
-    if (path === '/api/v4/workspaces' && req.method === 'POST') {
-      const key = nip44.getConversationKey(secret, pubkey);
-      const decoded = nip19.decode(nip44.decrypt(body.wrapped_workspace_nsec, key));
-      expect(decoded.type).toBe('nsec'); expect(nip19.npubEncode(getPublicKey(decoded.data as Uint8Array))).toBe(body.workspace_owner_npub);
-      for (const kind of ['default_group', 'admin_group', 'private_group']) {
-        const mk = body[kind + '_member_keys'][0]; expect(mk.member_npub).toBe(npub); expect(mk.wrapped_by_npub).toBe(npub);
-        const groupSecret = nip19.decode(nip44.decrypt(mk.wrapped_group_nsec, key));
-        expect(nip19.npubEncode(getPublicKey(groupSecret.data as Uint8Array))).toBe(body[kind + '_npub']);
-      }
-      expect(JSON.stringify(body)).not.toMatch(/nsec1/);
-      workspaces.push({ workspace_id: 'fixture-created', workspace_owner_npub: body.workspace_owner_npub, name: body.name, description: body.description, creator_npub: npub });
-      if (responseLoss) return new Response('lost response', { status: 502 });
-      return Response.json({ workspace_owner_npub: body.workspace_owner_npub }, { status: 201 });
-    }
     if (owner === 'fixture-owner-c') return Response.json({ error: 'Not authorized' }, { status: 403 });
     if (path.endsWith('/namespace-inventory')) {
       if (inventoryDenied && owner === 'human-owner-not-service') return Response.json({ error: 'Owner inspection denied' }, { status: 403 });
@@ -76,8 +62,7 @@ test('workspace console: signed bootstrap, isolation, consent boundaries, storag
     const page = await context.newPage(); page.setDefaultTimeout(8000); const errors: string[] = [];
     page.on('pageerror', e => errors.push(e.message));
     await page.exposeFunction('fixtureSign', (event: any) => finalizeEvent(event, secret));
-    await page.exposeFunction('fixtureEncrypt', (peer: string, value: string) => { if (rejectWrap) throw new Error('Signer request cancelled'); return nip44.encrypt(value, nip44.getConversationKey(secret, peer)); });
-    await page.addInitScript(({ pubkey }) => { (window as any).nostr = { getPublicKey: async () => pubkey, signEvent: (e: any) => (window as any).fixtureSign(e), nip44: { encrypt: (peer: string, value: string) => (window as any).fixtureEncrypt(peer, value) } }; }, { pubkey });
+    await page.addInitScript(({ pubkey }) => { (window as any).nostr = { getPublicKey: async () => pubkey, signEvent: (e: any) => (window as any).fixtureSign(e) }; }, { pubkey });
     await page.goto(server.url + 'ui');
     await page.keyboard.press('Tab'); expect(await page.locator('.skip').evaluate(e => e === document.activeElement)).toBe(true);
     await page.keyboard.press('Enter'); expect(await page.locator('#main').evaluate(e => e === document.activeElement)).toBe(true);
@@ -120,14 +105,10 @@ test('workspace console: signed bootstrap, isolation, consent boundaries, storag
     await page.waitForTimeout(100); await page.locator('#workspace').selectOption('fixture-owner-b'); releaseApps?.(); delayApps = false;
     await page.waitForFunction(() => document.getElementById('status')!.textContent!.startsWith('Viewing Example Archive'));
     expect(await page.locator('#apps').textContent()).not.toContain('Example Notes');
-    await page.locator('#newWorkspace').click(); await page.locator('#newName').fill('Example New Workspace'); await page.locator('#newDescription').fill('Disposable test data'); await page.getByRole('button', { name: 'Review workspace', exact: true }).click();
-    const count = writes.length; await page.locator('#approveReview').click(); await page.locator('#workspaceName').filter({ hasText: 'Example New Workspace' }).waitFor(); expect(writes.length).toBe(count + 1);
-    const createdOwner = workspaces.at(-1).workspace_owner_npub;
+    // Existing legacy workspaces retain app registration and access.
+    const createdOwner = 'fixture-owner-b';
     await page.locator('[data-view="apps"]').click(); await page.locator('#addApp').click(); await page.locator('#appName').fill('Example Connected App'); await page.locator('#appIdentity').fill(appNpub); await page.getByRole('button', { name: 'Review connection' }).click(); expect(await page.locator('#reviewBody').textContent()).toContain('does not grant private data access'); await page.locator('#approveReview').click(); await page.getByRole('heading', { name: 'Example Connected App', exact: true }).waitFor(); expect(writes.at(-1)!.path).toContain(createdOwner); expect(writes.at(-1)!.body.capabilities).toEqual([]);
-    // A successful write with a lost response must reconcile without a second POST.
-    responseLoss = true; await page.locator('#newWorkspace').click(); await page.locator('#newName').fill('Example Lost Response'); await page.getByRole('button', { name: 'Review workspace', exact: true }).click(); await page.locator('#approveReview').click(); await page.locator('#reviewError').filter({ hasText: 'unreadable response' }).waitFor(); const writesBeforeRetry = writes.length; await page.locator('#approveReview').click(); await page.waitForFunction(() => !document.getElementById('reviewDialog')!.hasAttribute('open')); expect(writes.length).toBe(writesBeforeRetry); await page.locator('#refresh').click(); await page.waitForFunction(() => !document.getElementById('refresh')!.hasAttribute('disabled')); expect(await page.locator('#workspace').textContent()).toContain('Example Lost Response');
-    responseLoss = false; typedUnavailable = true; await page.locator('#refresh').click(); await page.locator('#workspaceCoverage').filter({ hasText: 'Typed app workspace list unavailable' }).waitFor(); expect(await page.locator('#workspace').textContent()).toContain('Example Studio');
-    rejectWrap = true; await page.locator('#newWorkspace').click(); await page.locator('#newName').fill('Example Cancelled Setup'); await page.getByRole('button', { name: 'Review workspace', exact: true }).click(); const beforeCancel = writes.length; await page.locator('#approveReview').click(); await page.locator('#reviewError').filter({ hasText: 'Signer request cancelled' }).waitFor(); expect(writes.length).toBe(beforeCancel); await page.locator('#cancelReview').click(); rejectWrap = false;
+    typedUnavailable = true; await page.locator('#refresh').click(); await page.locator('#workspaceCoverage').filter({ hasText: 'Typed app workspace list unavailable' }).waitFor(); expect(await page.locator('#workspace').textContent()).toContain('Example Studio');
     await page.setViewportSize({ width: 390, height: 844 }); await page.locator('[data-view="overview"]').click();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     if (process.env.CONSOLE_SCREENSHOT_DIR) await page.screenshot({ path: process.env.CONSOLE_SCREENSHOT_DIR + '/mobile.png', fullPage: true });

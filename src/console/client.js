@@ -1,4 +1,4 @@
-import { generateSecretKey, getPublicKey, nip19, finalizeEvent, nip44 } from '/ui/assets/crypto.js?v=2';
+import { getPublicKey, nip19, finalizeEvent, nip44 } from '/ui/assets/crypto.js?v=2';
 let API_BASE = "__API_BASE__";
 let apiTransport=null, shellConnection=null, shellTransport=null, shellVerifier=null;
 let signerQueue = Promise.resolve();
@@ -381,46 +381,13 @@ function reviewWorkspace(event) {
   const name = $('newName').value.trim(), description = $('newDescription').value.trim(), session = state.session;
   if (!name) return;
   if (!state.npub) return status('Connect your signer first.', true);
-  if($('workspaceModel').value==='typed'){
-    $('setupDialog').close();
-    review('Create shared workspace '+name+'?', [details([['Name',name],['Description',description||'No description'],['Owner and initial member',state.npub]]),text('p','Create a shared workspace with its own UUID and standard access groups. This requires instance administration. App connection and consent remain separate; the resulting connection QR grants no membership.')], 'Create shared workspace',async()=>{
-      if(session!==state.session)throw Error('Signer changed. Start again.');
-      const result=await api('/api/v4/admin/flightdeck-pg/workspaces','POST',{workspace_name:name,workspace_description:description,creator_npub:state.npub});
-      if(session!==state.session)return;
-      $('setupForm').reset();showView('overview');await loadWorkspaces('typed:'+result.workspace_id);
-      status('Shared workspace created. Use Connect to this workspace · QR to connect your apps.');
-    });return;
-  }
-  if (!currentSigner()?.nip44?.encrypt) return $('setupError').textContent = 'Your signer needs NIP-44 encryption for workspace setup. Enable it in your signer or use a compatible signer, then try again.';
   $('setupDialog').close();
-  let preparedPayload = null;
-  review('Create ' + name + '?', [details([['Name', name], ['Description', description || 'No description'], ['Creator', state.npub]]), text('p', 'Your browser will generate a workspace identity and shared, administrator and private group identities. Your signer will encrypt their keys to your personal identity, then sign the creation request.'), text('p', 'Only encrypted keys are sent to NStack. Keep access to this Nostr identity: it is needed to recover the workspace. No app is connected and no file is published by this step.', 'hint')], 'Create workspace', async () => {
-    if (session !== state.session) throw new Error('Signer changed. Start workspace setup again.');
-    if (preparedPayload) {
-      const listed = await api('/api/v4/workspaces?member_npub=' + encodeURIComponent(state.npub));
-      if ((listed.workspaces || []).some(w => w.workspace_owner_npub === preparedPayload.workspace_owner_npub)) {
-        $('setupForm').reset(); showView('overview'); await loadWorkspaces(preparedPayload.workspace_owner_npub); status('Workspace creation confirmed. The earlier request was saved.'); return;
-      }
-    }
-    const payload = preparedPayload || { name, description, wrapped_by_npub: state.npub };
-    if (!preparedPayload) for (const kind of ['workspace', 'default_group', 'admin_group', 'private_group']) {
-      const secret = generateSecretKey();
-      try {
-        const publicIdentity = nip19.npubEncode(getPublicKey(secret));
-        const wrapped = await currentSigner().nip44.encrypt(state.pubkey, nip19.nsecEncode(secret));
-        if (session !== state.session) throw new Error('Signer changed. Start workspace setup again.');
-        if (kind === 'workspace') { payload.workspace_owner_npub = publicIdentity; payload.wrapped_workspace_nsec = wrapped; }
-        else { payload[kind + '_npub'] = publicIdentity; payload[kind + '_member_keys'] = [{ member_npub: state.npub, wrapped_group_nsec: wrapped, wrapped_by_npub: state.npub }]; }
-      } finally { secret.fill(0); }
-    }
-    preparedPayload = payload;
-    const result = await api('/api/v4/workspaces', 'POST', payload);
-    if (session !== state.session) return;
-    $('setupForm').reset(); showView('overview');
-    // Creation succeeded even if subsequent listing fails: never repeat the write automatically.
-    status('Workspace created. Loading its setup…');
-    try { await loadWorkspaces(result.workspace_owner_npub); status('Workspace created. Next, connect an app or add a description.'); }
-    catch (e) { status('Workspace created, but its view could not refresh. Use Refresh; do not create it again. ' + e.message, true); }
+  review('Create workspace '+name+'?', [details([['Name',name],['Description',description||'No description'],['Owner and first member',state.npub]]),text('p','Create a workspace for your team and apps. You will be its owner and first member.'),text('p','Only an NStack administrator can create a workspace. Connecting an app does not give other people access.','hint')], 'Create workspace',async()=>{
+    if(session!==state.session)throw Error('Signer changed. Start again.');
+    const result=await api('/api/v4/admin/flightdeck-pg/workspaces','POST',{workspace_name:name,workspace_description:description,creator_npub:state.npub});
+    if(session!==state.session)return;
+    $('setupForm').reset();showView('overview');await loadWorkspaces('typed:'+result.workspace_id);
+    status('Workspace created. Use Connect to this workspace · QR to connect your apps.');
   });
 }
 async function loadStorage(w = state.active, generation = state.generation) {

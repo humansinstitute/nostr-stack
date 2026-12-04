@@ -6,7 +6,7 @@ const destination=resolve(process.argv[2]||'dist/nstack-shell');
 await mkdir(join(destination,'ui/assets'),{recursive:true});
 const build=await Bun.build({entrypoints:['src/console/shell.ts'],outdir:join(destination,'ui/assets'),naming:'shell.js',target:'browser',minify:true});
 if(!build.success)throw Error(build.logs.join('\n'));
-let html=buildNstackConsoleHtml('',{defaultWorkspaceModel:'typed'});
+let html=buildNstackConsoleHtml('');
 const css=html.match(/<style>([\s\S]*?)<\/style>/)?.[1];
 const javascript=html.match(/<script type="module">([\s\S]*?)<\/script>/)?.[1];
 if(!css||!javascript)throw Error('Known console asset markers missing');
