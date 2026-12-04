@@ -1003,9 +1003,6 @@ async function milestone2(runId: string, flags: Map<string, string>) {
       const startedAfter = (await apInspect(ref())).startedAt;
       if (!(Date.parse(startedAfter) > Date.parse(startedBefore))) throw new Error('AP StartedAt did not advance on restart');
       const holdAfter = await apReasonerHold(ref(), 'status');
-      await spawnEncIso(['egress-probe', runId]);
-      const egress = latestEgressProbeProblem(run.evidence, Boolean(run.config.model), startedAfter);
-      if (egress) throw new Error(`egress after restart: ${egress}`);
       await expectOneBotReply(A, asked.t0, 'the resumed bot reply');
       const logsAfter = await apDailyLogs(ref());
       const done = (await apSnapshot(ref(), workspaceId)).claims.find((c) => c.instruction_uuid === asked.instruction.instruction_uuid);
@@ -1018,6 +1015,11 @@ async function milestone2(runId: string, flags: Map<string, string>) {
         }),
         ...judgeEmissions(emissions),
       ];
+      // H69: the harness's own egress probe opens model-gate connections (one burst per probe), so it runs only after gateAfter was read above.
+      // Still mandatory and judged against the new StartedAt; gateBefore and the exact-equality counter judge are unchanged.
+      await spawnEncIso(['egress-probe', runId]);
+      const egress = latestEgressProbeProblem(run.evidence, Boolean(run.config.model), startedAfter);
+      if (egress) post.push(`egress after restart: ${egress}`);
       evidenceRows.f4 = { mode: `${E1_DETERMINISTIC_REASONER} (no model)`, stall: 'AP reasoner hold (pre-capability/read)', margin, executionId: claim!.execution_id,
         lease: [claim!.lease_generation, done?.lease_generation ?? null], holdObservedBeforeRestart: 1, effectsBeforeRestart: 0, startedBefore, startedAfter };
       if (post.length) throw new Error(`after the restart: ${post.join('; ')}`);
