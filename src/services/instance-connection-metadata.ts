@@ -20,10 +20,10 @@ export async function instanceConnectionMetadata(input:{env?:Record<string,strin
    ready=Number.isFinite(age)&&age>=0&&age<=15000&&host.state==='ready'&&host.peer_npub===fips.nodeNpub&&host.ingress==='listening';
    try{ready=ready&&new URL(`http://[${host.mesh_address}]`).hostname===new URL(`http://[${fips.meshAddress}]`).hostname;}catch{ready=false;}
   }
-  if(ready){transports.fips={peer_npub:fips.nodeNpub,host:fips.nodeNpub+'.fips',port:fips.port};status.fips={state:'locally_ready',message:'FIPS ingress is locally ready. The app must verify this backend over the selected route.'};}
+  if(ready){transports.fips={peer_npub:fips.nodeNpub,host:fips.nodeNpub+'.fips',port:fips.port};status.fips={state:'locally_ready',message:'FIPS is ready on this host. Your app checks the connection before continuing.'};}
   else status.fips.message='FIPS unavailable: the host helper must report a fresh matching peer and listening ingress.';
  }
- try{transports.https={url:strictHttpsOrigin(input.httpsUrl??config.directHttpsUrl)};status.https={state:'configured',message:'Operator-configured HTTPS. The app must verify this backend over the selected route.'};}catch{}
+ try{transports.https={url:strictHttpsOrigin(input.httpsUrl??config.directHttpsUrl)};status.https={state:'configured',message:'HTTPS is configured by the operator. Your app checks the connection before continuing.'};}catch{}
  if(!transports.fips&&!transports.https)return {status};
  const payload:InstanceConnectionV1={type:'nstack-instance',version:1,service_npub:service.npub,transports,policy:{preferred:transports.fips?'fips':'https',fallback:'none'}};
  const envelope=signInstanceConnection(payload,service.nsec);

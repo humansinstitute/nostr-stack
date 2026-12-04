@@ -37,7 +37,7 @@ Canonical FIPS HTTP origin is `new URL("http://"+host+":"+port).origin` (port80
 is omitted). Clients retain explicit chosen transport and pinned peer; failure,
 denial or mismatched identity never silently switches transport/backend/workspace.
 QR encodes exactly the copied code, error correction M, quiet margin4. PNGs and
-independently signed events/code/proof vectors live in
+independently signed events/code/proof vectors (including canonical port80) live in
 `tests/fixtures/instance-connection-v1/`; the generator imports no production codec.
 
 ## Public endpoint and readiness

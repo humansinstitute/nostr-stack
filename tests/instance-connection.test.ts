@@ -10,13 +10,14 @@ const fixture=await Bun.file(new URL('./fixtures/instance-connection-v1/dual.jso
 const wrap=(event:any)=>INSTANCE_CONNECTION_PREFIX+Buffer.from(JSON.stringify(event)).toString('base64url');
 function signed(payload:any,overrides:any={}){const e=finalizeEvent({kind:30383,created_at:fixture.clock,tags:[['d','nstack-instance-connection-v1']],content:JSON.stringify(payload),...overrides},sk);return {kind:e.kind,created_at:e.created_at,tags:e.tags,content:e.content,pubkey:e.pubkey,id:e.id,sig:e.sig};}
 export function decodePng(bytes:Uint8Array){const png=PNG.sync.read(Buffer.from(bytes));return jsQR(new Uint8ClampedArray(png.data),png.width,png.height)?.data;}
-for(const mode of ['fips-only','dual','https-only'])test('independent '+mode+' golden and real PNG decode',async()=>{
+for(const mode of ['fips-only','dual','https-only','fips-port80'])test('independent '+mode+' golden and real PNG decode',async()=>{
  const f=await Bun.file(new URL('./fixtures/instance-connection-v1/'+mode+'.json',import.meta.url)).json();
  expect(parseInstanceConnection(f.code,f.clock).payload).toEqual(f.payload);expect(readInstance(f.code,f.clock)).toEqual(f.payload);
  expect(parseInstanceConnection(signInstanceConnection(f.payload,secret,f.clock),f.clock).payload).toEqual(f.payload);
  expect(decodePng(new Uint8Array(await Bun.file(new URL('./fixtures/instance-connection-v1/'+mode+'.png',import.meta.url)).arrayBuffer()))).toBe(f.code);
  expect(()=>verifyInstanceProof(f.payload,f.proof,f.nonce,f.request_url,f.clock)).not.toThrow();
  expect(f.code.length).toBeLessThanOrEqual(2200);
+ if(mode==='fips-port80'){expect(instanceTransportOrigin(f.payload,'fips')).toBe('http://'+f.payload.transports.fips.host);expect(f.request_url).not.toContain(':80');}
 });
 test('strict canonical payload, transport and policy validation',()=>{
  const p=fixture.payload;

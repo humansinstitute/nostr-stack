@@ -763,7 +763,7 @@ async function loadInstanceConnection(){
   const response=await transportFetch(API_BASE+'/api/v4/installation/connection-envelope',{headers:{Accept:'application/json'}});
   const result=await response.json();if(revision!==instanceRequest||!$('instanceDialog').open)return;
   const status=result.status;
-  if(status)$('instanceStatus').textContent=status.fips.message+' '+status.https.message+' End-to-end reachability has not been verified.';
+  if(status)$('instanceStatus').textContent=status.fips.message+' '+status.https.message+' End-to-end reachability has not been verified. Your app will not switch routes automatically.';
   if(!response.ok)throw Error(status?'No connection code is available with the current ready/configured routes.':'Connection metadata is unavailable. Try again.');
   if(typeof result.envelope!=='string'||!result.envelope.startsWith('nstack:instance:v1:')||new TextEncoder().encode(result.envelope).length>2200||result.qr?.available!==true||!/^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(result.qr.png_data_url))throw Error('Invalid connection metadata.');
   // Readable labels come from the same signed bytes copied/scanned by clients.
