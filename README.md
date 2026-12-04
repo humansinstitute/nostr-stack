@@ -2,6 +2,12 @@
 
 Your shared business and agent memory.
 
+Fresh installations create the shared backend without installing Ambulando or its
+domain tables. The console creates app-neutral workspaces and reviews app-owned
+declarative schemas before exact signer approval. Existing installations retain
+their compatibility APIs and data. See [core app installation](docs/contract/core-app-installation-v1.md)
+for source support, approval/retry behavior and remaining Ambulando client work.
+
 NStack is a standalone Nostr-authenticated service for people, agents and apps to
 share workspace data. It provides identities and access control, typed workspace
 APIs, compatibility record sync, file storage and optional graph capabilities.

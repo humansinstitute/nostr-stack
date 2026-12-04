@@ -1,4 +1,5 @@
 export type { Manifest as AppDataManifest, Table as AppDataTable, Column as AppDataColumn } from './app-data/manifest';
+export type { CoreWorkspace, CoreWorkspaceCreateInput } from './services/core-workspaces';
 export type { CollectionRef as ManagedStorageCollectionRef, CollectionMetadata as ManagedStorageCollectionMetadata } from './managed-storage/collections-contract';
 // ---- Space learning API ----
 
@@ -2374,6 +2375,8 @@ export interface NstackServiceDiscoveryV1 {
 }
 
 export interface V4StorageObject {
+  /** Generic app-record binding; readable only through its current resource ACL. */
+  core_resource_bound?: boolean;
   registered_app_npub?: string | null;
   pg_workspace_id?: string | null;
   id: string;

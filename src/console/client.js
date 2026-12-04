@@ -16,8 +16,8 @@ function withSigner(action) {
   return result;
 }
 const $ = (id) => document.getElementById(id);
-const state = { pubkey: null, npub: null, workspaces: [], active: null, generation: 0, session: 0, view: 'overview', apps: [], offset: 0, review: null, connecting: false };
-const ownerOf = (w) => w?.kind === 'typed' ? 'typed:' + w.workspace_id : w?.workspace_owner_npub;
+const state = { pubkey: null, npub: null, workspaces: [], active: null, generation: 0, session: 0, view: 'overview', apps: [], offset: 0, review: null, connecting: false, backendMode: null };
+const ownerOf = (w) => w?.kind === 'core' ? 'core:' + w.workspace_id : w?.kind === 'typed' ? 'typed:' + w.workspace_id : w?.workspace_owner_npub;
 const text = (tag, value, className) => { const el = document.createElement(tag); el.textContent = value ?? ''; if (className) el.className = className; return el; };
 function status(message, error = false) { $('status').textContent = message; $('status').classList.toggle('error', error); }
 function bytes(value) { if (value == null || !Number.isFinite(Number(value))) return 'Unavailable'; const n = Number(value); return n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : (n / 1048576).toFixed(1) + ' MB'; }
@@ -47,7 +47,7 @@ function showView(view) {
   state.view = view;
   document.querySelectorAll('.view').forEach(el => el.hidden = el.id !== 'view-' + view);
   document.querySelectorAll('[data-view]').forEach(el => { if (el.dataset.view === view) el.setAttribute('aria-current', 'page'); else el.removeAttribute('aria-current'); });
-  $('heading').textContent = ({ overview: state.active?.name || 'A workspace for your apps.', apps: 'Apps and namespaces', permissions: 'Agent app permissions', storage: 'Storage', allApps: 'Apps across workspaces' })[view];
+  $('heading').textContent = ({ overview: state.active?.name || 'A workspace for your apps.', apps: state.backendMode === 'core' ? 'Apps' : 'Apps and namespaces', permissions: 'Agent app permissions', storage: 'Storage', allApps: 'Apps across workspaces' })[view];
   $('context').textContent = view === 'allApps' ? 'All accessible workspaces' : state.active ? 'Active workspace · ' + state.active.name : 'Welcome to NStack';
 }
 async function digest(raw) { return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(raw)))).map(b => b.toString(16).padStart(2, '0')).join(''); }
@@ -102,7 +102,7 @@ async function api(path, method = 'GET', body) {
   const response = await signedFetch(path, method, body);
   let result; try { result = await response.json(); } catch { throw new Error('The backend returned an unreadable response (' + response.status + ').'); }
   if (session !== state.session) throw new Error('Connection changed. Discarding the previous response.');
-  if (!response.ok) { const e = new Error(response.status === 403 ? result.error || 'Administrator access required or access is no longer available.' : result.error || 'Request failed (' + response.status + ').'); e.status = response.status; throw e; }
+  if (!response.ok) { const messages = { app_data_not_configured: 'This backend is not ready to install apps. Ask its administrator to enable app storage.', app_data_unavailable: 'App storage is unavailable. No approval was confirmed; retry the same request or cancel and refresh.', installation_conflict: 'The installed app version changed. Cancel and review the latest installation before approving again.', manifest_digest_mismatch: 'The reviewed app schema does not match its digest. Cancel and start a new review.' }; const e = new Error(messages[result.code] || (response.status === 403 ? result.error || 'Administrator access required or access is no longer available.' : result.error || result.code || 'Request failed (' + response.status + ').')); e.status = response.status; e.code = result.code; throw e; }
   return result;
 }
 const workspacePath = (w, tail) => '/api/v4/workspaces/' + encodeURIComponent(w.workspace_owner_npub) + tail;
@@ -119,12 +119,23 @@ function resetWorkspace() {
 }
 function renderWorkspaceOptions() {
   $('workspace').replaceChildren(new Option('Choose a workspace', ''));
-  for (const w of state.workspaces) $('workspace').add(new Option(w.name + (w.kind === 'typed' ? ' · Typed app' : ' · Encrypted records'), ownerOf(w)));
+  for (const w of state.workspaces) $('workspace').add(new Option(w.name + (w.kind === 'core' ? '' : w.kind === 'typed' ? ' · App workspace' : ' · Encrypted records'), ownerOf(w)));
   $('workspace').value = ownerOf(state.active) || '';
   $('workspace').disabled = !state.npub;
 }
 async function loadWorkspaces(preferred) {
   const session = state.session;
+  if (state.backendMode === 'core') {
+    const payload = await api('/api/v5/workspaces?limit=200');
+    if (session !== state.session) return;
+    state.workspaces = (payload.workspaces || []).map(w => ({ ...w, kind: 'core' }));
+    $('workspaceCoverage').textContent = payload.has_more ? 'Showing the first 200 accessible workspaces.' : 'Workspaces accessible to your current identity.';
+    renderWorkspaceOptions();
+    const chosen = state.workspaces.find(w => ownerOf(w) === preferred) || state.workspaces[0];
+    if (chosen) await selectWorkspace(ownerOf(chosen));
+    else { resetWorkspace(); showView('overview'); status('No accessible workspaces yet. Create your first workspace to get started.'); }
+    return;
+  }
   const [legacy, typed] = await Promise.allSettled([api('/api/v4/workspaces?member_npub=' + encodeURIComponent(state.npub)), api('/api/v4/flightdeck-pg/workspaces?limit=500')]);
   if (legacy.status === 'rejected' && typed.status === 'rejected') throw legacy.reason;
   const payload = legacy.status === 'fulfilled' ? legacy.value : { workspaces: [] };
@@ -135,7 +146,7 @@ async function loadWorkspaces(preferred) {
     if (!w.identity?.workspace_id || !w.identity?.app_npub) continue;
     state.workspaces.push({ kind: 'typed', workspace_id: w.identity.workspace_id, workspace_owner_npub: w.identity.workspace_owner_npub, workspace_service_npub: w.identity.workspace_service_npub, app_npub: w.identity.app_npub, name: w.label, description: w.description, v4_workspace_id: w.v4_workspace_id });
   }
-  $('workspaceCoverage').textContent = (legacy.status === 'rejected' ? 'Encrypted-record list unavailable. ' : '') + (typed.status === 'rejected' ? 'Typed app workspace list unavailable. ' : '') + 'Lists are limited to workspaces accessible to your current identity; typed app list is capped at 500.';
+  $('workspaceCoverage').textContent = (legacy.status === 'rejected' ? 'Encrypted-record list unavailable. ' : '') + (typed.status === 'rejected' ? 'App workspace list unavailable. ' : '') + 'Lists are limited to workspaces accessible to your current identity; app workspace list is capped at 500.';
   renderWorkspaceOptions();
   const chosen=shellConnection?state.workspaces.find(w=>w.kind==='typed'&&w.workspace_id===shellConnection.workspace_id&&w.workspace_service_npub===shellConnection.workspace_service_npub):state.workspaces.find(w => ownerOf(w) === preferred) || state.workspaces[0];
   if(shellConnection&&!chosen)throw Error('The exact scanned workspace is unavailable; no substitute was selected.');
@@ -154,6 +165,16 @@ async function connect() {
   const pubkey=await currentSigner().getPublicKey(),npub=nip19.npubEncode(pubkey);ensureCurrent();
   if(adminContinuation&&npub!==adminContinuation.npub)throw Error('Use the administrator identity shown after setup: '+adminContinuation.npub);
   state.pubkey=pubkey;state.npub=npub;
+  const healthResponse = await transportFetch(API_BASE + '/health', { cache: 'no-store' });
+  if (!healthResponse.ok) throw Error('The backend is not ready. Try connecting again after recovery.');
+  const health = await healthResponse.json();ensureCurrent();
+  if (health.status !== 'ok' || health.installation?.mode && !['core', 'existing_apps'].includes(health.installation.mode)) throw Error('The backend returned an unsupported installation state.');
+  state.backendMode = health.installation?.mode || 'existing_apps';
+  document.querySelector('[data-view="apps"]').textContent = state.backendMode === 'core' ? 'Apps' : 'Apps and namespaces';
+  for (const id of ['inventory', 'appInventory']) { const heading = $(id).closest('.panel')?.querySelector('h2'); if (heading) heading.textContent = state.backendMode === 'core' ? 'Installed apps' : id === 'inventory' ? 'Namespace inventory' : 'Namespace inventory and coverage'; }
+  const appsIntro = document.querySelector('#view-apps .section-head p');
+  if (!appsIntro.dataset.originalCopy) appsIntro.dataset.originalCopy = appsIntro.textContent;
+  appsIntro.textContent = state.backendMode === 'core' ? 'Install or update an app using the identity and schema supplied by that app. Review the exact changes before signing approval.' : appsIntro.dataset.originalCopy;
   if(adminContinuation){
     try{const response=await signedFetch('/api/v4/installation/settings');const result=await response.json();ensureCurrent();if(!(response.ok||(response.status===409&&result.error==='controller_not_configured')))throw Error('Administrator sign-in was not accepted ('+response.status+').');}
     catch(e){state.pubkey=null;state.npub=null;throw e;}
@@ -169,7 +190,7 @@ function disconnect() {
   clearTimeout(resumeTimer);
   clearConsoleSecret();
   const priorTransport=apiTransport;apiTransport=null;priorTransport?.disconnect().catch(()=>{});
-  state.session++; resetWorkspace(); state.npub = null; state.pubkey = null; state.workspaces = [];
+  state.session++; resetWorkspace(); state.npub = null; state.pubkey = null; state.workspaces = []; state.backendMode = null;
   renderWorkspaceOptions(); $('workspaceCoverage').textContent = ''; $('connect').hidden = false; $('loginNsec').hidden=false; $('disconnect').hidden = true;
   $('newWorkspace').disabled = true; $('refresh').disabled = true; empty('allApps', 'Connect to load accessible workspaces.');
   $('setupDialog').close(); $('appDialog').close(); $('appForm').reset(); $('setupForm').reset(); showView('overview');
@@ -181,9 +202,26 @@ async function selectWorkspace(owner) {
   renderWorkspaceOptions(); showView(state.view);
   if (!state.active) { status('Choose a workspace to continue.'); return; }
   const w = state.active, generation = state.generation;
+  if (w.kind === 'core') {
+    const result = await api('/api/v5/workspaces/' + encodeURIComponent(w.workspace_id));
+    if (!still(generation)) return;
+    Object.assign(w, result.workspace);
+    $('welcome').hidden = true; $('overview').hidden = false;
+    $('workspaceName').textContent = w.name; $('workspaceDescription').textContent = w.description || 'A workspace for your apps.';
+    $('workspaceIdentity').replaceChildren(details([['Workspace ID', w.workspace_id], ['Backend', API_BASE], ['Owner identity', w.workspace_owner_npub]]));
+    $('addApp').disabled = w.workspace_owner_npub !== state.npub; $('editWorkspace').hidden = true;
+    $('manageHint').textContent = 'You are connected to this workspace. Apps request their own installation and access.';
+    await loadCoreApps(w, generation);
+    if (!still(generation)) return;
+    empty('usage', 'Workspace storage measurements are not available on this backend.');
+    empty('storage', 'No application files are provisioned by creating a workspace.');
+    if (state.view === 'permissions') await loadPermissions();
+    if (state.view === 'allApps') await loadAllApps();
+    status('Viewing ' + w.name + '.'); return;
+  }
   $('welcome').hidden = true; $('overview').hidden = false;
   $('workspaceName').textContent = w.name; $('workspaceDescription').textContent = w.description || 'Add a description to help people recognise this workspace.';
-  $('workspaceIdentity').replaceChildren(details([['Workspace ID', w.workspace_id], ['Data model', w.kind === 'typed' ? 'Typed PG · shared tables partitioned by UUID' : 'Encrypted records · workspace service address'], ['Backing workspace mapping (not authority)', w.v4_workspace_id || 'None declared'], ['Workspace service identity', w.workspace_service_npub || w.workspace_owner_npub], [w.kind === 'typed' ? 'Owner identity' : 'Creator identity', w.kind === 'typed' ? w.workspace_owner_npub : w.creator_npub]]));
+  $('workspaceIdentity').replaceChildren(details([['Workspace ID', w.workspace_id], ['Data model', w.kind === 'typed' ? 'App workspace' : 'Encrypted records · workspace service address'], ['Backing workspace mapping (not authority)', w.v4_workspace_id || 'None declared'], ['Workspace service identity', w.workspace_service_npub || w.workspace_owner_npub], [w.kind === 'typed' ? 'Owner identity' : 'Creator identity', w.kind === 'typed' ? w.workspace_owner_npub : w.creator_npub]]));
   $('editName').value = w.name; $('editDescription').value = w.description || '';
   status('Loading ' + w.name + '…');
   await Promise.all([loadApps(w, generation), loadStorage(w, generation), loadUsage(w, generation), loadInventory(w, generation)]);
@@ -201,11 +239,22 @@ function appCard(app, w, allowActions) {
   }
   return card;
 }
+async function loadCoreApps(w, generation) {
+  try {
+    const payload = await api('/api/v5/workspaces/' + encodeURIComponent(w.workspace_id) + '/installations');
+    if (!still(generation)) return;
+    state.apps = payload.apps || [];
+    $('apps').replaceChildren(...state.apps.map(app => { const card = document.createElement('article'), update = button('Review app update', () => coreInstallationForm(w, app.app_npub)); update.disabled = w.workspace_owner_npub !== state.npub; card.append(text('h3', app.app_slug), details([['App identity', app.app_npub], ['Installed version', app.manifest_version], ['Schema digest', app.manifest_sha256]]), update); return card; }));
+    if (!state.apps.length) empty('apps', 'No apps installed. Connect an app to review its schema and access before approval.');
+    for (const id of ['inventory', 'appInventory']) empty(id, state.apps.length ? state.apps.length + ' apps installed in this workspace. Installation does not confirm a connected app is online.' : 'No apps installed in this workspace.');
+  } catch (error) { if (still(generation)) { for (const id of ['apps', 'inventory', 'appInventory']) empty(id, 'App installation list unavailable. ' + error.message + ' This is not an empty list.'); } }
+}
 async function loadApps(w = state.active, generation = state.generation) {
   if (!w) return;
+  if (w.kind === 'core') return loadCoreApps(w, generation);
   if (w.kind === 'typed') {
     $('apps').replaceChildren(typedAppCard(w)); $('addApp').disabled = true; $('editWorkspace').hidden = true;
-    $('manageHint').textContent = 'Manage typed workspace details and permissions in its owning app. This console does not infer legacy namespace authority.';
+    $('manageHint').textContent = 'Manage app workspace details and permissions in its owning app. This console does not infer legacy namespace authority.';
     return;
   }
   empty('apps', 'Loading registered apps…');
@@ -235,7 +284,7 @@ const inventoryPath = (w) => workspacePath(w, '/namespace-inventory');
 function inventoryContent(payload, w) {
   const container = document.createElement('div');
   container.append(text('p', 'Owner/app namespace scope · ' + payload.workspace_owner_npub, 'app-id'));
-  if (w.kind === 'typed') container.append(text('p', 'These registrations belong to the owner address and may be shared across typed workspaces. They are not installations in this workspace. Access is checked independently of typed membership and backing mappings.', 'hint'));
+  if (w.kind === 'typed') container.append(text('p', 'These registrations belong to the owner address and may be shared across workspaces. They are not installations in this workspace. Access is checked independently of workspace membership and backing mappings.', 'hint'));
   container.append(text('p', 'Source: ' + payload.provenance, 'hint'));
   const archivedCount = (payload.apps || []).filter(a => a.archived).length;
   const toggleLabel = text('label', 'Show archived entries (' + archivedCount + ')', 'archive-toggle');
@@ -255,7 +304,7 @@ function inventoryContent(payload, w) {
       else card.append(button(app.archived ? 'Restore entry' : 'Archive from console', () => reviewInventoryArchive(app, w)));
       grid.append(card);
     }
-    if (!grid.children.length) grid.append(text('p', archivedCount ? 'No unarchived registrations. Use Show archived entries to restore them.' : 'No registrations at this owner address. This does not prove no typed data or files exist.', 'hint'));
+    if (!grid.children.length) grid.append(text('p', archivedCount ? 'No unarchived registrations. Use Show archived entries to restore them.' : 'No registrations at this owner address. This does not prove no app data or files exist.', 'hint'));
   }
   toggle.addEventListener('change', render); render();
   if (payload.truncated) container.append(text('p', 'Inventory truncated at 500 registrations; additional entries are not shown.', 'hint'));
@@ -275,7 +324,7 @@ async function reviewInventoryArchive(app, w) {
   const input = document.createElement('input'); input.type = 'text'; input.autocomplete = 'off'; input.spellcheck = false;
   input.id = 'archiveConfirmation'; label.htmlFor = input.id;
   review(action === 'archive' ? 'Archive from console?' : 'Restore entry?', [
-    details([['Owner address · shared across workspaces', preview.workspace_owner_npub], ['Exact app identity', preview.app_npub], ['Name', entry.app_name], ['Created', entry.created_at], ['Shared rows retained', entry.shared_rows], ['Custom tables retained', entry.database_tables ?? 'No allocated schema'], ['Schema manifests retained', entry.schema_manifests], ['Typed workspace references retained', entry.typed_workspaces], ['Current / previous publisher references retained', entry.current_publishers + ' / ' + entry.previous_publishers], ['Active installation / grant / launcher', [entry.active_installations, entry.active_grants, entry.active_launchers].join(' / ')]]),
+    details([['Owner address · shared across workspaces', preview.workspace_owner_npub], ['Exact app identity', preview.app_npub], ['Name', entry.app_name], ['Created', entry.created_at], ['Shared rows retained', entry.shared_rows], ['Custom tables retained', entry.database_tables ?? 'No allocated schema'], ['Schema manifests retained', entry.schema_manifests], ['App workspace references retained', entry.typed_workspaces], ['Current / previous publisher references retained', entry.current_publishers + ' / ' + entry.previous_publishers], ['Active installation / grant / launcher', [entry.active_installations, entry.active_grants, entry.active_launchers].join(' / ')]]),
     text('p', preview.impact), ...(preview.blocked_reason ? [text('p', preview.blocked_reason)] : []), label, input,
   ], action === 'archive' ? 'Archive from console' : 'Restore entry', async () => {
     checkTarget();
@@ -302,7 +351,7 @@ async function loadInventory(w, generation) {
 }
 function typedAppCard(w) {
   const card = document.createElement('article');
-  card.append(text('span', 'Typed workspace app identity', 'badge'), text('h3', w.app_npub === 'npub1hd37reqgfcnz3pvzj4grknd2nkzc94p9ercmunrxx22razr2rfxsw6dns5' ? 'Ambulando / Flight Deck namespace' : 'Typed app namespace'), text('p', w.app_npub, 'app-id'), text('p', 'Source: flightdeck_pg_workspaces.app_npub. Shared public flightdeck_pg_* tables hold typed data partitioned by workspace UUID. Several workspaces and clients can use the same app identity. Client branding does not establish a separate namespace. This is not an installed-app or online-connection inventory.', 'hint'));
+  card.append(text('span', 'Workspace app identity', 'badge'), text('h3', w.app_npub === 'npub1hd37reqgfcnz3pvzj4grknd2nkzc94p9ercmunrxx22razr2rfxsw6dns5' ? 'Ambulando / Flight Deck namespace' : 'App namespace'), text('p', w.app_npub, 'app-id'), text('p', 'Source: flightdeck_pg_workspaces.app_npub. Shared public flightdeck_pg_* tables hold app data partitioned by workspace UUID. Several workspaces and clients can use the same app identity. Client branding does not establish a separate namespace. This is not an installed-app or online-connection inventory.', 'hint'));
   card.append(button('Connect to this workspace · QR', () => workspaceConnectionQr(w)));
   return card;
 }
@@ -310,6 +359,17 @@ async function loadAllApps() {
   if (!state.npub) return;
   const session = state.session, generation = state.generation;
   empty('allApps', 'Loading apps across accessible workspaces…');
+  if (state.backendMode === 'core') {
+    const sections = [];
+    for (const w of state.workspaces) {
+      const section = document.createElement('section'); section.append(text('h2', w.name));
+      try { const result = await api('/api/v5/workspaces/' + encodeURIComponent(w.workspace_id) + '/installations'); if (session !== state.session || !still(generation)) return; for (const app of result.apps || []) section.append(text('p', app.app_slug + ' · version ' + app.manifest_version), text('p', app.app_npub, 'app-id')); if (!result.apps?.length) section.append(text('p', 'No apps installed.')); } catch (error) { section.append(text('p', 'App installation list unavailable. ' + error.message)); }
+      section.append(button('Open workspace', () => selectWorkspace(ownerOf(w)))); sections.push(section);
+    }
+    if (session !== state.session || !still(generation)) return; $('allApps').replaceChildren(...sections);
+    if (!state.workspaces.length) empty('allApps', 'No accessible workspaces. Create a workspace first.');
+    return;
+  }
   const cards = [], seenOwners = new Map();
   for (const w of state.workspaces) {
     if (session !== state.session || !still(generation)) return;
@@ -350,6 +410,53 @@ async function reviewApp(event) {
     if (session === state.session) { $('appForm').reset(); await loadApps(); status('App namespace registered. Open Connection instructions to continue in the app.'); }
   });
 }
+function canonicalSchema(value) {
+  return JSON.stringify(Array.isArray(value) ? value.map(v => JSON.parse(canonicalSchema(v))) : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().map(k => [k, JSON.parse(canonicalSchema(value[k]))])) : value);
+}
+function coreInstallationForm(w, appNpub = '') {
+  const session = state.session, generation = state.generation;
+  if (w.workspace_owner_npub !== state.npub) throw Error('Only the workspace owner can approve an app installation.');
+  const form = document.createElement('form'); form.id = 'coreInstallationForm';
+  const identity = document.createElement('input'); identity.id = 'coreAppIdentity'; identity.required = true; identity.value = appNpub; identity.autocomplete = 'off'; identity.spellcheck = false;
+  const identityLabel = text('label', 'App public identity (npub)'); identityLabel.htmlFor = identity.id;
+  const schema = document.createElement('textarea'); schema.id = 'coreAppManifest'; schema.required = true; schema.rows = 14; schema.spellcheck = false;
+  const schemaLabel = text('label', 'App schema JSON'); schemaLabel.htmlFor = schema.id;
+  const failure = text('p', ''); failure.id = 'coreInstallationError'; failure.setAttribute('role', 'alert');
+  const submit = text('button', 'Review app installation', 'primary'); submit.type = 'submit';
+  form.append(text('p', 'Use the public identity and schema supplied by the app. NStack checks the requested changes before you approve this exact workspace, app and version. Never paste private keys.'), identityLabel, identity, schemaLabel, schema, failure, submit);
+  form.addEventListener('submit', event => { event.preventDefault(); run(submit, async () => {
+    failure.textContent = ''; guard(w, session); if (!still(generation)) throw Error('The workspace changed. Start a new review.');
+    const npub = identity.value.trim(); try { if (nip19.decode(npub).type !== 'npub') throw Error(); } catch { throw Error('Enter the public app identity beginning with npub.'); }
+    let manifest; try { if (new TextEncoder().encode(schema.value).byteLength > 900000) throw Error(); manifest = JSON.parse(schema.value); if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) throw Error(); } catch { throw Error('Enter the app’s bounded schema JSON document.'); }
+    const path = '/api/v5/workspaces/' + encodeURIComponent(w.workspace_id) + '/apps/' + encodeURIComponent(npub) + '/installation';
+    const preview = await api(path + '/preview', 'POST', { manifest }); guard(w, session);
+    if (!still(generation)) throw Error('The workspace changed. Start a new review.');
+    const checksum = await digest(canonicalSchema(manifest));
+    if (preview.workspace_id !== w.workspace_id || preview.app_npub !== npub || canonicalSchema(preview.manifest) !== canonicalSchema(manifest) || preview.manifest_sha256 !== checksum || !Number.isSafeInteger(preview.expected_version) || preview.expected_version < 0 || (preview.expected_version === 0 ? preview.expected_sha256 !== null : !/^[a-f0-9]{64}$/.test(preview.expected_sha256))) throw Error('The backend preview did not match this app and workspace. Start a new review.');
+    const approval = { manifest, manifest_sha256: checksum, expected_version: preview.expected_version, expected_sha256: preview.expected_sha256 };
+    const changes = (preview.changes || []).map(change => {
+      const section = document.createElement('section'); section.append(text('h3', change.table + ' · ' + (change.created ? 'new table' : 'existing table')));
+      if (change.added_columns?.length) section.append(text('p', 'Added fields: ' + change.added_columns.join(', ')));
+      for (const column of change.changed_columns || []) {
+        const comparison = text('pre', JSON.stringify({ before: column.before, after: column.after }, null, 2)); comparison.style.whiteSpace = 'pre-wrap'; comparison.style.overflowWrap = 'anywhere';
+        section.append(text('p', 'Changed field: ' + column.column), comparison);
+      }
+      for (const index of change.added_indexes || []) section.append(text('p', 'Added index: ' + index.join(', ')));
+      if (change.revision_history && change.revision_history.before !== change.revision_history.after) section.append(text('p', 'Revision history: ' + (change.revision_history.before ? 'required' : 'not required') + ' → ' + (change.revision_history.after ? 'required' : 'not required')));
+      return section;
+    });
+    for (const [verb, permission] of Object.entries(preview.added_verbs || {})) changes.push(text('p', 'Added permission mapping: ' + verb + ' → ' + permission));
+    const schemaDetails = document.createElement('details'), schemaText = text('pre', JSON.stringify(manifest, null, 2)); schemaText.style.whiteSpace = 'pre-wrap'; schemaText.style.overflowWrap = 'anywhere'; schemaDetails.append(text('summary', 'Complete app schema'), schemaText);
+    $('objectDialog').close();
+    review('Approve ' + manifest.app_slug + ' version ' + manifest.version + '?', [details([['Backend', API_BASE], ['Workspace', w.name], ['Workspace ID', w.workspace_id], ['App identity', npub], ['Current version', preview.expected_version], ['Current schema digest', preview.expected_sha256 || 'None installed'], ['Requested version', manifest.version], ['Requested schema digest', checksum]]), text('p', 'Your signature authorizes only this exact schema change. Creating tables does not confirm that the app is connected or fully usable.'), ...changes, schemaDetails], preview.expected_version ? 'Approve app update' : 'Install app', async () => {
+      guard(w, session); if (!still(generation)) throw Error('The workspace changed. Cancel and review again.');
+      const result = await api(path, 'POST', approval); guard(w, session);
+      if (result.manifest_version !== manifest.version || result.checksum !== checksum || result.approved !== true) throw Error('The backend did not confirm the reviewed installation. Retry the same approval to recover its result.');
+      await loadCoreApps(w, generation); status('App schema version ' + manifest.version + ' installed in ' + w.name + '.');
+    });
+  }).catch(error => { failure.textContent = error.message; }); });
+  $('objectTitle').textContent = 'Install or update an app'; $('objectDetails').replaceChildren(form); $('objectDialog').showModal();
+}
 function reviewNamespace(app, w) {
   const session = state.session;
   review((app.enabled ? 'Disable ' : 'Enable ') + app.app_name + ' namespace?', [details([['Workspace', w.name], ['App identity', app.app_npub], ['New namespace state', app.enabled ? 'Disabled' : 'Enabled']]), text('p', 'This changes only the namespace enabled flag. It does not revoke browser consent, device keys, membership, or independently granted app access. Manage those permissions in the app or browser that issued them.'), text('p', 'Existing data is retained. You can change this flag again.', 'hint')], app.enabled ? 'Disable namespace' : 'Enable namespace', async () => {
@@ -364,7 +471,7 @@ async function connectionDetails(app, w) {
   if (!still(generation)) return;
   const d = result.descriptor;
   $('objectTitle').textContent = 'Continue in ' + app.app_name;
-  $('objectDetails').replaceChildren(text('p', 'Use the app’s own Connect backend flow. Verify these public details, then review the access it requests in your browser. This console does not approve that consent.'), details([['Backend URL', d.tower_base_url], ['Workspace service identity', d.workspace_service_npub], ['App identity', d.app_npub], ['Schema ready', d.enabled ? 'Published and enabled' : 'Not ready — the app may need to publish its schema']]), text('p', 'For apps that accept the existing NStack connection token, get it below and paste it into their Connect backend screen. Typed apps may still require their own workspace setup. Never share a private key.', 'hint'));
+  $('objectDetails').replaceChildren(text('p', 'Use the app’s own Connect backend flow. Verify these public details, then review the access it requests in your browser. This console does not approve that consent.'), details([['Backend URL', d.tower_base_url], ['Workspace service identity', d.workspace_service_npub], ['App identity', d.app_npub], ['Schema ready', d.enabled ? 'Published and enabled' : 'Not ready — the app may need to publish its schema']]), text('p', 'For apps that accept the existing NStack connection token, get it below and paste it into their Connect backend screen. Some apps require their own workspace setup. Never share a private key.', 'hint'));
   const controls = document.createElement('div'); controls.className = 'actions';
   controls.append(button('Get connection token', async () => {
     const result = await api(workspacePath(w, '/apps/' + encodeURIComponent(app.app_npub) + '/connection-token'));
@@ -381,18 +488,22 @@ function reviewWorkspace(event) {
   const name = $('newName').value.trim(), description = $('newDescription').value.trim(), session = state.session;
   if (!name) return;
   if (!state.npub) return status('Connect your signer first.', true);
+  const workspaceId = crypto.randomUUID();
   $('setupDialog').close();
   review('Create workspace '+name+'?', [details([['Name',name],['Description',description||'No description'],['Owner and first member',state.npub]]),text('p','Create a workspace for your team and apps. You will be its owner and first member.'),text('p','Only an NStack administrator can create a workspace. Connecting an app does not give other people access.','hint')], 'Create workspace',async()=>{
     if(session!==state.session)throw Error('Signer changed. Start again.');
-    const result=await api('/api/v4/admin/flightdeck-pg/workspaces','POST',{workspace_name:name,workspace_description:description,creator_npub:state.npub});
+    const result=state.backendMode === 'core'
+      ? await api('/api/v5/workspaces','POST',{workspace_id:workspaceId,name,description})
+      : await api('/api/v4/admin/flightdeck-pg/workspaces','POST',{workspace_name:name,workspace_description:description,creator_npub:state.npub});
     if(session!==state.session)return;
-    $('setupForm').reset();showView('overview');await loadWorkspaces('typed:'+result.workspace_id);
-    status('Workspace created. Use Connect to this workspace · QR to connect your apps.');
+    $('setupForm').reset();showView('overview');await loadWorkspaces(state.backendMode === 'core' ? 'core:'+result.workspace.workspace_id : 'typed:'+result.workspace_id);
+    status(state.backendMode === 'core' ? 'Workspace created. Connect your app to this backend and review its installation request.' : 'Workspace created. Use Connect to this workspace · QR to connect your apps.');
   });
 }
 async function loadStorage(w = state.active, generation = state.generation) {
   if (!w) return;
-  if (w.kind === 'typed') { empty('storage', 'Typed workspace files are managed in the owning app. The generic object-metadata API does not list files by this workspace UUID. See Stored data on the overview for available covered measurements.'); return; }
+  if (w.kind === 'core') { empty('storage', 'Application files use the app’s approved storage contract.'); return; }
+  if (w.kind === 'typed') { empty('storage', 'Workspace files are managed in the owning app. The generic object-metadata API does not list files by this workspace UUID. See Stored data on the overview for available covered measurements.'); return; }
   const offset = state.offset;
   empty('storage', 'Loading object metadata…'); $('previous').disabled = true; $('next').disabled = true; $('pageLabel').textContent = '';
   const params = new URLSearchParams({ limit: '20', offset: String(offset) });
@@ -441,7 +552,7 @@ $('disconnect').addEventListener('click', disconnect);
 $('workspace').addEventListener('change', () => selectWorkspace($('workspace').value).catch(e => status(e.message, true)));
 $('refresh').addEventListener('click', () => run($('refresh'), async () => { const current = ownerOf(state.active); resetWorkspace(); await loadWorkspaces(current); if (state.view === 'allApps') await loadAllApps(); }));
 $('newWorkspace').addEventListener('click', () => $('setupDialog').showModal());
-$('addApp').addEventListener('click', () => $('appDialog').showModal());
+$('addApp').addEventListener('click', () => state.active?.kind === 'core' ? coreInstallationForm(state.active) : $('appDialog').showModal());
 $('setupForm').addEventListener('submit', reviewWorkspace); $('appForm').addEventListener('submit', reviewApp);
 $('editWorkspace').addEventListener('submit', event => { event.preventDefault(); const b = event.submitter; run(b, async () => {
   const w = state.active, generation = state.generation; if (!w) throw new Error('Choose a workspace first.');
@@ -459,6 +570,7 @@ $('approveReview').addEventListener('click', async () => {
 $('cancelReview').addEventListener('click', () => { $('reviewDialog').close(); state.review = null; });
 // Do not close a mutation review while its signer/backend operation is pending.
 $('reviewDialog').addEventListener('cancel', event => { if ($('cancelReview').disabled) event.preventDefault(); });
+$('reviewDialog').addEventListener('close', () => { if (!$('reviewDialog').open) { state.review = null; $('approveReview').disabled = true; } });
 for (const b of document.querySelectorAll('[data-close]')) b.addEventListener('click', () => { if (b.closest('dialog').id === 'reviewDialog' && $('cancelReview').disabled) return; b.closest('dialog').close(); });
 for (const b of document.querySelectorAll('[data-view], [data-go]')) b.addEventListener('click', () => { const view = b.dataset.view || b.dataset.go; showView(view); if (view === 'permissions') loadPermissions().catch(e => status(e.message, true)); if (view === 'allApps') loadAllApps().catch(e => status(e.message, true)); });
 for (const id of ['visibility', 'completion']) $(id).addEventListener('change', () => { state.offset = 0; state.generation++; loadStorage(); });
@@ -557,11 +669,12 @@ if(window.__NSTACK_PACKAGED_SHELL__===true){
 }
 window.addEventListener('pagehide',()=>{const prior=apiTransport;apiTransport=null;prior?.disconnect().catch(()=>{});});
 
-// These permissions use the displayed owner/app namespace, independently of typed membership.
+// These permissions use the displayed owner/app namespace, independently of workspace membership.
 async function loadPermissions(before) {
   const w = state.active, generation = state.generation;
   $('permissionForm').hidden = true;
   if (!w) return;
+  if (w.kind === 'core') { $('permissionScope').textContent = 'Workspace: ' + w.name; $('permissionAccess').textContent = 'App permissions are reviewed with each supported app installation.'; empty('permissionList', 'No app permissions are granted by creating a workspace.'); return; }
   $('permissionScope').textContent = 'Owner/app namespace address: ' + w.workspace_owner_npub;
   $('permissionAccess').textContent = 'Checking owner authority…';
   if (!before) empty('permissionList', 'Loading permissions…');
@@ -610,7 +723,7 @@ $('permissionForm').addEventListener('submit', event => {
     if (new Date(expires) <= new Date()) throw Error();
   } catch { $('permissionError').textContent = 'Enter valid public agent and app npubs and a future expiry.'; return; }
   const body = { idempotency_key: crypto.randomUUID(), agent_npub: agent, app_npub: app, permission: 'namespace.manage', expires_at: expires };
-  review('Grant this agent permission for one app?', [details([['Backend', API_BASE], ['Namespace address', w.workspace_owner_npub], ['Agent', agent], ['App', app], ['Permission', 'Register, rename, enable or disable this app namespace'], ['Expires', new Date(expires).toLocaleString()]]), text('p', 'This owner/app namespace may span typed workspaces. This does not grant data access, workspace administration or onward delegation.')], 'Grant permission', async () => {
+  review('Grant this agent permission for one app?', [details([['Backend', API_BASE], ['Namespace address', w.workspace_owner_npub], ['Agent', agent], ['App', app], ['Permission', 'Register, rename, enable or disable this app namespace'], ['Expires', new Date(expires).toLocaleString()]]), text('p', 'This owner/app namespace may span workspaces. This does not grant data access, workspace administration or onward delegation.')], 'Grant permission', async () => {
     guard(w, session); if (!still(generation)) throw Error('The workspace view changed. Refresh and review again.');
     const result = await api(workspacePath(w, '/app-permissions'), 'POST', body);
     guard(w, session);

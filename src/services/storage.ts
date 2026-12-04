@@ -192,7 +192,7 @@ export async function isE1BoundStorageObject(row: Pick<V4StorageObject, 'pg_work
 
 export async function getStorageUploadUrl(objectId: string): Promise<string | null> {
   const row = await getStorageObject(objectId);
-  if (!row || row.completed_at || row.registered_app_npub) return null;
+  if (!row || row.core_resource_bound || row.completed_at || row.registered_app_npub) return null;
   // A direct S3 bearer PUT would bypass E1 byte validation; E1 uploads use the API PUT.
   if (await isE1BoundStorageObject(row)) return null;
 
@@ -229,7 +229,7 @@ export async function isStorageContentFenced(objectId: string): Promise<boolean>
  */
 export async function getStorageUploadOwner(objectId: string, authNpub: string): Promise<V4StorageObject | null> {
   const row = await getStorageObject(objectId);
-  if (!row || row.registered_app_npub || !await hasBoundWorkspaceMembership(row, authNpub) || await isStorageContentFenced(objectId)) return null;
+  if (!row || row.core_resource_bound || row.registered_app_npub || !await hasBoundWorkspaceMembership(row, authNpub) || await isStorageContentFenced(objectId)) return null;
   const creator = await resolveWsKeyNpub(row.created_by_npub) ?? row.created_by_npub;
   if (creator !== authNpub) return null;
   // Legacy group upload rights are revoked with membership, even for public bytes.
@@ -266,6 +266,7 @@ export async function canAccessStorageObject(objectId: string, authNpub: string 
   const sql = getDb();
   const row = await getStorageObject(objectId);
   if (!row) return null;
+  if ((row as V4StorageObject & {core_resource_bound?:boolean}).core_resource_bound) return null;
 
   // App-principal objects never inherit uploader/group/public authority. Only
   // the canonical human workspace owner retains generic read recovery.
@@ -326,7 +327,7 @@ export async function completeStorageObject(
 ): Promise<V4StorageObject | null> {
   const sql = getDb();
   const existing = await getStorageObject(objectId);
-  if (!existing || existing.registered_app_npub) return null;
+  if (!existing || existing.core_resource_bound || existing.registered_app_npub) return null;
   if (!await hasBoundWorkspaceMembership(existing, authNpub)) return null;
 
   // Resolve created_by_npub in case the object was created with a ws_key
@@ -363,7 +364,7 @@ export async function completeStorageObject(
 
 export async function writeStorageObject(objectId: string, bytes: Uint8Array, authNpub: string): Promise<V4StorageObject | null> {
   const row = await getStorageObject(objectId);
-  if (!row || row.completed_at || row.registered_app_npub) return null;
+  if (!row || row.core_resource_bound || row.completed_at || row.registered_app_npub) return null;
   if (!await hasBoundWorkspaceMembership(row, authNpub)) return null;
 
   // Resolve created_by_npub in case the object was created with a ws_key
@@ -406,7 +407,7 @@ export async function getStorageObjectContent(objectId: string): Promise<{ row: 
 
 export async function getStorageDownloadUrl(objectId: string): Promise<string | null> {
   const row = await getStorageObject(objectId);
-  if (!row || !row.completed_at) return null;
+  if (!row || row.core_resource_bound || !row.completed_at) return null;
   // Private reads must go through Tower's signed content route, which checks
   // current membership and resource ACLs. An S3 bearer URL outlives revocation.
   if (!row.is_public) return null;

@@ -68,6 +68,28 @@ export async function startCaproverApi() {
   for (const key of ['STORAGE_INIT_ACCESS_KEY', 'STORAGE_INIT_SECRET_KEY', 'SEAWEEDFS_ADMIN_ACCESS_KEY', 'SEAWEEDFS_ADMIN_SECRET_KEY']) {
     delete process.env[key];
   }
+  const { getDb, closeDb } = await import('../db');
+  const { isLegacyDomainInstalled } = await import('../schema/core-schema');
+  let legacy: boolean;
+  try { legacy = await isLegacyDomainInstalled(getDb()); }
+  finally { await closeDb(); }
+  if (!legacy) {
+    const { setupCoreAppData } = await import('./core-app-data-setup');
+    const { config } = await import('../config');
+    const target = new URL('postgres://localhost');
+    target.hostname=config.db.host; target.port=String(config.db.port); target.pathname='/'+config.db.database;
+    target.username=config.db.user; target.password=config.db.password;
+    Object.assign(process.env,await setupCoreAppData('/run/nstack',target.toString()));
+    // The generic installer creates no application registration, release manifest
+    // or domain defaults. Its durable UUID makes an interrupted create retryable.
+    const marker = '/run/nstack/core-workspace-initialized.json';
+    await writeOnce(marker, JSON.stringify({ version: 1, workspace_id: crypto.randomUUID(), owner: process.env.ADMIN_NPUB }));
+    const saved = JSON.parse(await readFile(marker, 'utf8'));
+    if (saved.version !== 1 || saved.owner !== process.env.ADMIN_NPUB || typeof saved.workspace_id !== 'string') {
+      throw new Error('Core workspace configuration changed; explicit recovery required');
+    }
+    await command(['bun', 'run', 'src/scripts/setup-core-workspace.ts', saved.workspace_id]);
+  } else {
   const marker = '/run/nstack/workspace-initialized.json';
   const expected = JSON.stringify({ owner: process.env.ADMIN_NPUB, app: process.env.FD_PG_APP_NPUB });
   let prior: string | null = null;
@@ -82,6 +104,7 @@ export async function startCaproverApi() {
     await command(['bun', 'run', 'src/installation/caprover-app-data-setup.ts']);
     const { loadCaproverAppData, caproverPlatformUrl } = await import('./caprover-app-data-setup');
     Object.assign(process.env, await loadCaproverAppData('/run/nstack', caproverPlatformUrl()));
+  }
   }
   // index sees the provided in-process identity and never writes /app/.env.
   await command(['bun', 'run', 'src/index.ts']);

@@ -18,15 +18,20 @@ appDataRouter.all('/:workspaceId/apps/:appNpub/*',async c=>{
  const auth=await requireNip98AuthResolved(c);if(auth instanceof Response)return auth;
  const requested=c.req.header('x-nstack-app-data-manifest-version');
  if(requested!==undefined&&!/^[1-9][0-9]{0,8}$/.test(requested))return c.json({code:'unsupported_read_profile'},400);
- const ctx={readVersion:requested===undefined?0:Number(requested),workspace:c.req.param('workspaceId'),app:c.req.param('appNpub'),actor:auth.signerNpub};
+ const ctx={readVersion:requested===undefined?0:Number(requested),workspace:c.req.param('workspaceId'),app:c.req.param('appNpub'),actor:auth.signerNpub,
+  approvalEvent:JSON.parse(Buffer.from((c.req.header('authorization')??'').slice(6),'base64').toString())};
  const suffix=c.req.path.split(`/apps/${ctx.app}/`)[1],method=c.req.method;
  try {
   const body=['GET','HEAD'].includes(method)?{}:await c.req.json();
   let result:any;
-  if(suffix==='registration'&&method==='POST')result=await service.registration(ctx);
+  if(suffix==='installation'&&method==='POST')result=await service.install(ctx,body);
+  else if(suffix==='installation'&&method==='GET')result=await service.installationStatus(ctx);
+  else if(suffix==='installation/preview'&&method==='POST')result=await service.previewInstallation(ctx,body);
+  else if(suffix==='registration'&&method==='POST')result=await service.registration(ctx);
   else if(suffix==='manifest'&&method==='PUT')result=await service.stage(ctx,body);
   else if(suffix==='manifest/approve'&&method==='POST')result=await service.approve(ctx,body);
   else if(suffix==='capabilities'&&method==='GET')result=await service.capabilities(ctx);
+  else if(/^tables\/[a-z][a-z0-9_]*\/rows\/[^/]+\/history$/.test(suffix??'')&&method==='GET'){const p=suffix!.split('/');result=await service.history(ctx,p[1],decodeURIComponent(p[3]),{...c.req.query(),...(c.req.query('limit')===undefined?{}:{limit:Number(c.req.query('limit'))})});}
   else if(suffix==='sync'&&method==='POST')result=await service.sync(ctx,body);
   else if(suffix==='batch'&&method==='POST')result=await service.batch(ctx,body);
   else {

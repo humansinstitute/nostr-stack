@@ -8,12 +8,12 @@ export function fields(value: any, keys: string[]) {
   if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(k=>!keys.includes(k))) fail('invalid_fields');
 }
 export type Column = {type:'uuid'|'text'|'int'|'bigint'|'bool'|'timestamptz'|'json';nullable?:boolean;default?:any;max_len?:number;enum?:string[];max_bytes?:number;schema?:any;immutable?:boolean;monotonic?:'increase'|'decrease';transitions?:Record<string,string[]>;initial?:string[];server?:'now'|'counter'};
-export type Table = {profile:'MR'|'IH';key_scope?:'global'|'actor';columns:Record<string,Column>;indexes:string[][];unique?:string[][];foreign_keys?:{columns:string[];table:string;references:string[];on_delete:'restrict'}[];policy:{mode:'owner_only'|'container'|'owner_or_grant';owner_column?:string;delegation?:string;grants?:{table:string;grantee_column:string;read_column?:string;write_column?:string};read?:string;insert?:string;update_own?:string;update_any?:string;delete_own?:string;delete_any?:string}};
+export type Table = {revision_history?:boolean;profile:'MR'|'IH';key_scope?:'global'|'actor';columns:Record<string,Column>;indexes:string[][];unique?:string[][];foreign_keys?:{columns:string[];table:string;references:string[];on_delete:'restrict'}[];policy:{mode:'owner_only'|'container'|'owner_or_grant';owner_column?:string;delegation?:string;grants?:{table:string;grantee_column:string;read_column?:string;write_column?:string};read?:string;insert?:string;update_own?:string;update_any?:string;delete_own?:string;delete_any?:string}};
 export type Manifest = {legacy_read_version?:number;version:number;app_slug:string;verbs:Record<string,string>;tables:Record<string,Table>};
 /** Existing channel-anchored registered permissions an app verb may alias, by class. Grant-management
  * (channel.manage/grant/grants.*) and every workspace/scope-anchored permission are deliberately absent. */
-export const readAliases=['channel.read','task.read','doc.read','file.read','audio_note.read'];
-export const writeAliases=['channel.write','task.create','task.update','task.comment','comment.create','doc.write','file.write','audio_note.write'];
+export const readAliases=['resource.read','channel.read','task.read','doc.read','file.read','audio_note.read'];
+export const writeAliases=['resource.write','channel.write','task.create','task.update','task.comment','comment.create','doc.write','file.write','audio_note.write'];
 /** Closed registry of existing owner-to-actor delegation sources (read by the engine, never written). */
 export const delegations:Record<string,string>={daily_scope:'flightdeck_pg_daily_scope_agent_access'};
 const system = ['workspace_id','row_version','created_at','updated_at','created_by_actor_id','updated_by_actor_id','deleted_at','container_id'];
@@ -35,7 +35,8 @@ export function validateManifest(m:any): asserts m is Manifest {
   fields(m.tables,Object.keys(m.tables??{}));
   if(Object.keys(m.tables).length<1||Object.keys(m.tables).length>100) fail('table_limit');
   for(const [name,t] of Object.entries(m.tables) as [string,Table][]) {
-    ident(name); fields(t,['profile','key_scope','columns','indexes','unique','foreign_keys','policy']);
+    ident(name); fields(t,['revision_history','profile','key_scope','columns','indexes','unique','foreign_keys','policy']);
+    if(t.revision_history!==undefined&&(typeof t.revision_history!=='boolean'||t.revision_history&&t.profile!=='MR'))fail('bad_revision_history');
     if(!['MR','IH'].includes(t.profile)) fail('unsupported_profile');
     if(t.key_scope!==undefined&&!['global','actor'].includes(t.key_scope)) fail('bad_key_scope');
     // Actor-keyed rows may reference only other actor-keyed tables (the reference is scoped to the same actor);
@@ -114,7 +115,7 @@ export function additive(old:Manifest|undefined,m:Manifest) {
   if(old.app_slug!==m.app_slug) fail('non_additive',409);
   for(const [v,a] of Object.entries(old.verbs)) if(m.verbs[v]!==a) fail('non_additive',409);
   for(const [n,t] of Object.entries(old.tables)) {
-    const next=m.tables[n];if(!next||t.profile!==next.profile||(t.key_scope??'global')!==(next.key_scope??'global')||digest(t.policy)!==digest(next.policy)||digest(t.unique??[])!==digest(next.unique??[])||digest(t.foreign_keys??[])!==digest(next.foreign_keys??[])) fail('non_additive',409);
+    const next=m.tables[n];if(t.revision_history&&!next?.revision_history)fail('non_additive',409);if(!next||t.profile!==next.profile||(t.key_scope??'global')!==(next.key_scope??'global')||digest(t.policy)!==digest(next.policy)||digest(t.unique??[])!==digest(next.unique??[])||digest(t.foreign_keys??[])!==digest(next.foreign_keys??[])) fail('non_additive',409);
     for(const index of t.indexes) if(!next.indexes.some(i=>digest(i)===digest(index))) fail('non_additive',409);
     for(const [c,d] of Object.entries(t.columns)) {
       const nd=next.columns[c];if(!nd) fail('non_additive',409);

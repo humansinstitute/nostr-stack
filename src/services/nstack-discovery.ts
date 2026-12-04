@@ -90,6 +90,7 @@ export async function buildNstackServiceDiscovery(
     fetchImpl?: FetchLike;
     now?: () => Date;
     env?: Record<string,string|undefined>;
+    legacyDomainInstalled?: boolean;
   } = {},
 ): Promise<NstackServiceDiscoveryV1> {
   const runtime = input.config ?? config;
@@ -107,7 +108,7 @@ export async function buildNstackServiceDiscovery(
       endpoint: towerOrigin,
       version: getTowerBuildInfo().version || 'unknown',
       protocols: ['https', 'nip-98'],
-      capabilities: ['workspace.authenticated_discovery', 'records.sync', 'storage.private', 'flightdeck.pg', ...(inboxApiEnabled() ? ['notifications.inbox.v1'] : []), ...(agentNotificationApiEnabled() ? ['agent_notifications.v1'] : []), ...(appDataRuntimeConfigured(input.env ?? process.env) ? ['app-data.v5'] : [])],
+      capabilities: ['workspace.authenticated_discovery', 'workspaces.core.v1', 'records.sync', 'storage.private', ...(input.legacyDomainInstalled === false ? [...(appDataRuntimeConfigured(input.env ?? process.env) ? ['app-data.v5','app-installation.v1','app-resources.v1'] : [])] : ['flightdeck.pg', ...(inboxApiEnabled() ? ['notifications.inbox.v1'] : []), ...(agentNotificationApiEnabled() ? ['agent_notifications.v1'] : []), ...(appDataRuntimeConfigured(input.env ?? process.env) ? ['app-data.v5'] : [])])],
       features: { nips: [98] },
       availability: { status: 'available', checked_at: now().toISOString() },
     });

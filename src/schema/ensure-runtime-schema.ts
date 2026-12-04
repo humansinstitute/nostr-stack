@@ -1,3 +1,4 @@
+import { ensureCoreSchema, isLegacyDomainInstalled } from './core-schema';
 import { managedAppStorageSql } from './managed-app-storage';
 import { reconcileFlightDeckPgDmDefaults } from '../services/flightdeck-pg-dm-defaults';
 import { hostingWorkspaceBillingV2Sql } from './hosting-workspace-billing-v2';
@@ -74,6 +75,16 @@ function gitAuthorityV1Sql(): string {
 }
 
 export async function ensureRuntimeSchema(sql: DbClient = getDb()) {
+  if (!await isLegacyDomainInstalled(sql)) {
+    await ensureCoreSchema(sql);
+    return;
+  }
+  await ensureLegacyRuntimeSchema(sql);
+}
+
+// Compatibility only: existing installations retain their complete application
+// schema and repairs. Fresh core installations never execute this path.
+async function ensureLegacyRuntimeSchema(sql: DbClient) {
   // Replace legacy authority resets BEFORE any startup grant/membership repairs.
   // Pre-v2 installations are supported: the migration skips absent client tables.
   const [recordSchema] = await sql`SELECT to_regclass('flightdeck_pg_record_clock') AS clock`;

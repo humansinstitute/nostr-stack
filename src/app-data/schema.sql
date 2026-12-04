@@ -11,6 +11,14 @@ CREATE TABLE IF NOT EXISTS nstack_app.manifests (
  created_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(workspace_id,app_npub,version),
  FOREIGN KEY(workspace_id,app_npub) REFERENCES nstack_app.registrations
 );
+CREATE TABLE IF NOT EXISTS nstack_app.installation_approvals (
+ workspace_id uuid NOT NULL,app_npub text NOT NULL,manifest_version integer NOT NULL,
+ manifest_sha256 text NOT NULL,expected_version integer NOT NULL,expected_sha256 text,
+ approved_by_actor_id uuid NOT NULL,request_sha256 text NOT NULL,approval_event jsonb,approved_at timestamptz NOT NULL DEFAULT now(),
+ PRIMARY KEY(workspace_id,app_npub,manifest_version),
+ FOREIGN KEY(workspace_id,app_npub,manifest_version) REFERENCES nstack_app.manifests(workspace_id,app_npub,version)
+);
+ALTER TABLE nstack_app.installation_approvals ADD COLUMN IF NOT EXISTS approval_event jsonb;
 CREATE TABLE IF NOT EXISTS nstack_app.bindings (
  workspace_id uuid NOT NULL, app_npub text NOT NULL, logical_table text NOT NULL,
  schema_name text NOT NULL, physical_table text NOT NULL,
@@ -89,7 +97,8 @@ CREATE OR REPLACE FUNCTION nstack_app.capture() RETURNS trigger LANGUAGE plpgsql
 DECLARE b nstack_app.bindings; r jsonb; p bigint; f text; acl jsonb; op text; k text; ck jsonb; BEGIN
  IF TG_OP='UPDATE' AND to_jsonb(NEW)=to_jsonb(OLD) THEN RETURN NEW; END IF;
  SELECT * INTO STRICT b FROM nstack_app.bindings WHERE schema_name=TG_TABLE_SCHEMA AND physical_table=TG_TABLE_NAME;
- r:=nstack_app.serialize(b.workspace_id,b.app_npub,b.logical_table,to_jsonb(NEW)); f:='app:'||b.app_npub||':'||b.logical_table;
+ r:=nstack_app.serialize(b.workspace_id,b.app_npub,b.logical_table,to_jsonb(NEW));
+ PERFORM nstack_app.capture_revision(b.workspace_id,b.app_npub,b.logical_table,CASE WHEN TG_OP='UPDATE' THEN nstack_app.serialize(b.workspace_id,b.app_npub,b.logical_table,to_jsonb(OLD)) ELSE NULL END,r); f:='app:'||b.app_npub||':'||b.logical_table;
  -- Actor-keyed tables journal under '<actor uuid>/<id>' ('/' cannot occur in a key), so equal ids stay distinct.
  k:=CASE WHEN b.key_scope='actor' THEN NEW.created_by_actor_id::text||'/'||(r->>'id') ELSE r->>'id' END;
  ck:=CASE WHEN b.key_scope='actor' THEN jsonb_build_object('id',r->'id','actor_id',r->'created_by_actor_id') ELSE jsonb_build_object('id',r->'id') END;

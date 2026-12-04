@@ -12,7 +12,9 @@ try {
   END $$`);
   const [db]=await tx`SELECT current_database() AS name`;
   await tx.unsafe(`GRANT CREATE ON DATABASE "${db.name.replaceAll('"','""')}" TO nstack_app_owner`);
-  const authority=['flightdeck_pg_workspaces','flightdeck_pg_actors','flightdeck_pg_workspace_memberships','flightdeck_pg_channels','flightdeck_pg_scopes','flightdeck_pg_permission_grants','flightdeck_pg_permission_definitions','flightdeck_pg_groups','flightdeck_pg_group_memberships','flightdeck_pg_group_edges','flightdeck_pg_daily_scope_agent_access','workspace_apps'];
+  const [coreMarker]=await tx`SELECT to_regclass('public.nstack_core_installation')::text AS present`;
+  const core=Boolean(coreMarker?.present);
+  const authority=core?['flightdeck_pg_workspaces','flightdeck_pg_actors','flightdeck_pg_workspace_memberships','flightdeck_pg_groups','flightdeck_pg_group_memberships','flightdeck_pg_group_edges','nstack_app_resources','nstack_app_resource_grants']:['flightdeck_pg_workspaces','flightdeck_pg_actors','flightdeck_pg_workspace_memberships','flightdeck_pg_channels','flightdeck_pg_scopes','flightdeck_pg_permission_grants','flightdeck_pg_permission_definitions','flightdeck_pg_groups','flightdeck_pg_group_memberships','flightdeck_pg_group_edges','flightdeck_pg_daily_scope_agent_access','workspace_apps'];
   await tx.unsafe(`GRANT SELECT ON ${authority.join(',')} TO nstack_app_owner,nstack_app_runtime`);
   await tx.unsafe(`GRANT SELECT,INSERT,UPDATE,DELETE ON flightdeck_pg_record_clock,flightdeck_pg_record_journal,flightdeck_pg_record_current,flightdeck_pg_record_heads TO nstack_app_owner`);
   await tx.unsafe(`GRANT SELECT ON flightdeck_pg_record_clock,flightdeck_pg_record_journal,flightdeck_pg_record_current TO nstack_app_runtime`);
@@ -25,9 +27,10 @@ try {
    REVOKE ALL ON FUNCTION nstack_app.lock_authority() FROM PUBLIC;
    GRANT EXECUTE ON FUNCTION nstack_app.lock_authority() TO nstack_app_owner,nstack_app_runtime`);
   // Delegation changes must advance access_revision like grants so sync clients discard delegated rows.
-  await tx.unsafe(`DROP TRIGGER IF EXISTS fd_record_reset ON flightdeck_pg_daily_scope_agent_access;
+  if(!core) await tx.unsafe(`DROP TRIGGER IF EXISTS fd_record_reset ON flightdeck_pg_daily_scope_agent_access;
    CREATE TRIGGER fd_record_reset AFTER INSERT OR UPDATE OR DELETE ON flightdeck_pg_daily_scope_agent_access FOR EACH ROW EXECUTE FUNCTION flightdeck_pg_record_reset()`);
   await tx.unsafe(readFileSync(new URL('../src/app-data/schema.sql',import.meta.url),'utf8'));
+  await tx.unsafe(readFileSync(new URL('../src/app-data/revision-history.sql',import.meta.url),'utf8'));
  });
  console.log('App Data schema installed; login credentials and runtime activation are separate operations.');
 } finally {await sql.end();}

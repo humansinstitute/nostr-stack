@@ -1,4 +1,8 @@
 import { appDataRouter } from './routes/app-data';
+import { coreWorkspacesRouter } from './routes/core-workspaces';
+import { appResourcesRouter } from './routes/app-resources';
+import { appResourceStorageRouter } from './routes/app-resource-storage';
+import { coreMembershipsRouter } from './routes/core-memberships';
 import { appRowsV1Router } from './routes/app-rows-v1';
 import { nappletRouter } from './routes/napplets';
 import { registeredAppStorageRouter } from './routes/registered-app-storage';
@@ -42,12 +46,15 @@ import { agentNotificationsRouter } from './routes/agent-notifications';
 import { databaseCeilingProvider, rememberCeilingAdmission, type AgentCeilingProvider } from './services/agent-notifications';
 
 export type CreateAppOptions = {
+  /** Resolved from the persisted schema at startup, never a client or environment toggle. */
+  legacyDomainInstalled?: boolean;
   /** Classification source for delivery audiences (fail closed). Defaults to the database provider. */
   agentCeiling?: AgentCeilingProvider;
 };
 
 export function createApp(options: CreateAppOptions = {}) {
   const app = new Hono();
+  const legacyDomainInstalled = options.legacyDomainInstalled ?? true;
   app.onError((error, c) => {
     if (String(error.message).includes('managed_content_fenced')) return c.json({error:'This content is managed by a registered application',code:'managed_content_fenced'},409);
     if ('getResponse' in error && typeof error.getResponse === 'function') return error.getResponse();
@@ -71,16 +78,30 @@ export function createApp(options: CreateAppOptions = {}) {
     await next();
   });
 
+  // Compatibility services require their existing application schema. A fresh core
+  // must neither create it on first request nor enter handlers that assume it exists.
+  app.use('/api/*', async (c, next) => {
+    if (!legacyDomainInstalled && (
+      /^\/api\/v4\/(flightdeck-pg|wapp-activity|onboarding|hosting-billing|agent-holds|identity-backup|learning)(\/|$)/.test(c.req.path)
+      || /^\/api\/v4\/admin\/flightdeck-pg(\/|$)/.test(c.req.path)
+    )) return c.json({ code: 'app_not_installed', error: 'This application is not installed on this NStack.' }, 409);
+    if (!legacyDomainInstalled && /^\/api\/v4\/workspaces\/[^/]+\/apps\/[^/]+\/db(\/|$)/.test(c.req.path)) {
+      return c.json({code:'declarative_installation_required',error:'Use exact signed declarative app installation on this NStack.'},409);
+    }
+    await next();
+  });
+
   app.route('/api/v4/installation', installationRouter);
   app.get('/setup', (c) => { c.header('Cache-Control', 'no-store'); if (installedAdmin() || config.adminNpub) return c.redirect('/ui'); return c.html(installationHtml()); });
 
   app.get('/health', (c) => {
     return c.json({
       status: 'ok',
+      installation: { mode: legacyDomainInstalled ? 'existing_apps' : 'core', legacy_domain_installed: legacyDomainInstalled },
       service_npub: config.service.npub || null,
       build: getTowerBuildInfo(),
       sse_connections: sseHub.getClientCount(),
-      hosting_billing: { version: 1, runner: 'embedded_db_locked', stripe: stripeAvailability() },
+      hosting_billing: { version: 1, runner: legacyDomainInstalled ? 'embedded_db_locked' : 'unavailable', stripe: stripeAvailability() },
       graph: {
         enabled: Boolean(config.graph?.enabled),
         allowed_npubs_configured: (config.graph?.allowedNpubs?.length || 0) > 0,
@@ -90,7 +111,7 @@ export function createApp(options: CreateAppOptions = {}) {
   });
   app.get('/version', (c) => c.json(getTowerBuildInfo()));
   app.get('/.well-known/nstack.json', async (c) => {
-    const descriptor = await buildNstackServiceDiscovery();
+    const descriptor = await buildNstackServiceDiscovery({ legacyDomainInstalled });
     c.header('Cache-Control', `public, max-age=${descriptor.cache_ttl_seconds}, stale-if-error=${descriptor.cache_ttl_seconds * 2}`);
     c.header('X-Content-Type-Options', 'nosniff');
     return c.json(descriptor);
@@ -141,6 +162,7 @@ export function createApp(options: CreateAppOptions = {}) {
   };
   // E1 encrypted workspaces: fail-closed route allowlist ahead of every workspace router.
   const e1FlightDeckGuard = encryptedWorkspaceRouteGuard('flightdeck-pg', '/api/v4/flightdeck-pg/workspaces/');
+  if (legacyDomainInstalled) {
   app.use('/api/v4/flightdeck-pg/workspaces/:workspaceId/*', e1FlightDeckGuard);
   app.use('/api/v4/flightdeck-pg/workspaces/:workspaceId', e1FlightDeckGuard);
   app.use('/api/v4/wapp-activity/workspaces/:workspaceId/*', encryptedWorkspaceRouteGuard('other', '/api/v4/wapp-activity/workspaces/'));
@@ -149,6 +171,11 @@ export function createApp(options: CreateAppOptions = {}) {
   app.use('/api/v4/flightdeck-pg/workspaces/:workspaceId', hostedWriteBoundary);
   app.use('/api/v4/wapp-activity/workspaces/:workspaceId/*', hostedWriteBoundary);
   app.use('/api/v5/workspaces/:workspaceId/*', hostedWriteBoundary);
+  }
+  app.route('/api/v5/workspaces', coreWorkspacesRouter);
+  app.route('/api/v5/workspaces', coreMembershipsRouter);
+  app.route('/api/v5/workspaces', appResourcesRouter);
+  app.route('/api/v5/workspaces', appResourceStorageRouter);
   app.route('/api/v5/workspaces', appDataRouter);
   app.route('/api/v4/hosting-billing', hostingBillingRouter);
   app.route('/api/v4/onboarding', onboardingRouter);

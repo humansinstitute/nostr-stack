@@ -3,7 +3,8 @@ import { startFipsIngress } from './fips-ingress';
 
 const identity = await ensureServiceIdentity();
 
-const [{ createApp }, { config }, { getDb }, { ensureRuntimeSchema }, { startHostingBillingRunner }, { startNotificationWorker }, { checkStorageMigrationStartupGuard, verifyAuthenticatedStorageReadiness }] = await Promise.all([
+const [{ isLegacyDomainInstalled }, { createApp }, { config }, { getDb }, { ensureRuntimeSchema }, { startHostingBillingRunner }, { startNotificationWorker }, { checkStorageMigrationStartupGuard, verifyAuthenticatedStorageReadiness }] = await Promise.all([
+  import('./schema/core-schema'),
   import('./server'),
   import('./config'),
   import('./db'),
@@ -15,7 +16,7 @@ const [{ createApp }, { config }, { getDb }, { ensureRuntimeSchema }, { startHos
 
 // Delivery classification uses the database provider (fail closed); traffic is served only after the schema below.
 const { databaseCeilingProvider } = await import('./services/agent-notifications');
-const app = createApp({ agentCeiling: databaseCeilingProvider() });
+let legacyDomainInstalled = false;
 
 // Verify DB connection, storage migration startup guard, and authenticated storage readiness before serving.
 try {
@@ -27,6 +28,14 @@ try {
     startRunId: process.env.NSTACK_MIGRATION_START_RUN_ID || null,
   });
   await ensureRuntimeSchema();
+  legacyDomainInstalled = await isLegacyDomainInstalled(sql);
+  if (!legacyDomainInstalled && process.env.NSTACK_SETUP_DIRECTORY) {
+    const { setupCoreAppData } = await import('./installation/core-app-data-setup');
+    const target = new URL('postgres://localhost');
+    target.hostname=config.db.host; target.port=String(config.db.port); target.pathname='/'+config.db.database;
+    target.username=config.db.user; target.password=config.db.password;
+    Object.assign(process.env,await setupCoreAppData(process.env.NSTACK_SETUP_DIRECTORY,target.toString()));
+  }
   // Startup-only operator financial policy. Default empty/off; no API can register a product issuer or allowance.
   const { configureBundleFundingFromEnvironment } = await import('./services/hosting-bundled-config');
   configureBundleFundingFromEnvironment();
@@ -50,6 +59,11 @@ try {
   process.exit(1);
 }
 
+const app = createApp({ agentCeiling: databaseCeilingProvider(), legacyDomainInstalled });
+
+// Existing application installations retain their workers. Core startup never
+// launches projectors/runners whose tables belong to an uninstalled application.
+if (legacyDomainInstalled) {
 startHostingBillingRunner();
 const { startWorkspaceBillingRunner } = await import('./services/hosting-workspace-billing');
 startWorkspaceBillingRunner();
@@ -74,6 +88,8 @@ startAlertWorker();
 // Agent activity lease expiry events (AGENT_ACTIVITY_LEASE_SWEEP_MS=0 disables).
 const { startAgentActivityLeaseSweeper } = await import('./services/agent-activity-lease-sweeper');
 startAgentActivityLeaseSweeper();
+
+}
 
 console.log(`[nstack] listening on :${config.port}`);
 console.log(`[nstack] service npub: ${identity.npub}`);

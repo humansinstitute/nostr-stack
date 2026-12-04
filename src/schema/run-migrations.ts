@@ -1,3 +1,4 @@
+import { ensureCoreSchema, isLegacyDomainInstalled } from './core-schema';
 import { readFileSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
@@ -48,6 +49,13 @@ async function run() {
     provider: config.storage.provider,
     startRunId: process.env.NSTACK_MIGRATION_START_RUN_ID,
   });
+
+  if (!await isLegacyDomainInstalled(sql)) {
+    await ensureCoreSchema(sql);
+    console.log('NStack core migrations complete; no application installed.');
+    await closeDb();
+    return;
+  }
 
   const migrationPath = join(__dirname, '001_init.sql');
   const migration = readFileSync(migrationPath, 'utf-8');

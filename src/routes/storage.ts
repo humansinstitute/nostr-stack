@@ -27,6 +27,19 @@ import {
 } from '../services/workspace-e1-store';
 
 export const storageRouter = new Hono();
+storageRouter.use('/:objectId/*', async (c,next) => {
+  if(!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(c.req.param('objectId')!))return c.json({code:'unavailable'},404);
+  const row=await getStorageObject(c.req.param('objectId')!);
+  if ((row as (import('../types').V4StorageObject & {core_resource_bound?:boolean}) | null)?.core_resource_bound) return c.json({code:'unavailable'},404);
+  await next();
+});
+storageRouter.use('/:objectId', async (c,next) => {
+  if(c.req.param('objectId')==='prepare')return next();
+  if(!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(c.req.param('objectId')!))return c.json({code:'unavailable'},404);
+  const row=await getStorageObject(c.req.param('objectId')!);
+  if ((row as (import('../types').V4StorageObject & {core_resource_bound?:boolean}) | null)?.core_resource_bound) return c.json({code:'unavailable'},404);
+  await next();
+});
 
 /**
  * E1 encrypted-workspace objects accept only a private nstack-e1.bin container whose header

@@ -22,6 +22,7 @@ test('workspace console: signed bootstrap, isolation, consent boundaries, storag
     if(path==='/favicon.ico')return new Response(null,{status:204});
     if (path === '/ui') return new Response(buildNstackConsoleHtml(url.origin), { headers: { 'Content-Type': 'text/html' } });
     if (path.startsWith('/ui/assets/')) { const f = consoleAsset(path.split('/').pop()!); return f ? new Response(f) : new Response('', { status: 404 }); }
+    if (path === '/health') return Response.json({ status: 'ok', installation: { mode: 'existing_apps' } });
     requests.push(path + url.search);
     const raw = req.method === 'GET' ? '' : await req.text();
     const event = JSON.parse(Buffer.from((req.headers.get('authorization') || '').replace('Nostr ', ''), 'base64').toString());
@@ -86,7 +87,7 @@ test('workspace console: signed bootstrap, isolation, consent boundaries, storag
     await page.locator('#inventory').getByText('Shared Notes', { exact: true }).waitFor();
     expect(await page.locator('#inventory').textContent()).toContain('wapp_fixture_notes');
     expect(await page.locator('#inventory').textContent()).toContain('Shared app rows · workspace_app_rows7');
-    expect(await page.locator('#inventory').textContent()).toContain('may be shared across typed workspaces');
+    expect(await page.locator('#inventory').textContent()).toContain('may be shared across workspaces');
     expect(await page.locator('#apps').textContent()).toContain('flightdeck_pg_workspaces.app_npub');
     await page.locator('[data-view="allApps"]').click();
     await page.locator('#allApps').getByText('No registrations at this owner address.', { exact: false }).waitFor();
@@ -108,7 +109,7 @@ test('workspace console: signed bootstrap, isolation, consent boundaries, storag
     // Existing legacy workspaces retain app registration and access.
     const createdOwner = 'fixture-owner-b';
     await page.locator('[data-view="apps"]').click(); await page.locator('#addApp').click(); await page.locator('#appName').fill('Example Connected App'); await page.locator('#appIdentity').fill(appNpub); await page.getByRole('button', { name: 'Review connection' }).click(); expect(await page.locator('#reviewBody').textContent()).toContain('does not grant private data access'); await page.locator('#approveReview').click(); await page.getByRole('heading', { name: 'Example Connected App', exact: true }).waitFor(); expect(writes.at(-1)!.path).toContain(createdOwner); expect(writes.at(-1)!.body.capabilities).toEqual([]);
-    typedUnavailable = true; await page.locator('#refresh').click(); await page.locator('#workspaceCoverage').filter({ hasText: 'Typed app workspace list unavailable' }).waitFor(); expect(await page.locator('#workspace').textContent()).toContain('Example Studio');
+    typedUnavailable = true; await page.locator('#refresh').click(); await page.locator('#workspaceCoverage').filter({ hasText: 'App workspace list unavailable' }).waitFor(); expect(await page.locator('#workspace').textContent()).toContain('Example Studio');
     await page.setViewportSize({ width: 390, height: 844 }); await page.locator('[data-view="overview"]').click();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     if (process.env.CONSOLE_SCREENSHOT_DIR) await page.screenshot({ path: process.env.CONSOLE_SCREENSHOT_DIR + '/mobile.png', fullPage: true });

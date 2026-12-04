@@ -467,6 +467,7 @@ export async function hasFlightDeckPgStorageAuthority(storageObjectId: string, s
 /** The read gate shared by `GET /api/v4/storage/{id}/content` and the migration export: typed workspace resources use their current
  * channel ACL, anything else the generic storage contract. */
 export async function resolveReadablePrivateStorageObject(objectId: string, actorNpub: string) {
+  if ((await getStorageObject(objectId))?.core_resource_bound) return null;
   if (await hasFlightDeckPgStorageAuthority(objectId)) {
     return resolveReadableFlightDeckPgBlossomObject({ actorNpub, storageObjectId: objectId });
   }

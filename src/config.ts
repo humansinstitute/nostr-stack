@@ -88,7 +88,8 @@ export const config = {
     npub: process.env.SUPERBASED_SERVICE_NPUB || '',
   },
   flightDeck: {
-    appNpub: requiredNpubEnv('FLIGHT_DECK_PG_APP_NPUB'),
+    // Compatibility configuration for an installed app; generic core has no default app.
+    appNpub: String(process.env.FLIGHT_DECK_PG_APP_NPUB || '').trim(),
     hostedSignupSiteNpubs: csvValues(process.env.FLIGHT_DECK_HOSTED_SIGNUP_SITE_NPUBS),
     hostedSignupMaxWorkspaces: positiveIntEnv('FLIGHT_DECK_HOSTED_SIGNUP_MAX_WORKSPACES', 3),
     hostedSignupHourlyLimit: positiveIntEnv('FLIGHT_DECK_HOSTED_SIGNUP_HOURLY_LIMIT', 2),
