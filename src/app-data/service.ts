@@ -1,3 +1,4 @@
+import { requireManagePolicyEngine } from './member-authority';
 import { editSessionDb, validateEditSessionInput, validateEditSessionProof, verifyEditSessionEngine } from './edit-sessions';
 import { canonicalWorkspaceId, normalizeWorkspaceContext } from './workspace-context';
 import { verifyRowEnvelopes } from './signed-envelope';
@@ -8,7 +9,7 @@ import { requireCoreWorkspaceOwner, corePermission, allowedCoreContainers } from
 import { authorizeFlightDeckPgOperation } from '../services/flightdeck-pg-authorization';
 import { connection,verifyRole,type Db } from './connections';
 import { snapshotLimits,SnapshotLimitError } from './limits';
-import { additive,checks,columnSql,delegations,digest,fail,fields,ident,literal,validateManifest,verifyReadProfile,value,readAliases,writeAliases,type Manifest,type Table } from './manifest';
+import { additive,checks,columnSql,delegations,digest,fail,fields,ident,literal,validateManifest,verifyReadProfile,value,readAliases,writeAliases,manageAliases,type Manifest,type Table } from './manifest';
 export type Context={workspace:string;app:string;actor:string;readVersion?:number;approvalEvent?:Record<string,unknown>};
 const aclTables='flightdeck_pg_workspaces,flightdeck_pg_actors,flightdeck_pg_workspace_memberships,flightdeck_pg_channels,flightdeck_pg_scopes,flightdeck_pg_permission_grants,flightdeck_pg_group_memberships,flightdeck_pg_group_edges,workspace_apps';
 export async function transaction<T>(ctx:Context,ddl:boolean,fn:(sql:Db,w:any,actor:any)=>Promise<T>,allowUnregistered=false):Promise<T> {
@@ -27,6 +28,7 @@ export async function transaction<T>(ctx:Context,ddl:boolean,fn:(sql:Db,w:any,ac
 }
 async function permission(sql:Db,ctx:Context,w:any,verb:string,container?:string) {
  if(w.app_npub===null)return corePermission(sql,ctx,verb,container);
+ if(manageAliases.includes(verb))return false; // No legacy resource.manage adapter.
  const decision=await authorizeFlightDeckPgOperation({actorNpub:ctx.actor,appNpub:w.app_npub,workspaceId:ctx.workspace,permission:verb as any,resource:container?{type:'channel',channelId:container}:{type:'workspace'}},sql);
  return decision.allowed;
 }
@@ -85,7 +87,8 @@ async function aliasesRegistered(sql:Db,ctx:Context,m:Manifest) {
  const wanted=[...new Set(Object.values(m.verbs))];
  if(!wanted.length) return;
  const [workspace]=await sql`SELECT app_npub FROM flightdeck_pg_workspaces WHERE id=${ctx.workspace}`;
- if(workspace?.app_npub===null) {if(wanted.some(v=>![...readAliases,...writeAliases].includes(v)))fail('unregistered_verb_alias',422);return;}
+ if(workspace?.app_npub===null) {if(wanted.some(v=>manageAliases.includes(v)))await requireManagePolicyEngine(sql);if(wanted.some(v=>![...readAliases,...writeAliases,...manageAliases].includes(v)))fail('unregistered_verb_alias',422);return;}
+ if(wanted.some(v=>manageAliases.includes(v)))fail('unregistered_verb_alias',422);
  const known=await sql`SELECT permission FROM flightdeck_pg_permission_definitions WHERE resource_type='channel' AND permission=ANY(${wanted}::text[])`;
  if(known.length!==wanted.length) fail('unregistered_verb_alias',422);
 }
@@ -219,6 +222,7 @@ async function readPhysical(sql:Db,r:any,name:string,key:string,owner?:string) {
 }
 export async function verifyBinding(sql:Db,ctx:Context,r:any,name:string) {
  normalizeWorkspaceContext(ctx);
+ if(Object.values(r?.manifest?.verbs??{}).some(v=>v==='resource.manage'))await requireManagePolicyEngine(sql);
  if(r?.manifest?.tables[name]?.edit_session_required)await verifyEditSessionEngine(sql);
  if(r?.manifest?.tables[name]?.revision_history)await verifyRevisionHistoryEngine(sql);
  const [b]=await sql`SELECT * FROM nstack_app.bindings WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND logical_table=${name}`;

@@ -89,6 +89,9 @@ describe.skipIf(!fixture)('app-owned declarative installation on fresh core', ()
     expect(result.body.features).toContainEqual({id:'app-row-history.v1',version:1,ready:true});
     expect(result.body.features).toContainEqual({id:'app-edit-sessions.v1',version:1,ready:true});
     expect(result.body.features).toContainEqual({id:'app-resource-workspace-principal.v1',version:1,ready:true});
+    expect(result.body.features).toContainEqual({id:'app-member-resource-create.v1',version:1,ready:true});
+    expect(result.body.features).toContainEqual({id:'app-resource-manage-policy.v1',version:1,ready:true});
+    expect(result.body.limits).toMatchObject({resource_count:1000,resources_per_member:100,resources_per_workspace_owner:1000});
     expect((await get('member')).status).toBe(200);
     expect((await get('outsider')).status).toBe(404);
     expect(await sql`SELECT * FROM nstack_app.registrations`).toHaveLength(0);

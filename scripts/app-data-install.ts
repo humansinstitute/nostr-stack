@@ -32,6 +32,7 @@ try {
    CREATE TRIGGER fd_record_reset AFTER INSERT OR UPDATE OR DELETE ON flightdeck_pg_daily_scope_agent_access FOR EACH ROW EXECUTE FUNCTION flightdeck_pg_record_reset()`);
   await tx.unsafe(readFileSync(new URL('../src/app-data/schema.sql',import.meta.url),'utf8'));
   await tx.unsafe(readFileSync(new URL('../src/app-data/revision-history.sql',import.meta.url),'utf8'));
+  await tx.unsafe(readFileSync(new URL('../src/app-data/manage-policy.sql',import.meta.url),'utf8'));
   await tx.unsafe(readFileSync(new URL('../src/app-data/edit-sessions.sql',import.meta.url),'utf8'));
  });
  console.log('App Data schema installed; login credentials and runtime activation are separate operations.');

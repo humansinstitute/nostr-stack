@@ -1,3 +1,4 @@
+import { inspectMemberAuthority } from '../app-data/member-authority';
 import { inspectPrivateObjectStorage } from '../app-data/resource-storage';
 import { inspectWorkspaceResourcePrincipal } from '../app-data/core-authority';
 import { verifyEditSessionEngine } from '../app-data/edit-sessions';
@@ -26,9 +27,12 @@ export async function coreCapabilities(workspace:string,actor:string) {
   let editSessions=false;try{await verifyEditSessionEngine(sql);editSessions=true;}catch(e:any){if(e?.code!=='edit_sessions_unavailable')throw e;}
   const hierarchy=await inspectCoreResourceHierarchy(sql);
   const objects=await inspectPrivateObjectStorage(sql);
+  const memberAuthority=await inspectMemberAuthority(sql);
   const features=[
    {id:'app-installation.v1',version:1,ready:!!tables.approvals&&!!engine.writer},
    {id:'app-resource-workspace-principal.v1',version:1,ready:await inspectWorkspaceResourcePrincipal(sql)},
+   {id:'app-member-resource-create.v1',version:1,ready:memberAuthority.member&&hierarchy.ready},
+   {id:'app-resource-manage-policy.v1',version:1,ready:memberAuthority.manager&&editSessions},
    {id:'app-resources.v1',version:1,ready:!!tables.resources&&!!tables.grants},
    {id:'app-resource-hierarchy.v1',version:1,ready:hierarchy.ready},
    {id:'app-edit-sessions.v1',version:1,ready:editSessions},
@@ -40,7 +44,7 @@ export async function coreCapabilities(workspace:string,actor:string) {
    {id:'workspace-authority.v1',version:1,ready:!!tables.authority},
   ];
   return {contract:'nstack-core-capabilities-v1',workspace_id:workspace,ready:features.every(f=>f.ready),features,
-   limits:{app_tables:100,resource_count:1000,resource_grants:256,atomic_rows:100,object_bytes:8388608},
+   limits:{app_tables:100,resource_count:1000,resources_per_member:100,resources_per_workspace_owner:1000,resource_grants:256,atomic_rows:100,object_bytes:8388608},
    resource_inheritance:hierarchy.ready,private_content_encryption:false};
  });
 }

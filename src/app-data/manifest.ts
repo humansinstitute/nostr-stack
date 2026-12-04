@@ -14,6 +14,7 @@ export type Manifest = {legacy_read_version?:number;version:number;app_slug:stri
 /** Existing channel-anchored registered permissions an app verb may alias, by class. Grant-management
  * (channel.manage/grant/grants.*) and every workspace/scope-anchored permission are deliberately absent. */
 export const readAliases=['resource.read','channel.read','task.read','doc.read','file.read','audio_note.read'];
+export const manageAliases=['resource.manage'];
 export const writeAliases=['resource.write','channel.write','task.create','task.update','task.comment','comment.create','doc.write','file.write','audio_note.write'];
 /** Closed registry of existing owner-to-actor delegation sources (read by the engine, never written). */
 export const delegations:Record<string,string>={daily_scope:'flightdeck_pg_daily_scope_agent_access'};
@@ -32,7 +33,7 @@ export function validateManifest(m:any): asserts m is Manifest {
   if(!Number.isSafeInteger(m.version)||m.version<1||!/^[a-z][a-z0-9_]{0,31}$/.test(m.app_slug)) fail('bad_manifest');
   fields(m.verbs,Object.keys(m.verbs??{}));
   if(Object.keys(m.verbs).length>64) fail('too_many_verbs');
-  for(const [v,alias] of Object.entries(m.verbs)) if(!v.startsWith(m.app_slug+'.')||!/^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$/.test(v)||![...readAliases,...writeAliases].includes(alias as string)) fail('bad_verb');
+  for(const [v,alias] of Object.entries(m.verbs)) if(!v.startsWith(m.app_slug+'.')||!/^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$/.test(v)||![...readAliases,...writeAliases,...manageAliases].includes(alias as string)) fail('bad_verb');
   fields(m.tables,Object.keys(m.tables??{}));
   if(Object.keys(m.tables).length<1||Object.keys(m.tables).length>100) fail('table_limit');
   for(const [name,t] of Object.entries(m.tables) as [string,Table][]) {
@@ -84,7 +85,7 @@ export function validateManifest(m:any): asserts m is Manifest {
     }
     if(t.policy.mode==='container') {
       if(!t.policy.read||!t.policy.insert) fail('policy_verbs_required');
-      for(const [op,v] of Object.entries(t.policy)) if(op!=='mode'&&(!m.verbs[v!]||!(op==='read'?readAliases:writeAliases).includes(m.verbs[v!]))) fail('bad_policy_verb');
+      for(const [op,v] of Object.entries(t.policy)) if(op!=='mode'&&(typeof v!=='string'||!m.verbs[v]||!(op==='read'?readAliases:op==='insert'?writeAliases:[...writeAliases,...manageAliases]).includes(m.verbs[v]))) fail('bad_policy_verb');
     }
     for(const fk of t.foreign_keys??[]) {
       fields(fk,['columns','table','references','on_delete']);

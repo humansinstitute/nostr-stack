@@ -1,3 +1,4 @@
+import { requireMemberCreationEngine } from './member-authority';
 import { publishResourceObject } from './resource-storage';
 import { validateEditSessionProof } from './edit-sessions';
 import { normalizeWorkspaceContext } from './workspace-context';
@@ -5,7 +6,7 @@ import { getDb } from '../db';
 import type { Db } from './connections';
 import { digest, fail, fields } from './manifest';
 import {
-  allowedCoreContainers, bumpCoreAccess, coreManage, corePermission, coreResourceContext,
+  assertCoreResourceCapacity, requireCoreCreationParent, allowedCoreContainers, bumpCoreAccess, coreManage, corePermission, coreResourceContext,
   CORE_RESOURCE_LIMIT, CORE_RESOURCE_MAX_DEPTH, lockCoreAuthority,
   replaceCoreResourceGrantsInTransaction, serializeCoreResource,
 } from './core-authority';
@@ -200,6 +201,7 @@ export async function transactCoreResources(ctx:Context,input:unknown,sql:Db=get
   normalizeWorkspaceContext(ctx);
   const body = validateCoreResourceTransaction(input), checksum = digest([ctx.workspace,ctx.app,input]);
   return held(ctx,true,sql,async (db,actor) => {
+    if(body.ops.some(op=>op.kind==='resource_create'))await requireMemberCreationEngine(db);
     const [receipt] = await db`SELECT request_sha256,result FROM nstack_app_resource_transactions WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND actor_id=${actor.actor_id} AND client_mutation_id=${body.client_mutation_id}`;
     if (receipt) {
       if (receipt.request_sha256 !== checksum) fail('resource_mutation_reused',409);
@@ -212,6 +214,7 @@ export async function transactCoreResources(ctx:Context,input:unknown,sql:Db=get
           const item = op as Create|Move|Grants;
           if (!await corePermission(db,ctx,'resource.manage',item.resource_id)) fail('unavailable',404);
           const [current] = await db`SELECT * FROM nstack_app_resources WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND id=${item.resource_id}`;
+          if(item.kind==='resource_create')await requireCoreCreationParent(db,ctx,item.parent_resource_id);
           if (item.kind === 'resource_move') {
             const original = receipt.result.results.find((r:any)=>r.kind==='resource_move');
             if (!current || String(current.revision)!==original.resource.revision || current.parent_resource_id!==item.parent_resource_id) fail('resource_move_superseded',409);
@@ -233,10 +236,10 @@ export async function transactCoreResources(ctx:Context,input:unknown,sql:Db=get
         await assertCoreEditSession(db,ctx,op.table,op.key,{lease_id:op.lease_id,lease_token:op.lease_token,editor_session_id:op.editor_session_id});
         proofs.set(op.table+'\0'+op.key,op);results.push({kind:op.kind,table:op.table,key:op.key});
       } else if (op.kind === 'resource_create') {
-        if (!await coreManage(db,ctx)) fail('unavailable',404);
+        await requireCoreCreationParent(db,ctx,op.parent_resource_id);
         const resources=await graph(db,ctx);
         if (resources.has(op.resource_id)) fail('resource_conflict',409);
-        if (resources.size>=CORE_RESOURCE_LIMIT) fail('resource_limit',409);
+        await assertCoreResourceCapacity(db,ctx,actor.actor_id);
         if (op.parent_resource_id!==null && (!resources.has(op.parent_resource_id) || !await corePermission(db,ctx,'resource.manage',op.parent_resource_id))) fail('unavailable',404);
         resources.set(op.resource_id,{id:op.resource_id,owner_actor_id:actor.actor_id,parent_resource_id:op.parent_resource_id,inherit_permissions:op.inherit_permissions,revision:'1'});
         verifyGraph(resources);

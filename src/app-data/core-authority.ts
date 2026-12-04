@@ -1,3 +1,4 @@
+import { requireMemberCreationEngine } from './member-authority';
 import { normalizeWorkspaceContext } from './workspace-context';
 import { nip19 } from 'nostr-tools';
 import { getDb } from '../db';
@@ -8,6 +9,7 @@ export interface CoreAuthorityContext { workspace: string; app: string; actor: s
 export const coreReadAliases = ['resource.read', ...readAliases] as const;
 export const coreWriteAliases = ['resource.write', ...writeAliases] as const;
 export const CORE_RESOURCE_LIMIT = 1000;
+export const CORE_RESOURCE_ACTOR_LIMIT = 100;
 export const CORE_RESOURCE_GRANT_LIMIT = 256;
 export const CORE_RESOURCE_MAX_DEPTH = 16;
 const uuid = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(value);
@@ -115,20 +117,35 @@ async function resourceTransaction<T>(ctx: CoreAuthorityContext, write: boolean,
 }
 export async function createCoreResource(ctx: CoreAuthorityContext, id: string, input: unknown, sql: Db = getDb()) {
   if (!uuid(id)) fail('bad_resource');
+  id=id.toLowerCase();
   fields(input, ['expected_revision']);
   if ((input as any).expected_revision !== '0') fail('bad_revision');
   return resourceTransaction(ctx, true, sql, async db => {
-    if (!await coreManage(db, ctx)) fail('unavailable', 404);
+    await requireMemberCreationEngine(db);
     const actor = await context(db, ctx);
     const [prior] = await db`SELECT * FROM nstack_app_resources WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND id=${id}`;
-    if (prior) return { resource: serializeCoreResource(prior), replayed: true };
-    const [count] = await db`SELECT count(*)::int AS n FROM nstack_app_resources WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app}`;
-    if (count.n >= CORE_RESOURCE_LIMIT) fail('resource_limit', 409);
+    if (prior) {
+      if(prior.owner_actor_id!==actor.actor_id)fail('unavailable',404);
+      await requireCoreCreationParent(db,ctx,prior.parent_resource_id);
+      return { resource: serializeCoreResource(prior), replayed: true };
+    }
+    await assertCoreResourceCapacity(db,ctx,actor.actor_id);
     const [created] = await db`INSERT INTO nstack_app_resources(workspace_id,app_npub,id,owner_actor_id)
       VALUES(${ctx.workspace},${ctx.app},${id},${actor.actor_id}) RETURNING *`;
     await bumpCoreAccess(db, ctx);
     return { resource: serializeCoreResource(created), replayed: false };
   });
+}
+/** Current parent authority is separate from new-resource ownership; root creation
+ * grants no authority on any existing source resource or workspace control plane. */
+export async function requireCoreCreationParent(sql:Db,ctx:CoreAuthorityContext,parent:string|null) {
+  if(parent!==null&&!await corePermission(sql,ctx,'resource.manage',parent))fail('unavailable',404);
+}
+export async function assertCoreResourceCapacity(sql:Db,ctx:CoreAuthorityContext,actorId:string) {
+  const [count]=await sql`SELECT count(*)::int AS total,count(*) FILTER(WHERE owner_actor_id=${actorId})::int AS own
+    FROM nstack_app_resources WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app}`;
+  if(count.total>=CORE_RESOURCE_LIMIT)fail('resource_limit',409);
+  if(count.own>=CORE_RESOURCE_ACTOR_LIMIT&&!await coreManage(sql,ctx))fail('resource_actor_limit',409);
 }
 interface Grant { principal_type: 'actor' | 'group' | 'workspace'; principal_id: string; read: boolean; write: boolean; manage: boolean }
 function grants(input: unknown): { expected_revision: string; grants: Grant[] } {

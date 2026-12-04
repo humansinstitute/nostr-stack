@@ -60,7 +60,7 @@ describe.skipIf(!fixture)('app-neutral resource authority', () => {
   test('exact namespace, current membership and workspace owner are separate from resource permission', async () => {
     expect(await coreManage(sql, ctx('owner', w, 'not_registered'))).toBe(true);
     expect(await coreManage(sql, ctx('member'))).toBe(false);
-    await expect(createCoreResource(ctx('member'), id, { expected_revision: '0' }, sql)).rejects.toMatchObject({ code: 'unavailable' });
+    await expect(createCoreResource(ctx('outsider'), id, { expected_revision: '0' }, sql)).rejects.toMatchObject({ code: 'unavailable' });
     expect((await createCoreResource(ctx(), id, { expected_revision: '0' }, sql)).resource.revision).toBe('1');
     expect((await createCoreResource(ctx(), id, { expected_revision: '0' }, sql)).replayed).toBe(true);
     expect(await permission('owner', 'resource.read')).toBe(true);
@@ -90,7 +90,7 @@ describe.skipIf(!fixture)('app-neutral resource authority', () => {
   });
   test('signed routes bind owner/body and reject foreign principals and unbounded fields', async () => {
     const fresh = randomUUID();
-    expect((await request('member', 'PUT', fresh, { expected_revision: '0' })).status).toBe(404);
+    expect((await request('outsider', 'PUT', fresh, { expected_revision: '0' })).status).toBe(404);
     expect((await request('owner', 'PUT', fresh, { expected_revision: '0', sql: 'DROP TABLE x' })).status).toBe(400);
     expect((await request('owner', 'PUT', fresh, { expected_revision: '0' })).status).toBe(200);
     expect((await request('member', 'GET', fresh)).status).toBe(404);

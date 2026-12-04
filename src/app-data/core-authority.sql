@@ -78,3 +78,20 @@ CREATE TRIGGER nstack_app_core_membership_access AFTER INSERT OR UPDATE OR DELET
 DROP TRIGGER IF EXISTS nstack_app_core_group_access ON flightdeck_pg_group_memberships;
 CREATE TRIGGER nstack_app_core_group_access AFTER INSERT OR UPDATE OR DELETE ON flightdeck_pg_group_memberships
  FOR EACH ROW EXECUTE FUNCTION nstack_app_core_membership_access_changed();
+
+-- Preserve existing rows; serialize new admissions and count all retained resources.
+CREATE OR REPLACE FUNCTION nstack_app_core_resource_admission() RETURNS trigger
+LANGUAGE plpgsql SET search_path=pg_catalog,public AS $admission$
+DECLARE total integer; own integer; BEGIN
+ PERFORM pg_advisory_xact_lock(hashtextextended(NEW.workspace_id::text||':'||NEW.app_npub,5));
+ SELECT count(*),count(*) FILTER(WHERE owner_actor_id=NEW.owner_actor_id) INTO total,own
+  FROM public.nstack_app_resources WHERE workspace_id=NEW.workspace_id AND app_npub=NEW.app_npub;
+ IF total>=1000 THEN RAISE EXCEPTION 'resource_limit'; END IF;
+ IF own>=100 AND NOT EXISTS(SELECT 1 FROM public.flightdeck_pg_workspaces w JOIN public.flightdeck_pg_actors actor ON actor.npub=w.workspace_owner_npub
+  WHERE w.id=NEW.workspace_id AND actor.id=NEW.owner_actor_id) THEN RAISE EXCEPTION 'resource_actor_limit'; END IF;
+ RETURN NEW;
+END
+$admission$;
+DROP TRIGGER IF EXISTS core_resource_admission ON nstack_app_resources;
+CREATE TRIGGER core_resource_admission BEFORE INSERT ON nstack_app_resources FOR EACH ROW EXECUTE FUNCTION nstack_app_core_resource_admission();
+ALTER TABLE nstack_app_resources ENABLE ALWAYS TRIGGER core_resource_admission;

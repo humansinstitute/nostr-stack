@@ -303,14 +303,14 @@ describe.skipIf(!fixture)('app-record-bound private object transport', () => {
     expect((await signed(path(objects(prepared.body.object_id,'same','staging'),'cad'),'PUT',body)).status).toBe(200);
     const publish=publication(prepared.body.object_id,'shared','canonical');
     // Platform service DML login is distinct from restricted app runtime/owner.
-    await sql.unsafe(`DROP ROLE IF EXISTS private_object_coordinator;CREATE ROLE private_object_coordinator LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+    await sql.unsafe(`DROP ROLE IF EXISTS private_object_coordinator;CREATE ROLE private_object_coordinator LOGIN PASSWORD 'private_object_fixture_coordinator' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
       GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA public TO private_object_coordinator;
       GRANT UPDATE ON nstack_app.registrations TO private_object_coordinator;
       GRANT USAGE ON SCHEMA nstack_app TO private_object_coordinator;
       GRANT SELECT ON nstack_app.bindings,nstack_app.manifests,nstack_app.registrations,nstack_app.row_revisions TO private_object_coordinator;
       GRANT EXECUTE ON FUNCTION nstack_app.serialize(uuid,text,text,jsonb),nstack_app.assert_edit_session(uuid,text,text,text,uuid,jsonb),nstack_app.write_row(uuid,text,text,text,jsonb,bigint,uuid,uuid,boolean,jsonb),nstack_app.write_row(uuid,text,text,text,jsonb,bigint,uuid,uuid,boolean) TO private_object_coordinator`);
     for(const s of await sql`SELECT schema_name FROM nstack_app.registrations`)await sql.unsafe(`GRANT USAGE ON SCHEMA "${s.schema_name}" TO private_object_coordinator;GRANT SELECT ON ALL TABLES IN SCHEMA "${s.schema_name}" TO private_object_coordinator`);
-    const url=new URL(database);url.username='private_object_coordinator';url.password='';
+    const url=new URL(database);url.username='private_object_coordinator';url.password='private_object_fixture_coordinator';
     const platform=postgres(url.toString(),{max:2,onnotice:()=>{}});
     try {
       const [identity]=await platform`SELECT rolsuper,rolbypassrls,rolcreaterole,rolcreatedb FROM pg_roles WHERE rolname=current_user`;

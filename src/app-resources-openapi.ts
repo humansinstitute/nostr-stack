@@ -10,7 +10,7 @@ const operation = (summary: string, description: string, body?: object) => ({
 });
 export const appResourcesPaths = {
   [base]: {
-    put: operation('Create an app resource', 'Exact current workspace owner/member only. Requires an approved app registration. Flat app-scoped identity; no domain table, implicit membership access or nested inheritance. Identical create retry preserves its existing revision.', {
+    put: operation('Create an app resource', 'Current registered-app member creates an actor-owned private root with no implicit shared or workspace authority. Aggregate1000 and ordinary-member100 owned-resource limits apply; workspace owner retains aggregate capacity. Closed body forbids owner overrides. Exact retry requires same owner/current membership and any current parent manage; foreign IDs return404. Requires installed app-member-resource-create.v1 enforcement.', {
       type: 'object', additionalProperties: false, required: ['expected_revision'], properties: { expected_revision: { const: '0' } },
     }),
     get: operation('Read an authorized app resource', 'Requires resource read permission, ownership or an explicit actor/group/workspace grant or opted-in inheritance. Returns effective_permissions:{read,write,manage} computed under current authority locks. A grant never confers workspace management. Unreadable resources disclose no metadata.'),

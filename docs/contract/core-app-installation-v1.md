@@ -29,9 +29,9 @@ is atomic, reauthorizes retries, preserves actor identities and forbids removing
 the workspace owner or granting workspace ownership through an app. Changes made
 by other core writers also advance the authority revision.
 
-App resources are identities keyed by exact workspace/app/resource UUID, with owner and revision. They contain no application type or domain workflow. Resource routes support owner creation, authorized read and CAS replacement of up to 256 direct actor/group read/write/manage grants. They enforce current workspace membership and exact app registration. Resource management never grants workspace management. Direct group membership is supported. Existing flat resources remain roots with no inherited permissions. Hierarchy is optional and explicit per edge; archival remains app-owned.
+App resources are identities keyed by exact workspace/app/resource UUID, with owner and revision. They contain no application type or domain workflow. Resource routes support bounded current-member private creation, authorized read and CAS replacement of up to 256 direct actor/group read/write/manage grants. They enforce current workspace membership and exact app registration. Resource management never grants workspace management. Direct group membership is supported. Existing flat resources remain roots with no inherited permissions. Hierarchy is optional and explicit per edge; archival remains app-owned.
 
-App manifests may alias `resource.read` and `resource.write` for container policies. Row authorization, bounded query/sync and record-bound storage share the same resource authority. Authority locks serialize revocation against admitted operations, and membership/grant changes advance the journal access generation. Namespace or resource UUID similarity grants no access. Existing channel-based compatibility authorization remains on its original routes.
+App manifests may alias `resource.read` and `resource.write` for container policies, with mutation-only `resource.manage` as specified below. Row authorization, bounded query/sync and record-bound storage share the same resource authority. Authority locks serialize revocation against admitted operations, and membership/grant changes advance the journal access generation. Namespace or resource UUID similarity grants no access. Existing channel-based compatibility authorization remains on its original routes.
 
 Independent consumers include Ambulando documents/chat and inventory orders with attachments. Acceptance includes foreign workspace/app denial, direct group revocation, CAS/retries and an admitted read that prevents revocation from overtaking its authority check.
 
@@ -162,3 +162,66 @@ These primitives support shared document canvases and inventory team boards.
 They contain no application workflow and do not widen access unless a current
 resource manager signs the explicit change. Resource management never grants
 workspace ownership or membership administration.
+
+## Member resource creation and manager mutation policies
+
+Negotiate `app-member-resource-create.v1` and `app-resource-manage-policy.v1`
+through the member-authenticated workspace capabilities endpoint. Readiness
+checks installed admission enforcement and the exact trusted manager/writer
+functions; updating source alone does not install these semantics. The explicit
+App Data installer installs the matching manager kernel. Missing enforcement
+returns 503 `member_resource_creation_unavailable` or
+`resource_manage_policy_unavailable`; there is no fallback to owner signing.
+
+Any current member of a registered app namespace may use the existing signed
+PUT `resources/{id}` with `{expected_revision:"0"}` to create a private root, or
+coordinator `resource_create` with `parent_resource_id:null` and
+`inherit_permissions:[]`. The authenticated actor always owns the new resource.
+No owner/actor field is accepted. Root creation grants no existing source read,
+shared audience, workspace management, membership or schema-install permission.
+A coordinator child requires current `resource.manage` on its exact parent,
+independent of ownership of the new child. Its explicit inheritance mask and
+all graph depth/cycle checks remain enforced. Parent management never implies
+parent content read. Move authority is unchanged.
+
+The workspace/app aggregate remains 1,000 retained resources. New admissions by
+an ordinary member are additionally limited to 100 resources owned by that actor
+in that workspace/app, including existing resources and all children. The current
+workspace owner retains the original aggregate capacity; the exemption is
+resolved from authoritative owner identity, never a supplied role. Discovery
+reports `resource_count:1000`, `resources_per_member:100` and
+`resources_per_workspace_owner:1000`. Admission errors are 409 `resource_limit`
+or `resource_actor_limit`. Admission locks and a database trigger enforce the
+bounds across concurrent requests; failed multi-operation transactions roll back
+resources, rows, history and receipts together. Existing resources are retained
+when a limit is already reached. No garbage collection or resource deletion is
+introduced here.
+
+Standalone retry requires the same owning actor, current membership and current
+parent management if that resource has since been placed under a parent. A
+foreign-owned ID returns neutral 404. Coordinator exact retry also rechecks the
+original creation parent's current management; changed intent remains 409
+`resource_mutation_reused`. Existing resource/current-row replay semantics,
+access-revision CAS and canonical UUID locking remain unchanged. Existing
+membership removal still requires resource ownership transfer first; this change
+does not add an ownership transfer API.
+
+A manifest may add a verb such as `inventory.manage:"resource.manage"` for
+`update_own`, `update_any`, `delete_own` or `delete_any`. It cannot use this alias
+for read or insert. An authored table can select write for own mutations and
+manage for any mutations, while collaborative tables explicitly retain write
+for any. This is app policy: NStack contains no message/moderation workflow.
+The current exact resource `can_manage` permission is enforced both at the row
+policy layer and in the trusted SQL writer, including its older signature.
+The writer obtains the immutable resource and creator from the actual stored
+row, evaluates current membership, actor/group/workspace grants and opt-in
+manage inheritance, and treats a tombstone payload as deletion even if the
+caller mislabels the operation. Legacy namespace adapters refuse the alias;
+it never maps to channel write. Manager authority does not bypass immutable
+history, signatures, row CAS or required edit sessions.
+
+Existing read/write aliases and additive upgrade rules are unchanged: an
+approved existing table policy cannot be remapped, including from write to
+manage. A secure initial manifest or new table can use the new alias; this is
+not an arbitrary policy-migration mechanism. Independent consumers are authored
+chat rows with moderators and inventory/design records with supervisors.

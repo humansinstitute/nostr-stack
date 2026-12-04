@@ -60,6 +60,8 @@ afterAll(async()=>{await closeAppData();await sql.end();});
 for(const label of apps)test(`${label}: independent registration, staged schema, CRUD, CAS, receipts, evolution and sync`,async()=>{
  expect((await request(label,'registration',{})).status).toBe(200);
  const m=manifest(label);
+ const managerPolicy=structuredClone(m) as any;managerPolicy.verbs[label+'.manage']='resource.manage';managerPolicy.tables.records.policy.update_any=label+'.manage';
+ expect(await request(label,'manifest',{expected_manifest_version:0,manifest:managerPolicy},'owner','PUT')).toMatchObject({status:422,code:'unregistered_verb_alias'});
  expect((await request(label,'manifest',{expected_manifest_version:0,manifest:m},'owner','PUT')).approved).toBe(false);
  expect((await request(label,'tables/records/query',{limit:10})).status).toBe(409);
  expect((await request(label,'manifest/approve',{manifest_version:1},'agent')).status).toBe(404);
