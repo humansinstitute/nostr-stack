@@ -102,15 +102,25 @@ describe('H68 static wiring', () => {
   const slice = (s: string, from: string, to: string) => { const a = s.indexOf(from); const b = s.indexOf(to, a + 1); expect(a, from).toBeGreaterThan(0); expect(b, to).toBeGreaterThan(a); return s.slice(a, b); };
   let baseRun = '';
   try { baseRun = execFileSync('git', ['show', 'HEAD:scripts/encryption-isolation/workflow/run.ts'], { cwd: join(import.meta.dir, '../..'), encoding: 'utf8' }); } catch { baseRun = ''; }
-  test('deterministic F.4 order: margin -> hold set (before release) -> claim -> marker -> pre judge -> REAL restart -> hold gone -> egress -> one reply -> post judge + emissions', () => {
+  test('deterministic F.4 order: margin -> hold set (before release) -> claim -> marker -> pre judge -> REAL restart -> hold gone -> one reply -> post judge + emissions -> egress (H69)', () => {
     const f4 = slice(src, 'const deterministicF4 = async () => {', "if (deterministic) await session.step('F.4', deterministicF4);");
     const order = ['holdMarginCheck(parseInstructionExpiry(', "if (!check.ok) throw new Error(`F.4 precondition", "await apReasonerHold(ref(), 'set');", 'await release();', "'the claim (lease 1) while the reasoner is held'",
       "'the hold-observed marker for the held turn'", 'judgeHoldBeforeRestart({', "if (pre.length) throw", "spawnEncIso(['restart-autopilot', runId])", "const holdAfter = await apReasonerHold(ref(), 'status');",
-      "spawnEncIso(['egress-probe', runId])", "expectOneBotReply(A, asked.t0, 'the resumed bot reply')", 'judgeResumeAfterRestart({', '...judgeEmissions(emissions)', 'if (post.length) throw'];
+      "expectOneBotReply(A, asked.t0, 'the resumed bot reply')", 'judgeResumeAfterRestart({', "gateAfter: Number((await encIsoJson(['model-hold', runId, 'status'])).connections)", '...judgeEmissions(emissions)',
+      "spawnEncIso(['egress-probe', runId])", 'latestEgressProbeProblem(run.evidence, Boolean(run.config.model), startedAfter)', 'if (egress) post.push(', 'if (post.length) throw'];
     let at = -1; for (const n of order) { const i = f4.indexOf(n, at + 1); expect(i, n).toBeGreaterThan(at); at = i; }
     expect(f4.match(/apReasonerHold\(ref\(\), 'set'\)/g)).toHaveLength(1);
     expect(src).not.toMatch(/apReasonerHold\([^)]*'clear'\)/); // the restart is the release; clear is for root's quiesced recovery only
     expect(f4).toContain('windowText(logsAtHold, logsAfter)'); // markers/audits after the restart are judged on the post-restart window only
+  });
+  test('H69: no harness model-gate traffic inside the deterministic F.4 counter window (gateBefore .. gateAfter); one mandatory probe after it', () => {
+    const f4 = slice(src, 'const deterministicF4 = async () => {', "if (deterministic) await session.step('F.4', deterministicF4);");
+    const window = slice(f4, "const gateBefore = Number((await encIsoJson(['model-hold', runId, 'status'])).connections);", "gateAfter: Number((await encIsoJson(['model-hold', runId, 'status'])).connections)");
+    for (const call of ["'egress-probe'", "'model-smoke'", "'model-hold', runId, 'hold'", "'model-hold', runId, 'release'"]) expect(window, call).not.toContain(call);
+    expect(f4.match(/spawnEncIso\(\['egress-probe', runId\]\)/g)).toHaveLength(1);
+    expect(f4.match(/const gateBefore = /g)).toHaveLength(1);
+    expect(f4).toContain('gateBefore, gateAfter: Number('); // the post judge still compares the unchanged pre-ask baseline (exact equality in judgeResumeAfterRestart)
+    expect(f4).not.toMatch(/gateBefore\s*[+-]|gateAfter\s*[+-]|\bgateBefore\s*=(?!\s*Number\(\(await encIsoJson\(\['model-hold', runId, 'status'\]\)\)\.connections\);)/); // no re-baseline or arithmetic
   });
   test('Pi F.4 body is byte-identical to the H67 base; M2.0 deterministic branch requires the exact AP bound literal', () => {
     if (baseRun) expect(slice(src, "else await session.step('F.4', async () => {", "await session.step('F.5'")).toBe(slice(baseRun, "else await session.step('F.4', async () => {", "await session.step('F.5'"));
