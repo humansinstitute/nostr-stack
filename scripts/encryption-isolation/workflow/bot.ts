@@ -11,6 +11,7 @@
 // Invite tokens and secrets never reach argv, logs or evidence: control bodies go over stdin and every
 // output is scrubbed by the caller.
 import { createHash } from 'node:crypto';
+import { verifyEvent } from 'nostr-tools';
 
 // ---------- invite token (wm-e1-invite v1) ----------
 export type InviteToken = {
@@ -151,13 +152,21 @@ type Flat = Record<string, string | number | boolean | null>;
 
 /** Line-anchored records with flat bodies only (any nested object makes the record ineligible). */
 function anchoredRecords(text: string): { tag: string; entry: Flat }[] {
+  return anchoredRecordsWith(text, RECORD_START).map(({ tag, entry }) => ({ tag, entry }));
+}
+
+/** H68: the same line-anchored flat-record parser for a given start pattern (groups: time, [level,] tag, rest). */
+function anchoredRecordsWith(text: string, start: RegExp): { tag: string; level: string; entry: Flat }[] {
   const lines = text.split('\n');
-  const out: { tag: string; entry: Flat }[] = [];
+  const out: { tag: string; level: string; entry: Flat }[] = [];
   for (let i = 0; i < lines.length; i += 1) {
-    const match = RECORD_START.exec(lines[i]!);
+    const match = start.exec(lines[i]!);
     if (!match) continue;
+    const leveled = match.length === 5;
+    const level = leveled ? match[2]! : 'INFO';
+    const tag = leveled ? match[3]! : match[2]!;
     let body: string | null = null;
-    const rest = match[3]!;
+    const rest = leveled ? match[4]! : match[3]!;
     if (rest.trimEnd().endsWith('}')) body = rest.trimEnd().slice(0, -1);
     else {
       const parts = [rest];
@@ -173,12 +182,89 @@ function anchoredRecords(text: string): { tag: string; entry: Flat }[] {
       entry[m[1]!] = raw === 'null' ? null : raw === 'true' ? true : raw === 'false' ? false
         : /^['"]/.test(raw) ? raw.slice(1, -1).replace(/\\(.)/g, '$1') : Number(raw);
     }
-    out.push({ tag: match[2]!, entry });
+    out.push({ tag, level, entry });
   }
   return out;
 }
 
 const sameKeys = (entry: Flat, keys: string[]) => Object.keys(entry).sort().join(',') === keys.join(',');
+
+// ---------- H68: deterministic F.4 reasoner hold (AP workspace-e1-deterministic-runner) ----------
+// AP daily log: `[INFO] [workspace-e1-deterministic] {event:'hold-observed', execution_id, instruction_uuid}` once per held turn, and
+// `[WARN] [workspace-e1-deterministic] {event:'hold-invalid'}` when a malformed hold entry is treated as absent. Exact key sets only.
+const DET_RECORD_START = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z) \[(INFO|WARN)\] \[(workspace-e1-deterministic)\] \{(.*)$/;
+export type HoldMarkers = { observed: { execution_id: string; instruction_uuid: string }[]; invalid: number; malformed: number };
+
+export function parseHoldMarkers(text: string): HoldMarkers {
+  const out: HoldMarkers = { observed: [], invalid: 0, malformed: 0 };
+  for (const { level, entry } of anchoredRecordsWith(text, DET_RECORD_START)) {
+    if (level === 'INFO' && sameKeys(entry, ['event', 'execution_id', 'instruction_uuid']) && entry.event === 'hold-observed'
+      && typeof entry.execution_id === 'string' && typeof entry.instruction_uuid === 'string') out.observed.push({ execution_id: entry.execution_id, instruction_uuid: entry.instruction_uuid });
+    else if (level === 'WARN' && sameKeys(entry, ['event']) && entry.event === 'hold-invalid') out.invalid += 1;
+    else out.malformed += 1;
+  }
+  return out;
+}
+
+/** `id -u` then `stat -c '%F|%u|%a|%s'` (or 'absent') of the hold path, as printed by apReasonerHold status. */
+export type HoldStatus = { present: boolean; type: string | null; uid: number | null; mode: string | null; size: number | null; procUid: number | null };
+export function parseHoldStatus(out: string): HoldStatus {
+  const lines = String(out ?? '').trim().split('\n').map((l) => l.trim());
+  const procUid = /^\d{1,10}$/.test(lines[0] ?? '') ? Number(lines[0]) : null;
+  if (lines.length !== 2 || procUid === null) throw new Error('reasoner hold status: unexpected output');
+  if (lines[1] === 'absent') return { present: false, type: null, uid: null, mode: null, size: null, procUid };
+  const m = /^([a-z ]+)\|(\d{1,10})\|([0-7]{3,4})\|(\d{1,12})$/.exec(lines[1]!);
+  if (!m) throw new Error('reasoner hold status: unexpected stat line');
+  return { present: true, type: m[1]!, uid: Number(m[2]), mode: m[3]!, size: Number(m[4]), procUid };
+}
+/** The AP holds only for a regular, empty, 0600 file owned by its process uid (else ABSENT). */
+export const holdStatusHeld = (s: HoldStatus) => s.present && s.type === 'regular empty file' && s.uid === s.procUid && s.mode === '600' && s.size === 0;
+
+/** I[23] expires_seconds of the stored signed instruction (vendor parseInstructionEvent: kind 9339, nstack-instruction-v2). */
+export function parseInstructionExpiry(iEventJson: string): number {
+  let ev: any = null;
+  try { ev = JSON.parse(iEventJson); } catch { ev = null; }
+  if (!ev || ev.kind !== 9339 || !Array.isArray(ev.tags) || ev.tags.length !== 1 || ev.tags[0]?.[0] !== 'protocol' || ev.tags[0]?.[1] !== 'nstack-instruction-v2') throw new Error('stored instruction is not an nstack-instruction-v2 event');
+  if (!verifyEvent(ev)) throw new Error('stored instruction signature/id does not verify');
+  let arr: unknown;
+  try { arr = JSON.parse(String(ev.content)); } catch { arr = null; }
+  if (!Array.isArray(arr) || arr[0] !== 'nstack-instruction' || arr[1] !== '2' || typeof arr[23] !== 'string' || !/^[1-9]\d{0,11}$/.test(arr[23])) throw new Error('stored instruction has no I[23] expires_seconds');
+  return Number(arr[23]);
+}
+
+type HoldClaimRow = { state: string; execution_id: string; lease_generation: number; instruction_uuid?: string };
+
+/** H68 pure: before the restart the turn is PAUSED at the hold for THIS execution, with no effect yet. */
+export function judgeHoldBeforeRestart(x: { claim: HoldClaimRow | undefined; markers: HoldMarkers; instructionUuid: string; hold: HoldStatus; toolAuditsForE: number; botRevisions: number; gateBefore: number; gateNow: number }): string[] {
+  const p: string[] = [];
+  if (!x.claim || x.claim.state !== 'claimed') p.push(`no live claim for the instruction (${x.claim?.state ?? 'missing'})`);
+  const forE = x.markers.observed.filter((m) => m.execution_id === x.claim?.execution_id && m.instruction_uuid === x.instructionUuid);
+  if (x.markers.observed.length !== 1 || forE.length !== 1) p.push(`expected exactly one hold-observed marker for the claim execution, saw ${x.markers.observed.length} (${forE.length} for it)`);
+  if (x.markers.invalid || x.markers.malformed) p.push(`hold-invalid ${x.markers.invalid} / malformed ${x.markers.malformed} deterministic log record(s)`);
+  if (!holdStatusHeld(x.hold)) p.push('the hold file is not a regular empty 0600 file of the AP uid');
+  if (x.toolAuditsForE !== 0) p.push(`${x.toolAuditsForE} tool audit line(s) for the held execution before the restart`);
+  if (x.botRevisions !== 0) p.push(`${x.botRevisions} bot reply revision(s) before the restart`);
+  if (!Number.isInteger(x.gateBefore) || x.gateNow !== x.gateBefore) p.push(`model gate connections ${x.gateBefore} -> ${x.gateNow} (deterministic: none)`);
+  return p;
+}
+
+/** H68 pure: after the REAL restart the SAME execution resumed once (higher lease), read once, replied once; no new hold. */
+export function judgeResumeAfterRestart(x: { held: HoldClaimRow; done: HoldClaimRow | undefined; markersAfter: HoldMarkers; holdAfter: HoldStatus; toolAuditsAfter: ToolAudit[]; expectedDigest: string; botRevisions: number; gateBefore: number; gateAfter: number }): string[] {
+  const p: string[] = [];
+  if (!x.done || x.done.state !== 'completed') p.push(`claim not completed (${x.done?.state ?? 'missing'})`);
+  if (x.done && x.done.execution_id !== x.held.execution_id) p.push('execution_id changed across the restart');
+  if (x.done && !(x.done.lease_generation > x.held.lease_generation)) p.push('lease generation did not advance across the restart');
+  if (x.markersAfter.observed.length || x.markersAfter.invalid || x.markersAfter.malformed) p.push('deterministic hold records after the restart (the tmpfs hold must be gone)');
+  if (x.holdAfter.present) p.push('the hold file is still present after the restart');
+  const forE = x.toolAuditsAfter.filter((a) => a.execution_id === x.held.execution_id);
+  const reads = forE.filter((a) => a.action === 'thread_read' && a.status === 200 && (a.record_count ?? 0) > 0);
+  if (reads.length !== 1) p.push(`expected exactly one successful thread_read for the execution after the restart, saw ${reads.length}`);
+  else if (reads[0]!.records_digest !== x.expectedDigest) p.push('the resumed thread_read digest is not the recomputed thread digest');
+  if (forE.some((a) => a.action !== 'thread_read')) p.push('unexpected tool action for the execution');
+  if (x.botRevisions !== 1) p.push(`expected exactly one bot reply revision, saw ${x.botRevisions}`);
+  if (!Number.isInteger(x.gateBefore) || x.gateAfter !== x.gateBefore) p.push(`model gate connections ${x.gateBefore} -> ${x.gateAfter} (deterministic: none)`);
+  return p;
+}
 
 export function parseToolAudits(text: string): ToolAudit[] {
   return anchoredRecords(text)

@@ -269,6 +269,12 @@ export type RunConfig = {
   model?: { id: string };
   /** `--e1-executor`: Autopilot runs in restricted E1 executor mode (no native agent sessions). Requires a model. */
   e1Executor?: boolean;
+  /**
+   * H67: the executor's reasoning step. Absent = real Pi + pinned model (unchanged). 'deterministic-thread-fact-v1' = the AP option-A
+   * deterministic runner (real capability, gateway, Tower read/decrypt, audit, broker; no model). Recorded only by
+   * `replace-autopilot activate --reasoner` after a valid start.
+   */
+  e1Reasoner?: 'deterministic-thread-fact-v1';
   createdAt: string;
   names: ReturnType<typeof runNames>;
   ports: Record<PortRole, number>;
@@ -540,11 +546,82 @@ export function assessModelSmoke(result: { plain: ModelSmokeCall; tool: ModelSmo
  * at /usr/local/bin/pi and `node` on PATH, and the model endpoint comes from the model env. Override
  * paths (WINGMAN_E1_PI_CLI / WINGMAN_E1_NODE) are deliberately not set by the harness.
  */
-export function e1ExecutorEnv(config: Pick<RunConfig, 'topology' | 'model' | 'e1Executor'>): string[] {
-  if (!config.e1Executor) return [];
+export function e1ExecutorEnv(config: Pick<RunConfig, 'topology' | 'model' | 'e1Executor' | 'e1Reasoner'>): string[] {
+  if (!config.e1Executor) {
+    if (config.e1Reasoner !== undefined) throw new Error('an E1 reasoner requires the restricted E1 executor');
+    return [];
+  }
   if (config.topology !== 'egress-v1' || !config.model) throw new Error('--e1-executor requires an egress-v1 run with --with-model');
+  // H67: the deterministic reasoner is mode-exclusive with the Pi tool policy (the AP refuses the combination).
+  if (e1ReasonerOf(config) === E1_DETERMINISTIC_REASONER) return ['-e', 'WINGMAN_E1_RESTRICTED_EXECUTOR_HOST=1', '-e', `${E1_REASONER_ENV}=${E1_DETERMINISTIC_REASONER}`];
   // H64: the isolated executor requires a tool call on the first model request of each turn (temperature 0); see AP restricted-pi-runtime.
   return ['-e', 'WINGMAN_E1_RESTRICTED_EXECUTOR_HOST=1', '-e', `ENC_ISO_PI_TOOL_POLICY=${E1_PI_TOOL_POLICY}`];
+}
+
+// ---------- H67: executor reasoning mode ----------
+export const E1_REASONER_ENV = 'ENC_ISO_E1_REASONER';
+export const E1_DETERMINISTIC_REASONER = 'deterministic-thread-fact-v1';
+export type E1ReasonerMode = 'pi' | typeof E1_DETERMINISTIC_REASONER;
+/** Honest labelling: what a deterministic-mode milestone-2 run does NOT qualify. */
+export const DETERMINISTIC_NOT_QUALIFIED = ['LLM tool choice and reasoning', 'Pi/ACP turn evidence', 'required-output (tool_choice required) gate', 'local inference / TEE', 'Codex'] as const;
+/**
+ * Steps that cannot be exercised in deterministic mode. H68: EMPTY. F.4 runs in both modes; deterministic F.4 stalls the claim with the AP
+ * reasoner hold instead of the model, so any non-pass in deterministic mode exits 7 again.
+ */
+export const DETERMINISTIC_NOT_APPLICABLE: Readonly<Record<string, string>> = Object.freeze({});
+
+// ---------- H68: deterministic F.4 restart proof (AP reasoner hold; design enc12-f4d rev7) ----------
+/** The AP's constant hold path on the private executor tmpfs (AP workspace-e1-deterministic-runner: executorRoot/deterministic-hold). */
+export const E1_DET_HOLD_PATH = '/app/data/workspace-e1-executor/deterministic-hold';
+/** Must equal the AP constant DETERMINISTIC_HOLD_BOUND_MS (pinned by test + readiness); the AP refuses terminally on it. */
+export const E1_DET_HOLD_BOUND_MS = 600_000;
+/**
+ * Restart budget after the hold is observed (root test-budget correction): with the web's 15 min instruction TTL (web content.js
+ * INSTRUCTION_TTL_SECONDS = 900), bound 600 000 + margin 120 000 => the signed I must have > 720 000 ms (12 min) left before the hold.
+ */
+export const E1_DET_RESTART_MARGIN_MS = 120_000;
+/** The exact AP source literal the readiness check requires at the gated AP revision. */
+export const E1_DET_HOLD_BOUND_LITERAL = 'DETERMINISTIC_HOLD_BOUND_MS = 600_000';
+
+/** H68 MUST-FIX 2: the admitted instruction must outlive the hold bound plus the restart margin (else F.4 fails before any hold). */
+export function holdMarginCheck(expiresSeconds: number, nowSeconds: number): { ok: boolean; expiresInMs: number; reason: string } {
+  const expiresInMs = (expiresSeconds - nowSeconds) * 1000;
+  if (!Number.isInteger(expiresSeconds) || !Number.isInteger(nowSeconds)) return { ok: false, expiresInMs: NaN, reason: 'instruction expiry or Tower clock unavailable' };
+  const need = E1_DET_HOLD_BOUND_MS + E1_DET_RESTART_MARGIN_MS;
+  return expiresInMs > need ? { ok: true, expiresInMs, reason: '' } : { ok: false, expiresInMs, reason: `instruction expires in ${expiresInMs} ms, need > ${need} ms (hold bound + restart margin)` };
+}
+
+/** The recorded mode; any value other than the one deterministic reasoner is refused. */
+export function e1ReasonerOf(config: Pick<RunConfig, 'e1Reasoner'>): E1ReasonerMode {
+  const value = (config as { e1Reasoner?: unknown }).e1Reasoner;
+  if (value === undefined) return 'pi';
+  if (value !== E1_DETERMINISTIC_REASONER) throw new Error(`unknown recorded E1 reasoner ${JSON.stringify(value)}`);
+  return E1_DETERMINISTIC_REASONER;
+}
+
+/** H67 M2.0: the running AP env must match the recorded mode exactly (deterministic: one exact reasoner entry and no Pi tool policy; Pi: no reasoner entry). */
+export function reasonerEnvProblem(env: readonly string[], mode: E1ReasonerMode): string | null {
+  const reasoner = env.filter((entry) => entry.startsWith(`${E1_REASONER_ENV}=`));
+  if (mode === 'pi') return reasoner.length ? `${E1_REASONER_ENV} is set but the run is in Pi mode` : null;
+  if (reasoner.length !== 1) return `${E1_REASONER_ENV} must be set exactly once (found ${reasoner.length})`;
+  if (reasoner[0] !== `${E1_REASONER_ENV}=${E1_DETERMINISTIC_REASONER}`) return `${E1_REASONER_ENV} has an unexpected value`;
+  if (env.some((entry) => entry.startsWith('ENC_ISO_PI_TOOL_POLICY='))) return 'ENC_ISO_PI_TOOL_POLICY is set in deterministic mode (mode-exclusive)';
+  return null;
+}
+
+/**
+ * H67 activation contract (inside `replace-autopilot activate`, root-quiesced): `--reasoner pi|deterministic-thread-fact-v1` sets the mode of the
+ * replacement container; absent keeps the recorded mode. `--recover` always restores the recorded image WITH the recorded mode (no --reasoner),
+ * so a failed activation rolls back exactly; a successful switch is rolled back by activating the backed-up image with the previous mode.
+ */
+export function nextE1Reasoner(input: { recorded: RunConfig['e1Reasoner']; flag: string | undefined; recover: boolean; e1Executor: boolean }): RunConfig['e1Reasoner'] {
+  e1ReasonerOf({ e1Reasoner: input.recorded });
+  if (input.flag === undefined) return input.recorded;
+  if (input.recover) throw new Error('--recover restores the recorded image with the recorded reasoner; --reasoner is refused with --recover');
+  if (input.flag === 'pi') return undefined;
+  if (input.flag !== E1_DETERMINISTIC_REASONER) throw new Error(`--reasoner must be pi or ${E1_DETERMINISTIC_REASONER}`);
+  if (!input.e1Executor) throw new Error('--reasoner deterministic requires a restricted E1 executor run');
+  return E1_DETERMINISTIC_REASONER;
 }
 
 /** H64: the isolated executor tool policy every e1Executor AP must run with (see AP restricted-pi-launcher.ts). */
@@ -627,7 +704,7 @@ export function e1ExecutorLaunchArgs(config: Pick<RunConfig, 'e1Executor'>, runt
  * `replace-autopilot activate` so a replacement runs with the identical boundary, mounts, env, executor tmpfs and limits.
  */
 export function autopilotContainerArgs(input: {
-  config: Pick<RunConfig, 'urls' | 'ports' | 'model' | 'topology' | 'e1Executor'> & { names: Pick<RunConfig['names'], 'internalNetwork' | 'autopilotData'> };
+  config: Pick<RunConfig, 'urls' | 'ports' | 'model' | 'topology' | 'e1Executor' | 'e1Reasoner'> & { names: Pick<RunConfig['names'], 'internalNetwork' | 'autopilotData'> };
   modelKeyPath: string;
   runtimeUser: { uid: number; gid: number } | null;
   image: string;
@@ -679,7 +756,50 @@ export function autopilotBaseTag(runImageTag: string, imageId: string): string {
 }
 
 /** Overlay recipe: the exact current run image (via its owned local base tag) plus the reviewed runtime files (root-owned like the original COPY src) and labels. */
-export function autopilotOverlayDockerfile(input: { baseImageId: string; baseTag: string; files: readonly string[]; revision: string; runId: string }): string {
+/**
+ * H66: numeric owner/mode an overlay file must have in the candidate. A modified file keeps the VERIFIED attributes of the same path in the
+ * exact run image (e.g. the restricted Pi launcher, chmod 755 by the base Dockerfile; git archive bytes are written 0644); an added file gets
+ * the original build's root:root 0644. Applied with COPY --chown/--chmod (no RUN, no network) and re-checked exactly after the build.
+ */
+export type OverlayFileAttrs = { uid: number; gid: number; mode: string };
+export const OVERLAY_ADDED_ATTRS: OverlayFileAttrs = Object.freeze({ uid: 0, gid: 0, mode: '644' });
+/** `stat -c` format probed in the base image and the candidate: file type | numeric uid | numeric gid | octal mode. */
+export const OVERLAY_STAT_FORMAT = '%F|%u|%g|%a';
+
+function assertOverlayAttrs(a: OverlayFileAttrs, file: string): OverlayFileAttrs {
+  const ok = a && Number.isInteger(a.uid) && Number.isInteger(a.gid) && a.uid >= 0 && a.gid >= 0 && a.uid <= 65535 && a.gid <= 65535
+    && typeof a.mode === 'string' && /^[0-7]{3}$/.test(a.mode) && (parseInt(a.mode, 8) & 0o022) === 0;
+  if (!ok) throw new Error(`overlay file ${file}: unsafe or malformed owner/mode ${JSON.stringify(a)}`);
+  return a;
+}
+
+/** H66: the base image's attributes of one path; refuses a non-regular file (symlink, directory, ...), special bits, group/world-writable or malformed output. */
+export function parseOverlayFileAttrs(out: string, file: string): OverlayFileAttrs {
+  const m = /^regular file\|(\d{1,5})\|(\d{1,5})\|([0-7]{3,4})$/.exec(String(out ?? '').trim());
+  if (!m) throw new Error(`base file ${file} is not a regular file with numeric owner and mode (refusing the overlay)`);
+  const mode = parseInt(m[3]!, 8);
+  if (mode & 0o7000) throw new Error(`base file ${file} has setuid/setgid/sticky bits (refusing the overlay)`);
+  return assertOverlayAttrs({ uid: Number(m[1]), gid: Number(m[2]), mode: mode.toString(8).padStart(3, '0') }, file);
+}
+
+/** H66: attributes for every overlay file: modified = the verified base attributes of that path, added = root:root 0644; coverage must be exact. */
+export function overlayFileAttrs(files: readonly string[], added: ReadonlySet<string>, base: Readonly<Record<string, OverlayFileAttrs>>): Record<string, OverlayFileAttrs> {
+  const out: Record<string, OverlayFileAttrs> = {};
+  for (const file of files) {
+    if (added.has(file)) {
+      if (Object.hasOwn(base, file)) throw new Error(`overlay file ${file} is added by the revision but exists in the base image`);
+      out[file] = { ...OVERLAY_ADDED_ATTRS };
+    } else {
+      if (!Object.hasOwn(base, file)) throw new Error(`overlay file ${file} is modified but its base owner/mode was not probed`);
+      out[file] = { ...assertOverlayAttrs(base[file]!, file) };
+    }
+  }
+  const extra = Object.keys(base).filter((file) => !files.includes(file));
+  if (extra.length) throw new Error(`base owner/mode probed for paths outside the overlay: ${extra.join(', ')}`);
+  return out;
+}
+
+export function autopilotOverlayDockerfile(input: { baseImageId: string; baseTag: string; files: readonly string[]; revision: string; runId: string; attrs: Readonly<Record<string, OverlayFileAttrs>> }): string {
   if (!/^sha256:[0-9a-f]{64}$/.test(input.baseImageId)) throw new Error('overlay base must be an exact image id (sha256:...)');
   if (!/^[0-9a-f]{40}$/.test(input.revision)) throw new Error('overlay revision must be a full 40-hex commit');
   const runId = validateRunId(input.runId);
@@ -687,11 +807,15 @@ export function autopilotOverlayDockerfile(input: { baseImageId: string; baseTag
   if (!input.files.length) throw new Error('overlay needs at least one runtime file');
   for (const file of input.files) {
     if (!file.startsWith('src/') || !OVERLAY_SAFE_PATH.test(file) || file.split('/').some((part) => part === '.' || part === '..')) throw new Error(`unsafe overlay path ${file}`);
+    if (!Object.hasOwn(input.attrs ?? {}, file)) throw new Error(`overlay file ${file} has no owner/mode`);
+    assertOverlayAttrs(input.attrs[file]!, file);
   }
+  const extra = Object.keys(input.attrs ?? {}).filter((file) => !input.files.includes(file));
+  if (extra.length) throw new Error(`owner/mode given for paths outside the overlay: ${extra.join(', ')}`);
   return [
     `# replace-autopilot overlay: runtime files of ${input.revision} on the exact run image ${input.baseImageId} (no RUN, no network).`,
     `FROM ${input.baseTag}`,
-    ...input.files.map((file) => `COPY ${file} /app/${file}`),
+    ...input.files.map((file) => { const a = input.attrs[file]!; return `COPY --chown=${a.uid}:${a.gid} --chmod=${a.mode} ${file} /app/${file}`; }),
     `LABEL org.opencontainers.image.revision=${input.revision} ${RUN_LABEL}=${runId}`,
     '',
   ].join('\n');

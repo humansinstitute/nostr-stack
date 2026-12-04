@@ -17,7 +17,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileS
 import { nip19 } from 'nostr-tools';
 import { createHash, randomBytes } from 'node:crypto';
 import { join, resolve } from 'node:path';
-import { canonicalWebRoot, diffLiveSnapshots, isOwnedProcess, newIdentity, validateRunId, type Identity, type LiveSnapshot, type RunConfig, type RunResources, type RunSecrets, toolPolicyEnvProblem } from '../lib';
+import { canonicalWebRoot, diffLiveSnapshots, isOwnedProcess, newIdentity, validateRunId, type Identity, type LiveSnapshot, type RunConfig, type RunResources, type RunSecrets, toolPolicyEnvProblem, e1ReasonerOf, reasonerEnvProblem, E1_DETERMINISTIC_REASONER, DETERMINISTIC_NOT_QUALIFIED, DETERMINISTIC_NOT_APPLICABLE, holdMarginCheck, E1_DET_HOLD_BOUND_MS, E1_DET_RESTART_MARGIN_MS, E1_DET_HOLD_BOUND_LITERAL } from '../lib';
 import { CanaryScanner, canaryRef, generateCanaries, CANARY_IDS, type Canaries } from './canaries';
 import { STEPS, UI, blockedSteps, checkSelectors, forcedRollProblems, postRevocationDenials, postRevocationLeaks, protectedIds, streamsUsed, classifySockets, redactSocketUrl, unclassifiedAfterRevocation, type StepStatus, type UiKey } from './contract';
 import { fingerprintDrift, guardRun, latestEgressProbeProblem, loadedSourceProblem, milestoneGateProblems, newestSourceMtime, observeFingerprint, parseGateManifest, type Component, type Fingerprint, type GateManifest, type Milestone } from './gates';
@@ -25,9 +25,9 @@ import { SIGNER_KIND, dumpProfileLocal, keyMaterialFindings, openProfile, pageSu
 import { ownedContainerId, scanServerSide } from './server-scan';
 import { $, CURRENT_KEY_NOTICE, STATUS_TEXT, Session, openRecoveryBackup, openInboxConversation, returnAfterReload, returnToPendingChange, expectRetainedThreadComposer, sendAgainRetainedComposer, readOpenedThread, exactMessageRow, openConversationByIdentity, expectRecordRendered, type ThreadIdentity, expandCollapsedTaskLanes, visibleProblems, completeWriteContextIfShown, completeNewDocContextIfNeeded, goDocs, goTasks, expectDocBody, expectTaskBody, createEncryptedWorkspace, rotateKey, sendThreadMention, sendThreadReply, startThread, assertNoLocalPlaintext, backToWorkspace, editDocumentBody, editTaskDescription, expectRendered, expectDocRendered, expectOriginalMessage, openRecentConversation, visibleVerifiedRecord, expectStatus, invite, login, revealInviteLanding, trustInviteForConnect, openExactWorkspace, expectNewThreadComposerLocked, checkAccessAfterGrant, confirmPendingAccess, clickSyncControl, removeMember, openPanel, sendMessage, syncAndAwaitState, verifiedRecord, visible, waitUntil, logout, passAccessGate, finishManualSync, openReturningMemberWorkspace } from './ui';
 import { bootstrapIdentities, checkDurableIdentities, runSqlInRunPostgres } from './identities';
-import { towerQuery, apControl, apGet, apHasExecutable, apDailyLogs, apInspect, apSnapshot, emissionCounts, latestInstruction, threadDigestFromTower, windowAudits, threadOfRoot, botReplyRevisions, authorMessageRevisions, authorInstructions } from './ap';
+import { towerQuery, apControl, apReasonerHold, apGet, apHasExecutable, apDailyLogs, apInspect, apSnapshot, emissionCounts, latestInstruction, threadDigestFromTower, windowAudits, threadOfRoot, botReplyRevisions, authorMessageRevisions, authorInstructions } from './ap';
 import { askAgainClaimProblems, askAgainProblems, newApRows, nothingRanProblems, reconcileEvidenceProblems, withheldContentProblems, withheldNoticeProblems } from './f6a';
-import { BOT_QUESTION, BOT_QUESTION_MODE, CONTROL_PATHS, noBotReplyProblem, oneBotReplyProblem, type BotReplyRevision, heldSince, acceptInviteBody, activeSubscriptionProblems, nstackConnectBody, judgeEmissions, judgeThreadReadBinding, lockBody, parseInviteToken, restoreBody, tokenFromInviteLink, tokenMismatches } from './bot';
+import { BOT_QUESTION, parseHoldMarkers, parseInstructionExpiry, windowText, judgeHoldBeforeRestart, judgeResumeAfterRestart, BOT_QUESTION_MODE, CONTROL_PATHS, noBotReplyProblem, oneBotReplyProblem, type BotReplyRevision, heldSince, acceptInviteBody, activeSubscriptionProblems, nstackConnectBody, judgeEmissions, judgeThreadReadBinding, lockBody, parseInviteToken, restoreBody, tokenFromInviteLink, tokenMismatches } from './bot';
 import { answerCarriesFact, assertQuestionExcludesFact } from './canaries';
 import { judgeNotifications, notificationOracleRaw } from './notification-oracle';
 import { addMemberToReservedGroup, effectiveWriterPermissions, onlyChannelId, reservedGroupId, writerProblems, type ReservedWriterGroup, type WriterPermission } from './writers';
@@ -655,6 +655,10 @@ async function milestone2(runId: string, flags: Map<string, string>) {
   let rootId = '';
   let rootThread: { channelId: string; threadId: string } | null = null;
   const evidenceRows: Record<string, unknown> = {};
+  // H67: the recorded executor reasoning mode (absent = Pi + pinned model, unchanged).
+  const reasoner = e1ReasonerOf(run.config);
+  const deterministic = reasoner === E1_DETERMINISTIC_REASONER;
+  let modelConnectionsAtStart: number | null = null;
   await spawnEncIso(['snapshot', runId, 'workflow2-pre']);
 
   /** One bot question under the given control; returns the instruction plus before/after evidence. */
@@ -714,6 +718,26 @@ async function milestone2(runId: string, flags: Map<string, string>) {
       const env = new Set(inspect.env);
       const findings: string[] = [];
       if (!env.has('WINGMAN_E1_RESTRICTED_EXECUTOR_HOST=1')) findings.push('restricted executor flag not set');
+      const reasonerProblem = reasonerEnvProblem(inspect.env, reasoner);
+      if (reasonerProblem) findings.push(reasonerProblem);
+      if (deterministic) {
+        // H67 deterministic branch: exact reasoner env (checked above), restricted host, private tmpfs, no swap; the AP image is the recorded,
+        // gate-pinned run image (readiness). No Pi tool policy, model env or model-smoke prerequisite: the runner makes no model call.
+        const tmpfs = inspect.tmpfs['/app/data/workspace-e1-executor'] ?? '';
+        for (const option of ['noexec', 'nosuid', 'nodev', 'mode=0700']) if (!tmpfs.includes(option)) findings.push(`executor tmpfs lacks ${option}`);
+        if (!(inspect.memory > 0 && inspect.memory === inspect.memorySwap)) findings.push('swap not disabled (memory != memory-swap)');
+        // H68 (design rev7): the gated AP source must enforce exactly the harness hold bound (the H52 per-file hashes bind image <-> source).
+        const boundInSource = Bun.spawnSync(['git', '-C', run.config.sources.autopilot, 'grep', '-F', '-q', E1_DET_HOLD_BOUND_LITERAL, run.config.sources.autopilotRevision, '--', 'src/agent-chat/workspace-e1-deterministic-runner.ts']).exitCode === 0;
+        if (!boundInSource) findings.push(`gated AP source lacks ${E1_DET_HOLD_BOUND_LITERAL} (deterministic hold bound must match the harness)`);
+        modelConnectionsAtStart = Number((await encIsoJson(['model-hold', runId, 'status'])).connections);
+        if (!Number.isInteger(modelConnectionsAtStart)) findings.push('model gate connection count unavailable (needed for the no-model counter-proof)');
+        evidenceRows.executor = { executor_mode: `${E1_DETERMINISTIC_REASONER} (no model)`, notQualified: [...DETERMINISTIC_NOT_QUALIFIED], notApplicable: { ...DETERMINISTIC_NOT_APPLICABLE }, modelConnectionsAtStart };
+        const agents = await apGet(ref(), '/api/agent-chat/agents');
+        writeFileSync(join(evidence, 'm2-0-agents.json'), JSON.stringify(agents, null, 2) + '\n');
+        if (findings.length) throw new Error(findings.join('; '));
+        return `AP ${inspect.image.slice(0, 19)} started ${inspect.startedAt}; restricted executor, ${E1_DETERMINISTIC_REASONER} (no model), private tmpfs, no swap`;
+      }
+      evidenceRows.executor = { executor_mode: 'pi + pinned local model' };
       const policyProblem = toolPolicyEnvProblem(inspect.env);
       if (policyProblem) findings.push(policyProblem);
       for (const key of ['ENC_ISO_MODEL_BASE_URL', 'ENC_ISO_MODEL_ID', 'ENC_ISO_MODEL_KEY_FILE']) if (![...env].some((e) => e.startsWith(`${key}=`))) findings.push(`${key} missing`);
@@ -794,6 +818,7 @@ async function milestone2(runId: string, flags: Map<string, string>) {
       await sendThreadReply(A, `Remember this code word: ${canaries.botFact}`);
       await expectRendered(A, canaries.botFact, A.npub);
       threadReady = true;
+      const gateBefore = deterministic ? Number((await encIsoJson(['model-hold', runId, 'status'])).connections) : null;
       const asked = await askBot(A, 'M2.2');
       if (asked.expected.count < 2) throw new Error('thread T must hold the fact reply and the question');
       await release();
@@ -815,6 +840,12 @@ async function milestone2(runId: string, flags: Map<string, string>) {
         ...window.actions.filter((action) => action !== 'thread_read').map((action) => `unexpected tool action ${action}`),
         ...(answerCarriesFact(replyText, canaries.botFact) ? [] : ['bot reply does not carry the private fact']),
       ];
+      if (deterministic) {
+        // H67 counter-proof: the model server stays present, but every AP->model connection passes the hold gate; none may occur in this turn.
+        const gateAfter = Number((await encIsoJson(['model-hold', runId, 'status'])).connections);
+        if (!Number.isInteger(gateBefore) || gateAfter !== gateBefore) findings.push(`model gate connections ${gateBefore} -> ${gateAfter} during the deterministic turn (expected none)`);
+        evidenceRows.m22model = { gateBefore, gateAfter };
+      }
       evidenceRows.m22 = { questionMode: BOT_QUESTION_MODE, notifications: notifications.summary, instruction: asked.instruction.instruction_uuid, executionId: binding.executionId, sessionId: binding.sessionId, threadReads: binding.threadReads, expectedCount: asked.expected.count, emissions: { ...emissions, botRevisions: emissions.botRevisions.length }, actions: window.actions };
       if (findings.length) throw new Error(findings.join('; '));
       return `${BOT_QUESTION_MODE}: execution ${binding.executionId}; ${binding.threadReads} thread_read; digest over ${asked.expected.count} signed M ids matched`;
@@ -826,7 +857,8 @@ async function milestone2(runId: string, flags: Map<string, string>) {
       const after = (await apInspect(ref())).startedAt;
       if (!(Date.parse(after) > Date.parse(before))) throw new Error('AP StartedAt did not advance on restart');
       await spawnEncIso(['egress-probe', runId]);
-      const problem = latestEgressProbeProblem(run.evidence, true, after);
+      // H67: model-namespace items are required whenever the run has a model server (always for Pi; kept-present in deterministic mode).
+      const problem = latestEgressProbeProblem(run.evidence, Boolean(run.config.model), after);
       if (problem) throw new Error(`egress after restart: ${problem}`);
       return `restart ${before} -> ${after}; fresh egress probe passed`;
     });
@@ -937,7 +969,62 @@ async function milestone2(runId: string, flags: Map<string, string>) {
       return `re-sealed at generation ${generationAfter}/epoch ${epochAfter} with 0 instructions; withheld notice; Ask again -> instruction ${instruction.instruction_uuid} (deferred initial) -> one reply, claim completed`;
     });
 
-    await session.step('F.4', async () => {
+    // H68: deterministic F.4 = REAL AP restart mid-claim with the AP reasoner hold (after the real claim, before capability/read); the restart is
+    // the release (tmpfs cleared). Design enc12-f4d rev7 (driver + c872 AP part + 7e8). The Pi F.4 body below is unchanged.
+    const deterministicF4 = async () => {
+      if (!threadReady) throw new Error('thread not prepared');
+      const gateBefore = Number((await encIsoJson(['model-hold', runId, 'status'])).connections);
+      let margin: { expiresInMs: number; holdBoundMs: number; restartMarginMs: number } | null = null;
+      const asked = await askBot(A, 'F.4', { beforeRelease: async (instruction) => {
+        // MUST-FIX 2: the admitted instruction (signed I[23] expires_seconds) must outlive the hold bound + restart margin; checked BEFORE the hold.
+        const row = (await towerQuery(ref(), `SELECT i_event::text FROM flightdeck_pg_e1_instructions WHERE workspace_id = :'ws'::uuid AND instruction_uuid = :'iu'::uuid`, { ws: workspaceId, iu: instruction.instruction_uuid }))[0];
+        const check = holdMarginCheck(parseInstructionExpiry(row?.[0] ?? ''), Math.floor(Date.parse(await towerClock(ref())) / 1000));
+        margin = { expiresInMs: check.expiresInMs, holdBoundMs: E1_DET_HOLD_BOUND_MS, restartMarginMs: E1_DET_RESTART_MARGIN_MS };
+        if (!check.ok) throw new Error(`F.4 precondition: ${check.reason}`);
+        await apReasonerHold(ref(), 'set');
+      } });
+      await release();
+      let claim: { state: string; execution_id: string; lease_generation: number } | undefined;
+      await waitUntil(async () => {
+        claim = (await apSnapshot(ref(), workspaceId)).claims.find((c) => c.instruction_uuid === asked.instruction.instruction_uuid && c.state === 'claimed');
+        return Boolean(claim);
+      }, 180_000, 'the claim (lease 1) while the reasoner is held');
+      await waitUntil(async () => parseHoldMarkers(windowText(asked.logsBefore, await apDailyLogs(ref()))).observed.length > 0, 120_000, 'the hold-observed marker for the held turn');
+      const logsAtHold = await apDailyLogs(ref());
+      const pre = judgeHoldBeforeRestart({
+        claim, markers: parseHoldMarkers(windowText(asked.logsBefore, logsAtHold)), instructionUuid: asked.instruction.instruction_uuid,
+        hold: await apReasonerHold(ref(), 'status'),
+        toolAuditsForE: windowAudits(asked.logsBefore, logsAtHold).tool.filter((a) => a.execution_id === claim?.execution_id).length,
+        botRevisions: (await botReplies(asked.t0)).length, gateBefore, gateNow: Number((await encIsoJson(['model-hold', runId, 'status'])).connections),
+      });
+      if (pre.length) throw new Error(`before the restart: ${pre.join('; ')}`);
+      const startedBefore = (await apInspect(ref())).startedAt;
+      await spawnEncIso(['restart-autopilot', runId]);
+      const startedAfter = (await apInspect(ref())).startedAt;
+      if (!(Date.parse(startedAfter) > Date.parse(startedBefore))) throw new Error('AP StartedAt did not advance on restart');
+      const holdAfter = await apReasonerHold(ref(), 'status');
+      await spawnEncIso(['egress-probe', runId]);
+      const egress = latestEgressProbeProblem(run.evidence, Boolean(run.config.model), startedAfter);
+      if (egress) throw new Error(`egress after restart: ${egress}`);
+      await expectOneBotReply(A, asked.t0, 'the resumed bot reply');
+      const logsAfter = await apDailyLogs(ref());
+      const done = (await apSnapshot(ref(), workspaceId)).claims.find((c) => c.instruction_uuid === asked.instruction.instruction_uuid);
+      const emissions = await emissionCounts(ref(), { ws: workspaceId, bot_hex: botHex, bot_npub: bot, harness_hex: aHex, t0: asked.t0 });
+      const post = [
+        ...judgeResumeAfterRestart({
+          held: claim!, done, markersAfter: parseHoldMarkers(windowText(logsAtHold, logsAfter)), holdAfter, toolAuditsAfter: windowAudits(logsAtHold, logsAfter).tool,
+          expectedDigest: asked.expected.digest, botRevisions: (await botReplies(asked.t0)).length,
+          gateBefore, gateAfter: Number((await encIsoJson(['model-hold', runId, 'status'])).connections),
+        }),
+        ...judgeEmissions(emissions),
+      ];
+      evidenceRows.f4 = { mode: `${E1_DETERMINISTIC_REASONER} (no model)`, stall: 'AP reasoner hold (pre-capability/read)', margin, executionId: claim!.execution_id,
+        lease: [claim!.lease_generation, done?.lease_generation ?? null], holdObservedBeforeRestart: 1, effectsBeforeRestart: 0, startedBefore, startedAfter };
+      if (post.length) throw new Error(`after the restart: ${post.join('; ')}`);
+      return `deterministic: execution ${claim!.execution_id} lease ${claim!.lease_generation} -> ${done!.lease_generation}; held before restart with no effect; one read, one reply after; fresh egress`;
+    };
+    if (deterministic) await session.step('F.4', deterministicF4);
+    else await session.step('F.4', async () => {
       if (!threadReady) throw new Error('thread not prepared');
       const asked = await askBot(A, 'F.4', { beforeRelease: async () => { await encIsoJson(['model-hold', runId, 'hold']); } });
       await release();
@@ -1030,7 +1117,9 @@ async function milestone2(runId: string, flags: Map<string, string>) {
     };
     writeFileSync(join(evidence, 'results.json'), JSON.stringify(summary, null, 2) + '\n');
     console.log(`[workflow] evidence: ${evidence}`);
-    if (summary.steps.some((row) => row.status !== 'pass')) process.exitCode = 7;
+    // H67: in deterministic mode only the explicitly listed model-dependent steps may be 'untested' (never passed); anything else non-pass fails.
+    const allowedUntested = (row: { id: string; status: string }) => deterministic && row.status === 'untested' && Object.hasOwn(DETERMINISTIC_NOT_APPLICABLE, row.id);
+    if (summary.steps.some((row) => row.status !== 'pass' && !allowedUntested(row))) process.exitCode = 7;
   }
 }
 
