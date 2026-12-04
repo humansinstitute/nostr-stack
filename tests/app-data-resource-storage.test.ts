@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import postgres from 'postgres';
+import { readFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { finalizeEvent, getPublicKey, nip19 } from 'nostr-tools';
 import { config } from '../src/config';
@@ -153,4 +154,19 @@ describe.skipIf(!fixture)('app-record-bound private object transport', () => {
     expect((await json('resources/' + resourceId + '/grants', 'POST', { expected_revision: String(BigInt(before) + 1n), grants: [] })).status).toBe(200);
     expect((await signed(path(objects(objectId)), 'GET', undefined, 'member')).status).toBe(404);
   });
+  test('exact signed PNG and arbitrary CAD bytes survive prepare/upload/readback; changed binary bytes fail auth',async()=>{
+    const png=new Uint8Array(readFileSync(new URL('./fixtures/note-to-self/sanitized.png',import.meta.url)));
+    const cad=Uint8Array.from({length:256},(_,i)=>i);
+    for(const [body,file_name,content_type] of [[png,'diagram.png','image/png'],[cad,'design.bin','application/octet-stream']] as const){
+      const prepared=await json(objects(),'POST',{client_mutation_id:randomUUID(),sha256_hex:checksum(body),size_bytes:body.length,file_name,content_type});
+      expect(prepared.status).toBe(200);
+      const target=path(objects(prepared.body.object_id));
+      const changed=body.slice();changed[changed.length-1]^=1;
+      expect((await signed(target,'PUT',changed,'owner',body)).status).toBe(401);
+      expect((await signed(target,'PUT',body)).status).toBe(200);
+      const read=await signed(target,'GET');expect(read.status).toBe(200);
+      expect(new Uint8Array(await read.arrayBuffer())).toEqual(body);
+    }
+  });
+
 });

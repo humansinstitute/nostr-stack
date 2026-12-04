@@ -130,3 +130,30 @@ describe('complete canonical NIP-98 URL verification', () => {
     })).toBe(signerNpub);
   });
 });
+
+describe('NIP-98 exact binary payload authentication',()=>{
+  test('preserves JSON, empty mutation and explicit raw-body/hash callers',async()=>{
+    const url='https://tower.example/api/v5/workspaces/fixture/apps/app/installation';
+    for(const body of [JSON.stringify({label:'Unicode café 雪',enabled:true}), '']){
+      const header=authHeader({url,method:'POST',body});
+      expect(await verifyNip98AuthHeader(header,new Request(url,{method:'POST',body}))).toBe(signerNpub);
+      expect(await verifyNip98AuthHeader(header,new Request(url,{method:'POST'}),{rawBody:body})).toBe(signerNpub);
+      expect(await verifyNip98AuthHeader(header,new Request(url,{method:'POST'}),{overridePayloadHash:sha256Hex(body)})).toBe(signerNpub);
+    }
+  });
+  test('authenticates non-UTF8 PNG/CAD bytes without consuming or rewriting the upload body',async()=>{
+    const url='https://tower.example/api/v5/workspaces/fixture/apps/app/tables/files/rows/image/objects/object';
+    const bytes=new Uint8Array([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a,0x00,0xff,0xc0,0x80]);
+    const event=finalizeEvent({kind:27235,created_at:Math.floor(Date.now()/1000),content:'',tags:[['u',url],['method','PUT'],['payload',createHash('sha256').update(bytes).digest('hex')]]},secret);
+    const header='Nostr '+Buffer.from(JSON.stringify(event)).toString('base64');
+    const request=new Request(url,{method:'PUT',body:bytes,headers:{'content-type':'application/octet-stream'}});
+    expect(await verifyNip98AuthHeader(header,request)).toBe(signerNpub);
+    expect(new Uint8Array(await request.arrayBuffer())).toEqual(bytes);
+    const changed=bytes.slice();changed[changed.length-1]^=1;
+    expect(await verifyNip98AuthHeader(header,new Request(url,{method:'PUT',body:changed}))).toBeNull();
+    // A signature over the lossy decoded/re-encoded form must not authenticate the original bytes.
+    const lossy=new TextEncoder().encode(new TextDecoder().decode(bytes));
+    const rewritten=finalizeEvent({kind:27235,created_at:Math.floor(Date.now()/1000),content:'',tags:[['u',url],['method','PUT'],['payload',createHash('sha256').update(lossy).digest('hex')]]},secret);
+    expect(await verifyNip98AuthHeader('Nostr '+Buffer.from(JSON.stringify(rewritten)).toString('base64'),new Request(url,{method:'PUT',body:bytes}))).toBeNull();
+  });
+});

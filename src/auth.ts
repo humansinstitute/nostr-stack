@@ -43,8 +43,8 @@ export function getEffectiveRequestUrl(request: Request): URL {
   return requestUrl;
 }
 
-function sha256Hex(input: string): string {
-  return createHash('sha256').update(input, 'utf8').digest('hex');
+function sha256Hex(input: string | Uint8Array): string {
+  return createHash('sha256').update(input).digest('hex');
 }
 
 type Nip98VerificationInput = {
@@ -101,7 +101,7 @@ async function verifyNip98Token({
     if (needsPayloadHash) {
       const effectiveBody = overridePayloadHash
         ? null
-        : (rawBody ?? await request.clone().text());
+        : (rawBody ?? new Uint8Array(await request.clone().arrayBuffer()));
       const expectedHash = overridePayloadHash || sha256Hex(effectiveBody || '');
       if (!payloadTag?.[1] || expectedHash !== payloadTag[1]) {
         return null;
