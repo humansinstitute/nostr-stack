@@ -108,6 +108,7 @@ describe.skipIf(!fixture)('bounded generic edit session kernel',()=>{
   expect((await acquire('member')).body.code).toBe('edit_session_held');
   expect((await acquire('member','exclusive',{expected_lease_id:randomUUID()})).body.code).toBe('edit_session_invalid');
   const taken=await acquire('member','exclusive',{expected_lease_id:first.body.session.id});expect(taken.status).toBe(200);
+  expect((await request(leaseRoute()+'/acquire',input)).body.code).toBe('edit_session_invalid');
   expect((await update(first.body.session)).body.code).toBe('edit_session_invalid');
   expect((await request(leaseRoute()+'/'+taken.body.session.id+'/renew',{lease_token:taken.body.session.lease_token,client_mutation_id:randomUUID()},'owner')).body.code).toBe('edit_session_invalid');
   const release={lease_token:taken.body.session.lease_token,client_mutation_id:randomUUID()};
@@ -116,7 +117,8 @@ describe.skipIf(!fixture)('bounded generic edit session kernel',()=>{
   expect((await request('tables/records/rows/head',{client_mutation_id:randomUUID(),expected_row_version:'1',data:{title:'Stale'},edit_session:proof(taken.body.session)},'member','PATCH')).body.code).toBe('edit_session_invalid');
  });
  test('concurrent sessions coexist, reject ambiguous takeover and exclusive; renew/release enforce expiry using server clock',async()=>{
-  const a=await acquire('owner','concurrent'),b=await acquire('member','concurrent');expect(a.status).toBe(200);expect(b.status).toBe(200);
+  const acquireInput={editor_session_id:'expiry-editor',mode:'concurrent',ttl_seconds:1,client_mutation_id:randomUUID()};
+  const a=await request(leaseRoute()+'/acquire',acquireInput),b=await acquire('member','concurrent');expect(a.status).toBe(200);expect(b.status).toBe(200);
   expect((await request(leaseRoute())).body.sessions).toHaveLength(2);
   expect((await acquire('owner','exclusive',{expected_lease_id:a.body.session.id})).body.code).toBe('edit_session_invalid');
   expect((await acquire()).body.code).toBe('edit_session_held');
@@ -125,6 +127,8 @@ describe.skipIf(!fixture)('bounded generic edit session kernel',()=>{
   expect(await request(leaseRoute()+'/'+a.body.session.id+'/renew',renewal)).toEqual(renewed);
   expect((await request(leaseRoute()+'/'+a.body.session.id+'/renew',{...renewal,ttl_seconds:2})).body.code).toBe('mutation_id_reused');
   await new Promise(r=>setTimeout(r,1100));
+  expect((await request(leaseRoute()+'/acquire',acquireInput)).body.code).toBe('edit_session_invalid');
+  expect((await request(leaseRoute()+'/'+a.body.session.id+'/renew',renewal)).body.code).toBe('edit_session_invalid');
   expect((await update(a.body.session)).body.code).toBe('edit_session_invalid');
   expect((await request(leaseRoute()+'/'+a.body.session.id+'/renew',{...renewal,client_mutation_id:randomUUID()})).body.code).toBe('edit_session_invalid');
   expect((await request(leaseRoute()+'/'+b.body.session.id+'/release',{lease_token:b.body.session.lease_token,client_mutation_id:randomUUID()},'member')).status).toBe(200);
@@ -139,7 +143,10 @@ describe.skipIf(!fixture)('bounded generic edit session kernel',()=>{
   expect((await transaction([assertion,{kind:'row_insert',table:'nodes',key:'failed-version',container_id:resource,expected_row_version:'0',data:{title:'Version'}},{kind:'row_update',table:'records',key:'head',expected_row_version:'1',data:{title:'Stale'}}])).body.code).toBe('row_conflict');
   expect((await request('tables/nodes/rows/failed-version')).status).toBe(404);expect((await request('tables/records/rows/head/history')).body).toEqual(before.body);
   expect((await update(session,'head','2')).status).toBe(200);
+  const renewedInput={lease_token:session.lease_token,client_mutation_id:randomUUID()};
+  expect((await request(leaseRoute()+'/'+session.id+'/renew',renewedInput)).status).toBe(200);
   expect((await request(leaseRoute()+'/'+session.id+'/release',{lease_token:session.lease_token,client_mutation_id:randomUUID()})).status).toBe(200);
+  expect((await request(leaseRoute()+'/'+session.id+'/renew',renewedInput)).body.code).toBe('edit_session_invalid');
   expect((await request('resources/transaction',body)).body.replayed).toBe(true);
  });
  test('batch proofs bind exact rows and fence tombstones; TTL and session bounds are strict',async()=>{

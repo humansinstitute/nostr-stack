@@ -104,8 +104,10 @@ of concurrent holders cannot be silently evicted. Tokens are random, never
 returned by inspection, and private from the restricted runtime's table reads.
 Renewal/release bind the requesting actor to the session's token. Reusing an
 actor/app mutation ID with changed target, operation or input conflicts. Exact
-successful retries return the original result, even after expiry; this never
-reactivates that proof or extends its expiry.
+acquisition/renewal retries return the original result only while the same lease
+remains active. Expired, released or superseded acquisition/renewal receipts
+return `edit_session_invalid`. Release retries return the original released
+result. Replaying any receipt never reactivates a proof or extends its expiry.
 
 Ordinary and batch operations carry
 `edit_session:{lease_id,lease_token,editor_session_id}`. The resource coordinator

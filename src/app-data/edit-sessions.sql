@@ -36,6 +36,10 @@ DECLARE e nstack_app.edit_sessions; prior nstack_app.edit_session_receipts; resu
  SELECT * INTO prior FROM nstack_app.edit_session_receipts WHERE workspace_id=w AND app_npub=a AND actor_id=actor AND client_mutation_id=input->>'client_mutation_id';
  IF FOUND THEN
   IF prior.request<>jsonb_build_array(t,k,op,input) THEN RAISE EXCEPTION 'mutation_id_reused'; END IF;
+  IF op IN ('acquire','renew') AND NOT EXISTS(SELECT 1 FROM nstack_app.edit_sessions s
+   WHERE s.workspace_id=w AND s.app_npub=a AND s.logical_table=t AND s.row_key=k AND s.actor_id=actor
+    AND s.id::text=prior.result->'session'->>'id' AND s.lease_token=prior.result->'session'->>'lease_token'
+    AND NOT s.released AND s.expires_at>clock_timestamp()) THEN RAISE EXCEPTION 'edit_session_invalid'; END IF;
   RETURN prior.result;
  END IF;
  ttl:=COALESCE((input->>'ttl_seconds')::int,120);
