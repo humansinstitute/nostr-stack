@@ -10,5 +10,5 @@ export function installationHtml() {
 <p id="mode-help">Connect your Nostr browser extension to review its identity.</p><button id="claim" disabled>Review administrator</button>
 <section id="review" class="card" hidden aria-label="Review administrator identity"><h2>Confirm administrator</h2><span id="avatar-fallback" class="avatar" aria-label="No profile picture">?</span><img id="avatar" class="avatar" hidden alt="Administrator profile picture" referrerpolicy="no-referrer"><h3 id="name">Unnamed Nostr identity</h3><pre id="identity"></pre><p id="profile-status" role="status"></p><small>Relay profiles are public, self-published information. Check the full npub; a name or picture does not prove who controls a key.</small><p>Make this identity the administrator? Future administrator login requires signing with this identity.</p><button id="approve">Confirm identity and claim</button></section>
 <button id="cancel" hidden>Cancel</button><button id="retry" hidden>Check status and retry</button><p id="status" role="status" aria-live="polite">Checking installation…</p><pre id="readiness"></pre><a href="/ui">Open NStack</a>
-<script type="module" src="/ui/assets/claim.js"></script></html>`;
+<script type="module" src="/ui/assets/claim.js?v=2"></script></html>`;
 }

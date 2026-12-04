@@ -13,7 +13,13 @@ let reviewed: {pubkey:string; signer?:Signer; body:string} | undefined;
 let stopProfile = () => {};
 function clearSecret(){secret?.fill(0);secret=undefined;input('secret').value='';}
 function reset(){stopProfile();stopProfile=()=>{};clearSecret();busy=false;reviewed=undefined;el('review').hidden=true;el('cancel').hidden=true;button('claim').disabled=!ready;input('code').disabled=false;el<HTMLSelectElement>('mode').disabled=false;input('public').disabled=false;input('secret').disabled=false;}
-function closed(){ready=false;reset();input('code').value='';el('retry').hidden=true;status.textContent='Installation already claimed or managed by environment settings. Use the existing administrator identity.';}
+function closed(){ready=false;reset();input('code').value='';el('retry').hidden=true;status.textContent='Installation already claimed or managed by environment settings. Opening the console; sign in with the existing administrator identity.';location.replace('/ui');}
+function openConsole(pubkey:string,extension:boolean){
+ // Public continuation hint only: never a claim code, key, signature or token.
+ // Console still proves identity with a fresh signed administrator request.
+ try{sessionStorage.setItem('nstack.admin-continuation',JSON.stringify({npub:nip19.npubEncode(pubkey),extension}));}catch{}
+ location.replace('/ui');
+}
 const message=(e:unknown)=>e instanceof Error?e.message:'Could not complete setup. Please retry.';
 async function bounded<T>(work:Promise<T>,label:string,ms=45000):Promise<T>{let timer:ReturnType<typeof setTimeout>|undefined;try{return await Promise.race([work,new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(Error(label+' timed out. Dismiss any old signer request before retrying.')),ms);})]);}finally{clearTimeout(timer);}}
 async function check(){el('retry').hidden=true;button('claim').disabled=true;status.textContent='Checking installation…';try{const r=await fetch('/api/v4/installation/status',{cache:'no-store',signal:AbortSignal.timeout(15000)});if(!r.ok)throw Error('Could not check installation status ('+r.status+').');const state=await r.json();el('readiness').textContent='FIPS: '+state.fips.requirement+'\nHTTPS: '+(state.https.configured?'configured':'optional, not configured');if(!state.claim_available){closed();return;}ready=true;submitted=false;reset();status.textContent='Ready. Enter the local code and choose an administrator identity.';}catch(e){ready=false;reset();status.textContent=message(e);el('retry').hidden=false;}}
@@ -66,7 +72,7 @@ el('claim').onclick=async()=>{
 };
 el('approve').onclick=async()=>{
  if(!busy||!reviewed||submitted||button('approve').disabled)return;
- button('approve').disabled=true;const turn=generation;const {pubkey,signer,body}=reviewed;
+ button('approve').disabled=true;const turn=generation;const {pubkey,signer,body}=reviewed;const extension=input('mode').value==='extension';
  try{
   const url=new URL('/api/v4/installation/claim',location.origin).href;
   const headers:Record<string,string>={'content-type':'application/json'};
@@ -81,9 +87,10 @@ el('approve').onclick=async()=>{
   }
   if(turn!==generation)return;
   clearSecret();stopProfile();submitted=true;el('cancel').hidden=true;status.textContent='Submitting claim… Checking the result before allowing another attempt.';
-  const r=await fetch(url,{method:'POST',headers,body,signal:AbortSignal.timeout(15000)});const result=await r.json();if(!r.ok)throw Error(result.error||'Claim request failed ('+r.status+').');
-  ready=false;reset();input('code').value='';status.textContent='Installation claimed. Open NStack to create your workspace. Administrator login requires your Nostr signer.';
+  const r=await fetch(url,{method:'POST',headers,body,signal:AbortSignal.timeout(15000),redirect:'error'});const result=await r.json();if(!r.ok)throw Error(result.error||'Claim request failed ('+r.status+').');
+  ready=false;reset();input('code').value='';status.textContent='Installation claimed. Opening the console…';openConsole(pubkey,extension);
  }catch(e){if(turn!==generation)return;generation++;if(submitted){ready=false;reset();status.textContent=message(e)+' Check installation status before retrying; the claim may have succeeded.';el('retry').hidden=false;}else{reset();status.textContent=message(e);}}
 };
 window.addEventListener('pagehide',()=>{generation++;clearSecret();stopProfile();});
+window.addEventListener('pageshow',event=>{if(event.persisted){generation++;reset();check();}});
 check();

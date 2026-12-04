@@ -1,7 +1,14 @@
-import { generateSecretKey, getPublicKey, nip19 } from '/ui/assets/crypto.js';
+import { generateSecretKey, getPublicKey, nip19, finalizeEvent, nip44 } from '/ui/assets/crypto.js?v=2';
 let API_BASE = "__API_BASE__";
 let apiTransport=null, shellConnection=null, shellTransport=null, shellVerifier=null;
 let signerQueue = Promise.resolve();
+let consoleSigner=null, consoleSecret, resumeTimer, loginCompleted=false;
+let adminContinuation;
+try{adminContinuation=JSON.parse(sessionStorage.getItem('nstack.admin-continuation')||'null');sessionStorage.removeItem('nstack.admin-continuation');if(!adminContinuation||nip19.decode(adminContinuation.npub).type!=='npub')adminContinuation=null;}catch{adminContinuation=null;}
+const currentSigner=()=>consoleSigner||window.nostr;
+function clearConsoleSecret(){consoleSecret?.fill(0);consoleSecret=undefined;consoleSigner=null;$('loginSecret').value='';}
+window.addEventListener('pagehide',clearConsoleSecret);
+window.addEventListener('pageshow',event=>{if(event.persisted)disconnect();});
 function withSigner(action) {
   const result = signerQueue.then(action);
   // A denied request must not prevent a later explicit approval attempt.
@@ -75,16 +82,16 @@ async function verifyShellWorkspace(){
 }
 async function signedFetch(path, method = 'GET', body) {
   const session = state.session, generation = state.generation;
-  if (!state.pubkey || !window.nostr?.signEvent) throw new Error('Connect a Nostr browser signer first.');
+  if (!state.pubkey || !currentSigner()?.signEvent) throw new Error('Connect a Nostr browser signer first.');
   const expected = state.pubkey;
   const url = API_BASE + path, raw = body === undefined ? '' : JSON.stringify(body);
   const tags = [['u', url], ['method', method]];
   if (raw) tags.push(['payload', await digest(raw)]);
   const event = await withSigner(async () => {
     if (session !== state.session || state.pubkey !== expected) throw new Error('Connection changed. Try again with the current signer.');
-    if (await window.nostr.getPublicKey() !== expected) throw new Error('Your signer identity changed. Disconnect and connect again.');
+    if (await currentSigner().getPublicKey() !== expected) throw new Error('Your signer identity changed. Disconnect and connect again.');
     if (session !== state.session || state.pubkey !== expected) throw new Error('Connection changed. Try again with the current signer.');
-    return window.nostr.signEvent({ kind: 27235, created_at: Math.floor(Date.now() / 1000), tags, content: '' });
+    return currentSigner().signEvent({ kind: 27235, created_at: Math.floor(Date.now() / 1000), tags, content: '' });
   });
   if (session !== state.session || event.pubkey !== expected) throw new Error('Connection changed. Try again with the current signer.');
   if (method !== 'GET' && !still(generation)) throw Error('The workspace changed while awaiting your signer. Review the request again.');
@@ -136,18 +143,34 @@ async function loadWorkspaces(preferred) {
   else { resetWorkspace(); showView('overview'); status('No accessible workspaces yet. Create your first workspace to get started.'); }
 }
 async function connect() {
-  if (!window.nostr?.getPublicKey || !window.nostr?.signEvent) throw new Error('A Nostr browser signer is needed. Enable your signer, then choose Connect with Nostr again.');
-  await connectShellTransport();
-  state.pubkey = await window.nostr.getPublicKey(); state.npub = nip19.npubEncode(state.pubkey); state.session++;
-  $('connect').hidden = true; $('disconnect').hidden = false; $('newWorkspace').disabled = false; $('refresh').disabled = false;
-  await verifyShellWorkspace();
+  clearTimeout(resumeTimer);
+  if(state.connecting)throw Error('A sign-in is already in progress.');
+  state.connecting=true;
+  const session=++state.session;
+  const ensureCurrent=()=>{if(session!==state.session)throw Error('Sign-in cancelled. Connect again.');};
+  try{
+  if (!currentSigner()?.getPublicKey || !currentSigner()?.signEvent) throw new Error('A Nostr browser signer is needed. Enable your signer, then choose Connect with Nostr again.');
+  await connectShellTransport();ensureCurrent();
+  const pubkey=await currentSigner().getPublicKey(),npub=nip19.npubEncode(pubkey);ensureCurrent();
+  if(adminContinuation&&npub!==adminContinuation.npub)throw Error('Use the administrator identity shown after setup: '+adminContinuation.npub);
+  state.pubkey=pubkey;state.npub=npub;
+  if(adminContinuation){
+    try{const response=await signedFetch('/api/v4/installation/settings');const result=await response.json();ensureCurrent();if(!(response.ok||(response.status===409&&result.error==='controller_not_configured')))throw Error('Administrator sign-in was not accepted ('+response.status+').');}
+    catch(e){state.pubkey=null;state.npub=null;throw e;}
+    adminContinuation=null;
+  }
+  $('connect').hidden = true; $('loginNsec').hidden=true; $('disconnect').hidden = false; $('newWorkspace').disabled = false; $('refresh').disabled = false;
+  await verifyShellWorkspace();ensureCurrent();
   status('Connected. Loading accessible workspaces…');
-  await loadWorkspaces();
+  await loadWorkspaces();ensureCurrent();
+  }finally{state.connecting=false;}
 }
 function disconnect() {
+  clearTimeout(resumeTimer);
+  clearConsoleSecret();
   const priorTransport=apiTransport;apiTransport=null;priorTransport?.disconnect().catch(()=>{});
   state.session++; resetWorkspace(); state.npub = null; state.pubkey = null; state.workspaces = [];
-  renderWorkspaceOptions(); $('workspaceCoverage').textContent = ''; $('connect').hidden = false; $('disconnect').hidden = true;
+  renderWorkspaceOptions(); $('workspaceCoverage').textContent = ''; $('connect').hidden = false; $('loginNsec').hidden=false; $('disconnect').hidden = true;
   $('newWorkspace').disabled = true; $('refresh').disabled = true; empty('allApps', 'Connect to load accessible workspaces.');
   $('setupDialog').close(); $('appDialog').close(); $('appForm').reset(); $('setupForm').reset(); showView('overview');
   status('Disconnected from this console. Your signer and existing app permissions are unchanged.');
@@ -368,7 +391,7 @@ function reviewWorkspace(event) {
       status('Shared workspace created. Use Connect to this workspace · QR to connect your apps.');
     });return;
   }
-  if (!window.nostr?.nip44?.encrypt) return $('setupError').textContent = 'Your signer needs NIP-44 encryption for workspace setup. Enable it in your signer or use a compatible signer, then try again.';
+  if (!currentSigner()?.nip44?.encrypt) return $('setupError').textContent = 'Your signer needs NIP-44 encryption for workspace setup. Enable it in your signer or use a compatible signer, then try again.';
   $('setupDialog').close();
   let preparedPayload = null;
   review('Create ' + name + '?', [details([['Name', name], ['Description', description || 'No description'], ['Creator', state.npub]]), text('p', 'Your browser will generate a workspace identity and shared, administrator and private group identities. Your signer will encrypt their keys to your personal identity, then sign the creation request.'), text('p', 'Only encrypted keys are sent to NStack. Keep access to this Nostr identity: it is needed to recover the workspace. No app is connected and no file is published by this step.', 'hint')], 'Create workspace', async () => {
@@ -384,7 +407,7 @@ function reviewWorkspace(event) {
       const secret = generateSecretKey();
       try {
         const publicIdentity = nip19.npubEncode(getPublicKey(secret));
-        const wrapped = await window.nostr.nip44.encrypt(state.pubkey, nip19.nsecEncode(secret));
+        const wrapped = await currentSigner().nip44.encrypt(state.pubkey, nip19.nsecEncode(secret));
         if (session !== state.session) throw new Error('Signer changed. Start workspace setup again.');
         if (kind === 'workspace') { payload.workspace_owner_npub = publicIdentity; payload.wrapped_workspace_nsec = wrapped; }
         else { payload[kind + '_npub'] = publicIdentity; payload[kind + '_member_keys'] = [{ member_npub: state.npub, wrapped_group_nsec: wrapped, wrapped_by_npub: state.npub }]; }
@@ -628,3 +651,24 @@ $('permissionForm').addEventListener('submit', event => {
     if (!await loadPermissions()) throw Error('Permission was saved, but the list could not be refreshed. Refresh to check.'); status('Permission saved and read back from NStack.');
   });
 });
+
+// Entering an nsec is an explicit new login, never a persisted setup handoff.
+$('loginNsec').onclick=()=>{clearTimeout(resumeTimer);loginCompleted=false;$('loginDialog').showModal();};
+$('loginForm').onsubmit=async event=>{
+ event.preventDefault();await run($('loginSubmit'),async()=>{
+  const value=$('loginSecret').value.trim();clearConsoleSecret();
+  try{const decoded=nip19.decode(value);if(decoded.type!=='nsec')throw Error('Enter a valid nsec.');consoleSecret=decoded.data;const pubkey=getPublicKey(consoleSecret);
+   consoleSigner={getPublicKey:async()=>pubkey,signEvent:async event=>{if(!consoleSecret)throw Error('Sign in again.');return finalizeEvent(event,consoleSecret);},nip44:{encrypt:async(peer,payload)=>{if(!consoleSecret)throw Error('Sign in again.');return nip44.encrypt(payload,nip44.getConversationKey(consoleSecret,peer));}}};
+   await connect();loginCompleted=true;$('loginDialog').close();
+  }catch(e){clearConsoleSecret();throw e;}
+ });
+};
+$('loginDialog').addEventListener('close',()=>{$('loginSecret').value='';if(!loginCompleted)disconnect();});
+if(adminContinuation){
+ status('Installation claimed. Sign in as '+adminContinuation.npub+' using your extension or enter its nsec again.');
+ if(adminContinuation.extension===true){
+  // Native NIP-07 can be injected after the document module executes.
+  const until=Date.now()+5000;
+  const resume=()=>{if(currentSigner()?.getPublicKey&&currentSigner()?.signEvent){run($('connect'),connect);}else if(Date.now()<until)resumeTimer=setTimeout(resume,100);};resume();
+ }
+}

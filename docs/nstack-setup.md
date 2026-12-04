@@ -66,8 +66,25 @@ Entered nsecs are never saved or sent to NStack/relays and are cleared on cancel
 completion or leaving the page. Public npub assignment requires the protected
 setup code, without a signature at assignment time; later administrator login
 still requires that identity's signer. The claim is atomic and cannot be repeated.
-Create a workspace from the existing console after claiming. Instance ownership
-does not imply workspace membership or automatic app registration.
+An accepted claim opens the workspace console. The extension reconnects there
+and approves a fresh administrator request; connecting a signer alone does not
+prove a claim was accepted. Nsec and npub users sign in again in the console
+using the assigned identity (extension or browser-local nsec). No key, code or
+authentication token is transferred through navigation or browser storage.
+Revisiting `/setup` after a durable claim opens the console instead of offering
+another claim. If submission times out, check status before retrying: the request
+may already have been saved. Create a workspace from the console after signing in.
+Instance ownership does not imply workspace membership or automatic app registration.
+
+If signing returns to a fresh setup page, do not reset the installation or claim
+again until its status is known. Record the browser/app name and version, the
+address origin (scheme, host and port only), and whether you approved connection
+or event signing. On that same origin, read `/version` and
+`/api/v4/installation/status`; report the build revision and only the `claimed`
+and `claim_available` booleans. If the browser has a Network panel, record only
+whether `POST /api/v4/installation/claim` appeared and its HTTP status. Do not
+export a HAR or copy request headers, bodies, signatures, keys or the local code.
+A signed event alone is not evidence of an accepted or persisted claim.
 
 Use `NSTACK_LOCAL_PORT=...` to select a different local port. Database and storage
 admin ports are private. The bootstrap volume contains secrets: back it up with

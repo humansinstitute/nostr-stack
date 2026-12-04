@@ -7,7 +7,7 @@
 </head>
 <body>
 <a class="skip" href="#main">Skip to workspace content</a>
-<header class="masthead"><a href="/ui" aria-label="NStack home"><img src="/ui/assets/nstack-horizontal-white.svg" width="176" height="60" alt="NStack"></a><span>Workspace console</span><div class="account"><button id="connect" class="light">Connect with Nostr</button><button id="disconnect" class="light" hidden>Disconnect</button></div></header>
+<header class="masthead"><a href="/ui" aria-label="NStack home"><img src="/ui/assets/nstack-horizontal-white.svg" width="176" height="60" alt="NStack"></a><span>Workspace console</span><div class="account"><button id="connect" class="light">Connect with Nostr</button><button id="loginNsec" class="light">Sign in with nsec</button><button id="disconnect" class="light" hidden>Disconnect</button></div></header>
 <div class="shell">
 <aside aria-label="Workspace navigation">
 <p class="eyebrow">Your backend</p><p id="backend" class="identifier"></p>
@@ -45,5 +45,6 @@
 <dialog id="appDialog" aria-labelledby="appTitle"><form id="appForm"><div class="dialog-head"><span class="eyebrow">Connect an app · 1 of 2</span><button type="button" data-close aria-label="Close app setup">×</button></div><h2 id="appTitle">Which app are you connecting?</h2><p>Get the app’s public Nostr identity from its own setup screen. A matching name alone does not verify an app.</p><label for="appName">App name</label><input id="appName" required maxlength="120" placeholder="e.g. Your notes app"><label for="appIdentity">App public identity (npub)</label><input id="appIdentity" required spellcheck="false" autocomplete="off" placeholder="npub1…"><p class="hint">Never paste a private key or recovery phrase.</p><p id="appError" role="alert"></p><button type="submit" class="primary">Review connection</button></form></dialog>
 <dialog id="reviewDialog" aria-labelledby="reviewTitle"><div class="dialog-head"><span class="eyebrow">Review before approving</span><button type="button" data-close aria-label="Cancel review">×</button></div><h2 id="reviewTitle"></h2><div id="reviewBody"></div><p id="reviewError" role="alert"></p><div class="actions"><button id="cancelReview" type="button">Cancel</button><button id="approveReview" type="button" class="primary">Approve</button></div></dialog>
 <dialog id="objectDialog" aria-labelledby="objectTitle"><div class="dialog-head"><h2 id="objectTitle">Object details</h2><button type="button" data-close aria-label="Close object details">×</button></div><div id="objectDetails"></div></dialog>
+<dialog id="loginDialog"><form id="loginForm"><h2>Sign in with nsec</h2><p>Your key stays in memory in this browser and is cleared on disconnect or navigation. Use a trusted browser.</p><label for="loginSecret">Nostr secret key</label><input id="loginSecret" type="password" autocomplete="off" required><button id="loginSubmit" type="submit">Sign in</button><button type="button" data-close>Cancel</button></form></dialog>
 <script type="module">/* CONSOLE_SCRIPT */</script>
 </body></html>

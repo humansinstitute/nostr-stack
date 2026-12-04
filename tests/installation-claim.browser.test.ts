@@ -10,6 +10,7 @@ for(const scenario of ['success','cancel-connect','cancel-review','cancel-sign',
  const key=generateSecretKey(),pubkey=getPublicKey(key);let posts=0,claimed=false,statusReads=0;
  const server=Bun.serve({port:0,hostname:'127.0.0.1',async fetch(req){
   const path=new URL(req.url).pathname;
+  if(path==='/ui')return new Response('<h1>Console sign-in</h1>',{headers:{'content-type':'text/html'}});
   if(path==='/ui/assets/claim.js')return new Response(Bun.file(new URL('../src/console/assets/claim.js',import.meta.url)));
   if(path==='/')return new Response(installationHtml(),{headers:{'content-type':'text/html'}});
   if(path.endsWith('/status')){statusReads++;if(scenario==='status-failure'&&statusReads===1)return Response.json({error:'offline'},{status:503});return Response.json({claim_available:!claimed,fips:{requirement:'host required'},https:{configured:false}});}
@@ -40,9 +41,9 @@ for(const scenario of ['success','cancel-connect','cancel-review','cancel-sign',
   if(scenario==='cancel-sign'){await page.locator('#cancel').click();await page.evaluate(()=>(window as any).release());await page.waitForTimeout(80);expect(posts).toBe(0);expect(await page.locator('#status').textContent()).toContain('No claim was sent');return;}
   if(scenario==='timeout'){await page.clock.fastForward(46000);expect(await page.locator('#status').textContent()).toContain('timed out');expect(posts).toBe(0);expect(await page.locator('#claim').isEnabled()).toBe(true);return;}
   if(['rejected','identity-change'].includes(scenario)){await page.waitForFunction(()=>!(document.getElementById('claim') as HTMLButtonElement).disabled);expect(posts).toBe(0);expect(await page.locator('#status').textContent()).toContain(scenario==='rejected'?'Signer declined':'identity changed');return;}
-  if(scenario==='uncertain'){await page.locator('#retry').waitFor({state:'visible'});expect(await page.locator('#claim').isDisabled()).toBe(true);await page.locator('#retry').click();await page.waitForFunction(()=>document.getElementById('status')!.textContent!.includes('already claimed'));}
-  else await page.waitForFunction(()=>document.getElementById('status')!.textContent!.includes('Installation claimed.'));
-  expect(posts).toBe(1);expect(await page.locator('#claim').isDisabled()).toBe(true);expect(await page.locator('#code').inputValue()).toBe('');
+  if(scenario==='uncertain'){await page.locator('#retry').waitFor({state:'visible'});expect(await page.locator('#claim').isDisabled()).toBe(true);await page.locator('#retry').click();await page.waitForURL('**/ui');}
+  else await page.waitForURL('**/ui');
+  expect(posts).toBe(1);expect(new URL(page.url()).pathname).toBe('/ui');
  }finally{await browser.close();server.stop(true);}
 },20000);
 
@@ -52,6 +53,7 @@ for(const mode of ['nsec','npub'])for(const profile of ['present','absent','brok
  const server=Bun.serve({port:0,hostname:'127.0.0.1',async fetch(req){
   const path=new URL(req.url).pathname;
   if(path==='/')return new Response(installationHtml(),{headers:{'content-type':'text/html'}});
+  if(path==='/ui')return new Response('<h1>Console sign-in</h1>',{headers:{'content-type':'text/html'}});
   if(path==='/ui/assets/claim.js')return new Response(Bun.file(new URL('../src/console/assets/claim.js',import.meta.url)));
   if(path.endsWith('/status'))return Response.json({claim_available:true,fips:{requirement:'fixture'},https:{configured:false}});
   if(path==='/avatar')return new Response('',{status:404});
@@ -74,15 +76,16 @@ for(const mode of ['nsec','npub'])for(const profile of ['present','absent','brok
    if(profile==='present'){await page.locator('#avatar').waitFor({state:'visible'});if(mode==='npub'&&process.env.NSTACK_CLAIM_SCREENSHOT)await page.screenshot({path:process.env.NSTACK_CLAIM_SCREENSHOT,fullPage:true});}else{await page.waitForTimeout(100);expect(await page.locator('#avatar-fallback').isVisible()).toBe(true);}
   }else if(profile==='slow'){await page.clock.fastForward(5100);expect(await page.locator('#profile-status').textContent()).toContain('unavailable');}
   else{await page.waitForFunction(()=>document.getElementById('profile-status')!.textContent!.includes('unavailable'));expect(await page.locator('#name').textContent()).toBe('Unnamed Nostr identity');}
-  await page.locator('#approve').click();await page.waitForFunction(()=>document.getElementById('status')!.textContent!.includes('Installation claimed.'));expect(posts).toBe(1);
-  expect(await page.locator('#secret').inputValue()).toBe('');expect(await page.evaluate(()=>JSON.stringify({local:{...localStorage},session:{...sessionStorage}}))).not.toContain(nsec);
+  await page.locator('#approve').click();await page.waitForURL('**/ui');expect(posts).toBe(1);
+  expect(await page.evaluate(()=>JSON.stringify({local:{...localStorage},session:{...sessionStorage}}))).not.toContain(nsec);
   expect(sent.join('\n')).not.toContain(nsec);expect(sent.join('\n')).not.toContain(Buffer.from(key).toString('hex'));expect(logs.join('\n')).not.toContain(nsec);
  }finally{await browser.close();server.stop(true);}
 },20000);
 
 test('invalid inputs, nsec cancellation and stale relay/signer results cannot replace a reviewed identity',async()=>{
  const key=generateSecretKey(),npub=nip19.npubEncode(getPublicKey(key)),other=nip19.npubEncode(getPublicKey(generateSecretKey()));
- const server=Bun.serve({port:0,hostname:'127.0.0.1',fetch(req){const path=new URL(req.url).pathname;if(path==='/')return new Response(installationHtml(),{headers:{'content-type':'text/html'}});if(path==='/ui/assets/claim.js')return new Response(Bun.file(new URL('../src/console/assets/claim.js',import.meta.url)));return Response.json({claim_available:true,fips:{requirement:'fixture'},https:{configured:false}});}});
+ const server=Bun.serve({port:0,hostname:'127.0.0.1',fetch(req){const path=new URL(req.url).pathname;if(path==='/')return new Response(installationHtml(),{headers:{'content-type':'text/html'}});if(path==='/ui')return new Response('<h1>Console sign-in</h1>',{headers:{'content-type':'text/html'}});
+  if(path==='/ui/assets/claim.js')return new Response(Bun.file(new URL('../src/console/assets/claim.js',import.meta.url)));return Response.json({claim_available:true,fips:{requirement:'fixture'},https:{configured:false}});}});
  const browser=await chromium.launch({headless:true,executablePath:process.env.CHROME_PATH});try{
   const page=await browser.newPage();const delayed:(()=>void)[]=[];
   await page.routeWebSocket(/wss:\/\//,ws=>ws.onMessage(raw=>{const message=JSON.parse(String(raw));if(message[0]==='REQ')delayed.push(()=>{try{ws.send(JSON.stringify(['EVENT',message[1],finalizeEvent({kind:0,created_at:Math.floor(Date.now()/1000),tags:[],content:JSON.stringify({name:'OLD PROFILE'})},key)]));}catch{}});}));

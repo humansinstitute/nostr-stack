@@ -2,6 +2,7 @@ import { appDataRouter } from './routes/app-data';
 import { appRowsV1Router } from './routes/app-rows-v1';
 import { nappletRouter } from './routes/napplets';
 import { registeredAppStorageRouter } from './routes/registered-app-storage';
+import { installedAdmin } from './installation/state';
 import { installationRouter, installationHtml } from './routes/installation';
 import { managedStorageRouter } from './managed-storage/routes';
 import { consoleAsset } from './nstack-console';
@@ -71,7 +72,7 @@ export function createApp(options: CreateAppOptions = {}) {
   });
 
   app.route('/api/v4/installation', installationRouter);
-  app.get('/setup', (c) => { c.header('Cache-Control', 'no-store'); return c.html(installationHtml()); });
+  app.get('/setup', (c) => { c.header('Cache-Control', 'no-store'); if (installedAdmin() || config.adminNpub) return c.redirect('/ui'); return c.html(installationHtml()); });
 
   app.get('/health', (c) => {
     return c.json({
@@ -113,11 +114,11 @@ export function createApp(options: CreateAppOptions = {}) {
   app.get('/ui/assets/:name', (c) => {
     const file = consoleAsset(c.req.param('name'));
     if (!file) return c.notFound();
-    return new Response(file, { headers: { 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'public, max-age=3600' } });
+    return new Response(file, { headers: { 'X-Content-Type-Options': 'nosniff', 'Cache-Control': c.req.param('name').endsWith('.js') ? 'no-store' : 'public, max-age=3600' } });
   });
   app.get('/ui/advanced', (c) => c.html(buildAdvancedDashboardHtml(new URL(c.req.url).origin)));
   app.get('/ui', (c) => {
-    if (process.env.NSTACK_SETUP_DIRECTORY && !config.adminNpub) return c.redirect('/setup');
+    if (process.env.NSTACK_SETUP_DIRECTORY && !installedAdmin() && !config.adminNpub) return c.redirect('/setup');
     c.header('Cache-Control', 'no-store');
     const origin = new URL(c.req.url).origin;
     return c.html(buildSuperbasedDashboardHtml(origin));

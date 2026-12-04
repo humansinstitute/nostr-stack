@@ -312,7 +312,7 @@ describe('OpenAPI docs', () => {
     expect(html).toContain('NStack · Workspace console');
     expect(html).toContain('Active workspace');
     expect(html).toContain('/api/v4/workspaces?member_npub=');
-    expect(html).toContain('window.nostr.nip44.encrypt');
+    expect(html).toContain('currentSigner().nip44.encrypt');
     expect(html).toContain('/storage/metadata');
     expect(html).toContain('/ui/advanced');
     expect(html).not.toContain('window.NStack');

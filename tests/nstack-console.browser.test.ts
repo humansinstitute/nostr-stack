@@ -19,6 +19,7 @@ test('workspace console: signed bootstrap, isolation, consent boundaries, storag
   let delayApps = false, releaseApps: (() => void) | undefined, responseLoss = false, typedUnavailable = false, rejectWrap = false;
   const server = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
     const url = new URL(req.url), path = url.pathname;
+    if(path==='/favicon.ico')return new Response(null,{status:204});
     if (path === '/ui') return new Response(buildNstackConsoleHtml(url.origin), { headers: { 'Content-Type': 'text/html' } });
     if (path.startsWith('/ui/assets/')) { const f = consoleAsset(path.split('/').pop()!); return f ? new Response(f) : new Response('', { status: 404 }); }
     requests.push(path + url.search);
@@ -69,7 +70,7 @@ test('workspace console: signed bootstrap, isolation, consent boundaries, storag
     if (path.endsWith('/content')) return new Response('example', { headers: { 'Content-Type': 'text/plain' } });
     return Response.json({ error: 'Unexpected fixture route ' + path }, { status: 404 });
   } });
-  const browser = await chromium.launch({ headless: true });
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_PATH });
   try {
     const context = await browser.newContext({ viewport: { width: 1440, height: 1000 }, acceptDownloads: true });
     const page = await context.newPage(); page.setDefaultTimeout(8000); const errors: string[] = [];

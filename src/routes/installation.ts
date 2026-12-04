@@ -16,14 +16,17 @@ import { claimInstallation, installedAdmin } from '../installation/state';
 export const installationRouter = new Hono();
 const directory = () => process.env.NSTACK_SETUP_DIRECTORY;
 
-installationRouter.get('/status', (c) => c.json({
+installationRouter.get('/status', (c) => {
+  c.header('Cache-Control','no-store');
+  return c.json({
   version: 1,
   claim_available: Boolean(directory() && !installedAdmin() && !process.env.ADMIN_NPUB),
-  claimed: Boolean(config.adminNpub),
+  claimed: Boolean(installedAdmin() || config.adminNpub),
   fips: { desired_enabled: process.env.NSTACK_FIPS_DESIRED !== 'false', runtime: 'not_verified',
     requirement: 'A persistent Linux/macOS host FIPS daemon, pinned peer and ingress are required. Configuration alone is not readiness.' },
   https: { configured: Boolean(config.directHttpsUrl) },
-}));
+});
+});
 installationRouter.post('/claim', bodyLimit({maxSize:1024,onError:(c)=>c.json({error:'claim_payload_too_large'},413)}), async (c) => {
   const dir = directory();
   if (!dir || process.env.ADMIN_NPUB || installedAdmin()) return c.json({error:'claim_closed'},409);
