@@ -4,9 +4,10 @@
 // carry an invite token) travel only over stdin to the image's isolated owner client, never argv.
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { RunConfig, RunResources } from '../lib';
+import { E1_DET_HOLD_PATH, E1_DETERMINISTIC_REASONER, e1ReasonerOf, type RunConfig, type RunResources } from '../lib';
 import { ownedContainerId } from './server-scan';
 import { AUTHOR_INSTRUCTIONS_SQL, AUTHOR_MESSAGE_REVISIONS_SQL, parseAuthorInstructions, parseAuthorRevisions, type AuthorInstruction, type AuthorRevision } from './f6a';
+import { parseHoldStatus, type HoldStatus } from './bot';
 import { AP_SNAPSHOT_SCRIPT, BOT_REPLY_REVISIONS_SQL, ROOT_THREAD_SQL, parseBotReplyRevisions, parseBrokerAudits, parseRootThread, parseToolAudits, recordsDigest, splitEmissionQueries, windowText, type ApSnapshot, type BotReplyRevision, type BrokerAudit, type EmissionCounts, type ToolAudit } from './bot';
 
 export type RunRef = { config: RunConfig; state: RunResources };
@@ -97,6 +98,22 @@ export async function apInspect(run: RunRef): Promise<{ env: string[]; tmpfs: Re
     env: info.Config?.Env ?? [], tmpfs: info.HostConfig?.Tmpfs ?? {}, memory: info.HostConfig?.Memory ?? 0,
     memorySwap: info.HostConfig?.MemorySwap ?? 0, startedAt: info.State?.StartedAt ?? '', image: info.Image ?? '',
   };
+}
+
+/**
+ * H68: the AP reasoner hold on the owned run AP (deterministic mode only), as the AP process user (docker exec default user). `set` creates the
+ * empty file with umask 077 and noclobber (refuses if it exists); `status` prints the process uid and the hold's stat (or absent); `clear` exists
+ * ONLY for root's quiesced recovery (deterministic F.4 never calls it; the real restart clears the tmpfs). No DB, crypto or auth surface.
+ */
+export async function apReasonerHold(run: RunRef, action: 'set' | 'status' | 'clear'): Promise<HoldStatus> {
+  if (e1ReasonerOf(run.config) !== E1_DETERMINISTIC_REASONER) throw new Error('the reasoner hold is available only in deterministic mode');
+  const id = await apId(run);
+  const P = E1_DET_HOLD_PATH;
+  if (action === 'set' && (await exec(['docker', 'exec', id, 'sh', '-c', `umask 077 && set -C && : > ${P}`], { timeoutMs: 30_000 })).code !== 0) throw new Error('reasoner hold set refused (already present or not writable)');
+  if (action === 'clear' && (await exec(['docker', 'exec', id, 'sh', '-c', `rm -f ${P}`], { timeoutMs: 30_000 })).code !== 0) throw new Error('reasoner hold clear failed');
+  const st = await exec(['docker', 'exec', id, 'sh', '-c', `id -u; if [ -e ${P} ] || [ -L ${P} ]; then stat -c '%F|%u|%a|%s' ${P}; else echo absent; fi`], { timeoutMs: 30_000 });
+  if (st.code !== 0) throw new Error('reasoner hold status failed');
+  return parseHoldStatus(st.out);
 }
 
 export async function apHasExecutable(run: RunRef, check: string): Promise<boolean> {

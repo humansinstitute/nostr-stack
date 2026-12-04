@@ -3,7 +3,7 @@ import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  assertExpectedOverlayFiles, assertReplacementImage, autopilotBaseTag, autopilotContainerArgs, autopilotOverlayDockerfile, autopilotOverlayFiles, replaceAutopilotMode,
+  assertExpectedOverlayFiles, assertReplacementImage, autopilotBaseTag, autopilotContainerArgs, autopilotOverlayDockerfile, autopilotOverlayFiles, overlayFileAttrs, parseOverlayFileAttrs, OVERLAY_ADDED_ATTRS, replaceAutopilotMode,
   replacementIpCheck, runNames, type AutopilotImageFacts,
 } from './lib';
 
@@ -77,13 +77,55 @@ describe('autopilotBaseTag', () => {
   });
 });
 
+// H66: every overlay file carries explicit numeric owner/mode (here root 0644 for the existing layout tests).
+const ROOT644 = (files: readonly string[]) => Object.fromEntries(files.map((file) => [file, { uid: 0, gid: 0, mode: '644' }]));
+
+describe('H66 overlay owner/mode (base attrs preserved; added root 0644; unsafe refused)', () => {
+  const LAUNCHER = 'src/agents/pi-e1/restricted-pi-launcher.ts';
+  const RUNTIME = 'src/agents/pi-e1/restricted-pi-runtime.ts';
+  const ADDED = 'src/agents/pi-e1/e1-turn-evidence.ts';
+  const baseTag = 'autopilot-two-user-runtime:enc-iso-enc12i-base-b6c10cd9a915';
+  test('the real observed launcher 0755 is preserved, other modified files keep 0644, an added file is root:root 0644', () => {
+    const base = { [LAUNCHER]: parseOverlayFileAttrs('regular file|0|0|755\n', LAUNCHER), [RUNTIME]: parseOverlayFileAttrs('regular file|0|0|644', RUNTIME) };
+    expect(base[LAUNCHER]).toEqual({ uid: 0, gid: 0, mode: '755' });
+    const attrs = overlayFileAttrs([ADDED, LAUNCHER, RUNTIME], new Set([ADDED]), base);
+    expect(attrs).toEqual({ [ADDED]: { ...OVERLAY_ADDED_ATTRS }, [LAUNCHER]: { uid: 0, gid: 0, mode: '755' }, [RUNTIME]: { uid: 0, gid: 0, mode: '644' } });
+    const text = autopilotOverlayDockerfile({ baseImageId: B6C, baseTag, files: [ADDED, LAUNCHER, RUNTIME], revision: R, runId: 'enc12i', attrs });
+    expect(text).toContain(`COPY --chown=0:0 --chmod=755 ${LAUNCHER} /app/${LAUNCHER}`);
+    expect(text).toContain(`COPY --chown=0:0 --chmod=644 ${RUNTIME} /app/${RUNTIME}`);
+    expect(text).toContain(`COPY --chown=0:0 --chmod=644 ${ADDED} /app/${ADDED}`);
+    expect(text).not.toMatch(/^(RUN|USER|ENTRYPOINT|CMD|ENV|HEALTHCHECK)\b/m);
+    expect(parseOverlayFileAttrs('regular file|1001|1001|640', RUNTIME)).toEqual({ uid: 1001, gid: 1001, mode: '640' });
+  });
+  test('refuses symlinks, directories, special bits, group/world-writable, non-numeric or malformed attributes', () => {
+    for (const out of ['symbolic link|0|0|777', 'directory|0|0|755', 'regular file|0|0|4755', 'regular file|0|0|2755', 'regular file|0|0|1755',
+      'regular file|0|0|775', 'regular file|0|0|666', 'regular file|root|root|755', 'regular file|0|0|9755', 'regular file|0|0|', 'regular file|0|0|755|x',
+      'regular file|70000|0|644', 'regular empty file|0|0|644', '', 'garbage']) {
+      expect(() => parseOverlayFileAttrs(out, LAUNCHER), out).toThrow(/regular file|setuid|unsafe or malformed/);
+    }
+  });
+  test('coverage must be exact: modified without a probe, added that exists in base, probes outside the overlay, bad Dockerfile attrs', () => {
+    const ok = { uid: 0, gid: 0, mode: '755' };
+    expect(() => overlayFileAttrs([LAUNCHER], new Set(), {})).toThrow('not probed');
+    expect(() => overlayFileAttrs([ADDED], new Set([ADDED]), { [ADDED]: ok })).toThrow('exists in the base image');
+    expect(() => overlayFileAttrs([LAUNCHER], new Set(), { [LAUNCHER]: ok, [RUNTIME]: ok })).toThrow('outside the overlay');
+    expect(() => overlayFileAttrs([LAUNCHER], new Set(), { [LAUNCHER]: { uid: 0, gid: 0, mode: '777' } })).toThrow('unsafe or malformed');
+    const dock = (attrs: Record<string, unknown>) => autopilotOverlayDockerfile({ baseImageId: B6C, baseTag, files: [LAUNCHER], revision: R, runId: 'enc12i', attrs: attrs as any });
+    expect(() => dock({})).toThrow('has no owner/mode');
+    expect(() => dock({ [LAUNCHER]: { uid: -1, gid: 0, mode: '755' } })).toThrow('unsafe or malformed');
+    expect(() => dock({ [LAUNCHER]: { uid: 0, gid: 0, mode: '0755' } })).toThrow('unsafe or malformed');
+    expect(() => dock({ [LAUNCHER]: { uid: 0, gid: 0, mode: '755; RUN x' } })).toThrow('unsafe or malformed');
+    expect(() => dock({ [LAUNCHER]: ok, [RUNTIME]: ok })).toThrow('outside the overlay');
+  });
+});
+
 describe('autopilotOverlayDockerfile', () => {
   const baseTag = 'autopilot-two-user-runtime:enc-iso-enc12i-base-b6c10cd9a915';
   test('FROM the owned local base tag of the exact run image (never a bare sha256), one COPY per file, labels, no RUN', () => {
-    const text = autopilotOverlayDockerfile({ baseImageId: B6C, baseTag, files: ['src/agent-chat/workspace-e1-nstack-client.ts'], revision: R, runId: 'enc12i' });
+    const text = autopilotOverlayDockerfile({ baseImageId: B6C, baseTag, files: ['src/agent-chat/workspace-e1-nstack-client.ts'], attrs: ROOT644(['src/agent-chat/workspace-e1-nstack-client.ts']), revision: R, runId: 'enc12i' });
     expect(text.split('\n').filter((line) => line && !line.startsWith('#'))).toEqual([
       `FROM ${baseTag}`,
-      'COPY src/agent-chat/workspace-e1-nstack-client.ts /app/src/agent-chat/workspace-e1-nstack-client.ts',
+      'COPY --chown=0:0 --chmod=644 src/agent-chat/workspace-e1-nstack-client.ts /app/src/agent-chat/workspace-e1-nstack-client.ts',
       `LABEL org.opencontainers.image.revision=${R} io.nstack.enc-iso.run=enc12i`,
     ]);
     expect(text).not.toMatch(/^FROM sha256:/m);
@@ -91,14 +133,14 @@ describe('autopilotOverlayDockerfile', () => {
   });
   test('refuses a base tag that is not the owned base tag of that exact image', () => {
     for (const bad of [B6C, 'autopilot-two-user-runtime:enc-iso-enc12i', 'autopilot-two-user-runtime:enc-iso-enc12i-base-000000000000', 'autopilot-two-user-runtime:enc-iso-other-base-b6c10cd9a915'])
-      expect(() => autopilotOverlayDockerfile({ baseImageId: B6C, baseTag: bad, files: ['src/a.ts'], revision: R, runId: 'enc12i' }), bad).toThrow('owned base tag');
+      expect(() => autopilotOverlayDockerfile({ baseImageId: B6C, baseTag: bad, files: ['src/a.ts'], attrs: ROOT644(['src/a.ts']), revision: R, runId: 'enc12i' }), bad).toThrow('owned base tag');
   });
   test('refuses a tag base id, a short revision, unsafe paths and an empty file list', () => {
-    expect(() => autopilotOverlayDockerfile({ baseImageId: 'autopilot:latest', baseTag, files: ['src/a.ts'], revision: R, runId: 'enc12i' })).toThrow('exact image id');
-    expect(() => autopilotOverlayDockerfile({ baseImageId: B6C, baseTag, files: ['src/a.ts'], revision: '1cbc616', runId: 'enc12i' })).toThrow('40-hex');
-    expect(() => autopilotOverlayDockerfile({ baseImageId: B6C, baseTag, files: ['src/../etc/x.ts'], revision: R, runId: 'enc12i' })).toThrow('unsafe');
-    expect(() => autopilotOverlayDockerfile({ baseImageId: B6C, baseTag, files: ['scripts/x.ts'], revision: R, runId: 'enc12i' })).toThrow('unsafe');
-    expect(() => autopilotOverlayDockerfile({ baseImageId: B6C, baseTag, files: [], revision: R, runId: 'enc12i' })).toThrow('at least one');
+    expect(() => autopilotOverlayDockerfile({ baseImageId: 'autopilot:latest', baseTag, files: ['src/a.ts'], attrs: ROOT644(['src/a.ts']), revision: R, runId: 'enc12i' })).toThrow('exact image id');
+    expect(() => autopilotOverlayDockerfile({ baseImageId: B6C, baseTag, files: ['src/a.ts'], attrs: ROOT644(['src/a.ts']), revision: '1cbc616', runId: 'enc12i' })).toThrow('40-hex');
+    expect(() => autopilotOverlayDockerfile({ baseImageId: B6C, baseTag, files: ['src/../etc/x.ts'], attrs: ROOT644(['src/../etc/x.ts']), revision: R, runId: 'enc12i' })).toThrow('unsafe');
+    expect(() => autopilotOverlayDockerfile({ baseImageId: B6C, baseTag, files: ['scripts/x.ts'], attrs: ROOT644(['scripts/x.ts']), revision: R, runId: 'enc12i' })).toThrow('unsafe');
+    expect(() => autopilotOverlayDockerfile({ baseImageId: B6C, baseTag, files: [], attrs: ROOT644([]), revision: R, runId: 'enc12i' })).toThrow('at least one');
   });
 });
 
@@ -212,10 +254,20 @@ describe('enc-iso.ts replace-autopilot wiring (static)', () => {
     expect(b).toContain("'--pull=false'");
     expect(b).not.toMatch(/login|--pull=true|'pull'/);
   });
-  test('S6: a modified file must probe its owner/mode in the run image (no masking default)', () => {
+  test('S6/H66: modified files probe their numeric owner/mode in the exact run image BEFORE the build (no masking default); exact post-build check', () => {
     const b = body('replaceAutopilotPrepare');
     expect(b).not.toContain(".catch(() => 'root:root 644')");
-    expect(b).toContain("added.has(file) ? 'root:root 644'");
+    expect(b).not.toMatch(/\.catch\([^)]*\)\s*;?\s*\n?\s*\}?\s*const attrs/);
+    const probe = b.indexOf("baseAttrs[file] = parseOverlayFileAttrs(await imageProbe(runId, config, recorded, 'stat', ['-c', OVERLAY_STAT_FORMAT, `/app/${file}`]), file);");
+    const plan = b.indexOf('const attrs = overlayFileAttrs(files, added, baseAttrs);');
+    const dockerfile = b.indexOf('autopilotOverlayDockerfile({ baseImageId: recorded, baseTag, files, revision, runId, attrs })');
+    const build = b.indexOf("'docker', 'build'");
+    const post = b.indexOf("parseOverlayFileAttrs(await imageProbe(runId, config, candidate, 'stat', ['-c', OVERLAY_STAT_FORMAT, `/app/${file}`]), file)");
+    expect(probe).toBeGreaterThan(0);
+    expect([probe, plan, dockerfile, build, post].every((v, i, a) => v > 0 && (i === 0 || v > a[i - 1]!))).toBe(true);
+    expect(b).toContain('files.filter((f) => !added.has(f))');
+    expect(b).toContain('if (got.uid !== want.uid || got.gid !== want.gid || got.mode !== want.mode) throw');
+    expect(b).not.toMatch(/'chmod'|'chown'|\bRUN\b/);
   });
   test('neither command touches networks, volumes, the broker, the model or the gate', () => {
     for (const fn of ['replaceAutopilotPrepare', 'replaceAutopilotActivate']) {

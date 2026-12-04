@@ -12,7 +12,7 @@
 //   bun scripts/encryption-isolation/enc-iso.ts down <run>
 //   bun scripts/encryption-isolation/enc-iso.ts snapshot <run> <label>
 //   bun scripts/encryption-isolation/enc-iso.ts replace-autopilot <run> prepare --revision <40-hex Autopilot commit> --expect-files src/a.ts[,...]
-//   bun scripts/encryption-isolation/enc-iso.ts replace-autopilot <run> activate --image <sha256:id> [--recover] --confirm-quiesced
+//   bun scripts/encryption-isolation/enc-iso.ts replace-autopilot <run> activate --image <sha256:id> [--recover | --reasoner pi|deterministic-thread-fact-v1] --confirm-quiesced
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createHash, randomBytes as nodeRandomBytes } from 'node:crypto';
 import { writeVerifiedStream } from './model-fetch';
@@ -23,7 +23,7 @@ import {
   parseDockerPs, parseLabels, parseLsofPorts, relayEnv, runNames, seaweedEnv, storageInitEnv, towerEnv, validateRunId,
   egressPlan, formatForwardRule, LOCAL_MODEL, modelRunArgs, assessModelSmoke, classifyRequiredAdversarial, canonicalWebRoot, parseWebDefines, webEnvText, e1ExecutorEnv,
   MODEL_HOLD_PORT, modelHoldRunArgs, parseHoldLog,
-  autopilotContainerArgs, autopilotOverlayFiles, autopilotOverlayDockerfile, assertReplacementImage, replacementIpCheck,
+  autopilotContainerArgs, autopilotOverlayFiles, autopilotOverlayDockerfile, nextE1Reasoner, e1ReasonerOf, overlayFileAttrs, parseOverlayFileAttrs, OVERLAY_STAT_FORMAT, type OverlayFileAttrs, assertReplacementImage, replacementIpCheck,
   assertExpectedOverlayFiles, replaceAutopilotMode, autopilotBaseTag,
   type AutopilotImageFacts,
   type LiveSnapshot, type ProcessRecord, type RunConfig, type RunResources, type RunSecrets,
@@ -1110,7 +1110,13 @@ async function replaceAutopilotPrepare(runId: string, revision: string, expectFi
   await must(['docker', 'tag', recorded, baseTag]);
   updateState(runId, (next) => { next.extraImages = { ...(next.extraImages ?? {}), [baseTag]: recorded }; });
   if (await imageIdOf(baseTag) !== recorded) throw new Error(`base tag ${baseTag} does not name the recorded run image before the build`);
-  writeFileSync(join(context, 'Dockerfile'), autopilotOverlayDockerfile({ baseImageId: recorded, baseTag, files, revision, runId }));
+  // H66: probe the exact owned run image BEFORE the build: every modified path must be a safe regular file; its numeric owner/mode is kept.
+  const baseAttrs: Record<string, OverlayFileAttrs> = {};
+  for (const file of files.filter((f) => !added.has(f))) {
+    baseAttrs[file] = parseOverlayFileAttrs(await imageProbe(runId, config, recorded, 'stat', ['-c', OVERLAY_STAT_FORMAT, `/app/${file}`]), file);
+  }
+  const attrs = overlayFileAttrs(files, added, baseAttrs);
+  writeFileSync(join(context, 'Dockerfile'), autopilotOverlayDockerfile({ baseImageId: recorded, baseTag, files, revision, runId, attrs }));
   writeFileSync(join(context, '.dockerignore'), '**\n!Dockerfile\n!src/**\n');
   const tag = `${n.autopilotImage}-candidate-${revision.slice(0, 12)}`;
   log(`building overlay image ${tag} (FROM ${baseTag} = ${recorded}, ${files.length} runtime file(s), no network)`);
@@ -1127,12 +1133,12 @@ async function replaceAutopilotPrepare(runId: string, revision: string, expectFi
   for (const file of files) {
     const sum = (await imageProbe(runId, config, candidate, 'sha256sum', [`/app/${file}`])).split(/\s+/)[0];
     if (sum !== digests[file]) throw new Error(`overlay file ${file} in the candidate does not match ${revision}`);
-    const owner = await imageProbe(runId, config, candidate, 'stat', ['-c', '%U:%G %a', `/app/${file}`]);
-    // A modified file must keep the run image's owner/mode; an added file gets the original build's root-owned 644.
-    const was = added.has(file) ? 'root:root 644' : await imageProbe(runId, config, state.image.id, 'stat', ['-c', '%U:%G %a', `/app/${file}`]);
-    if (owner !== was) throw new Error(`overlay file ${file} owner/mode ${owner} differs from the run image (${was})`);
+    // H66: exact numeric post-build check: a regular file with the expected uid/gid/mode (modified = verified base attrs, added = root:root 0644).
+    const got = parseOverlayFileAttrs(await imageProbe(runId, config, candidate, 'stat', ['-c', OVERLAY_STAT_FORMAT, `/app/${file}`]), file);
+    const want = attrs[file]!;
+    if (got.uid !== want.uid || got.gid !== want.gid || got.mode !== want.mode) throw new Error(`overlay file ${file} owner/mode ${got.uid}:${got.gid} ${got.mode} differs from the expected ${want.uid}:${want.gid} ${want.mode}`);
   }
-  const record = { at: new Date().toISOString(), runId, activeRevision: active, revision, baseImage: recorded, baseTag, candidate, tag, files: digests, current, facts };
+  const record = { at: new Date().toISOString(), runId, activeRevision: active, revision, baseImage: recorded, baseTag, candidate, tag, files: digests, attrs, current, facts };
   writeFileSync(join(p.evidence, `replace-autopilot-prepare-${revision.slice(0, 12)}.json`), JSON.stringify(record, null, 2) + '\n');
   log(`candidate ${candidate} verified (revision, user ${facts.user} ${facts.uid}:${facts.gid}, pi, node, files); activate with: replace-autopilot ${runId} activate --image ${candidate} --confirm-quiesced`);
 }
@@ -1141,7 +1147,7 @@ async function replaceAutopilotPrepare(runId: string, revision: string, expectFi
  * Replaces exactly the owned Autopilot container and its sidecar with a prepared (or backed-up) run image, or with --recover
  * brings the Autopilot back on the recorded run image after a failed activation (run tag and recorded revision unchanged).
  */
-async function replaceAutopilotActivate(runId: string, image: string, quiesced: boolean, recover: boolean) {
+async function replaceAutopilotActivate(runId: string, image: string, quiesced: boolean, recover: boolean, reasonerFlag?: string) {
   if (!quiesced) throw new Error('activate requires --confirm-quiesced: workflow/browser runs terminal and old bot work quarantined');
   const { config } = load(runId) as { config: ReplaceConfig };
   const n = config.names;
@@ -1155,6 +1161,11 @@ async function replaceAutopilotActivate(runId: string, image: string, quiesced: 
   const recorded = state.image.id;
   const known = Object.values(state.extraImages ?? {});
   const mode = replaceAutopilotMode({ image, recorded, known, recover });
+  // H67: the replacement's reasoning mode (validated before any change); recorded in run.json only after a valid start.
+  const fromReasoner = e1ReasonerOf(config);
+  const targetReasoner = nextE1Reasoner({ recorded: config.e1Reasoner, flag: reasonerFlag, recover, e1Executor: Boolean(config.e1Executor) });
+  const activationConfig: ReplaceConfig = { ...config };
+  if (targetReasoner) activationConfig.e1Reasoner = targetReasoner; else delete activationConfig.e1Reasoner;
   const current = await autopilotImageFacts(runId, config, recorded);
   const target = mode === 'replace' ? await autopilotImageFacts(runId, config, image) : current;
   if (mode === 'replace') assertReplacementImage(current, target, target.revision);
@@ -1190,7 +1201,7 @@ async function replaceAutopilotActivate(runId: string, image: string, quiesced: 
   if (fwdRow) await must(['docker', 'rm', '-fv', fwdRow.id]);
   updateState(runId, (next) => { delete next.containers[n.autopilot]; delete next.containers[n.forwarder]; });
   await dockerRunOwned(runId, n.autopilot, autopilotContainerArgs({
-    config, modelKeyPath: modelKeyPath(runId), runtimeUser: config.e1Executor ? { uid: target.uid, gid: target.gid } : null, image,
+    config: activationConfig, modelKeyPath: modelKeyPath(runId), runtimeUser: config.e1Executor ? { uid: target.uid, gid: target.gid } : null, image,
   }));
   const apId = loadState(runId).containers[n.autopilot]!;
   try {
@@ -1220,7 +1231,9 @@ async function replaceAutopilotActivate(runId: string, image: string, quiesced: 
 
   // Valid start. replace: the run tag now names the new image; record identity and revision. recover: nothing moves.
   const saved = load(runId).config as ReplaceConfig;
-  const entry = { at: new Date().toISOString(), mode, fromRevision: saved.sources.autopilotRevision, fromImage: recorded, toRevision: target.revision, toImage: image };
+  const entry = { at: new Date().toISOString(), mode, fromRevision: saved.sources.autopilotRevision, fromImage: recorded, toRevision: target.revision, toImage: image,
+    fromReasoner, toReasoner: e1ReasonerOf({ e1Reasoner: targetReasoner }) };
+  if (targetReasoner) saved.e1Reasoner = targetReasoner; else delete saved.e1Reasoner;
   if (mode === 'replace') {
     await must(['docker', 'tag', image, n.autopilotImage]);
     updateState(runId, (next) => { next.image = { tag: n.autopilotImage, id: image }; });
@@ -1262,8 +1275,8 @@ try {
     if (rest[0] === 'prepare') {
       const expect = flags.get('expect-files');
       await replaceAutopilotPrepare(runId, flags.get('revision') ?? '', expect === undefined ? null : expect.split(',').filter(Boolean));
-    } else if (rest[0] === 'activate') await replaceAutopilotActivate(runId, flags.get('image') ?? '', flags.has('confirm-quiesced'), flags.has('recover'));
-    else throw new Error('replace-autopilot needs prepare --revision <commit> --expect-files <src files> or activate --image <sha256:id> [--recover] --confirm-quiesced');
+    } else if (rest[0] === 'activate') await replaceAutopilotActivate(runId, flags.get('image') ?? '', flags.has('confirm-quiesced'), flags.has('recover'), flags.get('reasoner'));
+    else throw new Error('replace-autopilot needs prepare --revision <commit> --expect-files <src files> or activate --image <sha256:id> [--recover | --reasoner pi|deterministic-thread-fact-v1] --confirm-quiesced');
   }
   else if (command === 'model-fetch') await modelFetch(runId);
   else if (command === 'model-smoke') await modelSmoke(runId);

@@ -30,6 +30,14 @@ export class Session {
     return out.slice(0, 600);
   }
 
+  /** H67: a step that cannot be exercised in the recorded mode: recorded 'untested' with the reason, body never run, no halt (never a pass). */
+  notApplicable(id: string, reason: string) {
+    if (!STEPS.some((s) => s.id === id)) throw new Error(`unknown step ${id}`);
+    if (this.results.has(id)) throw new Error(`step ${id} already recorded`);
+    this.results.set(id, 'untested');
+    this.rows.push({ id, title: STEPS.find((s) => s.id === id)!.title, status: 'untested', detail: reason, at: new Date().toISOString() });
+  }
+
   async step(id: string, body: () => Promise<string | void>, options: { always?: boolean } = {}) {
     const spec = STEPS.find((s) => s.id === id);
     if (!spec) throw new Error(`unknown step ${id}`);
