@@ -1,3 +1,4 @@
+import { inspectWorkspaceResourcePrincipal } from '../app-data/core-authority';
 import { verifyEditSessionEngine } from '../app-data/edit-sessions';
 import { canonicalWorkspaceId } from '../app-data/workspace-context';
 import { inspectCoreResourceHierarchy } from '../app-data/core-resource-transactions';
@@ -25,6 +26,7 @@ export async function coreCapabilities(workspace:string,actor:string) {
   const hierarchy=await inspectCoreResourceHierarchy(sql);
   const features=[
    {id:'app-installation.v1',version:1,ready:!!tables.approvals&&!!engine.writer},
+   {id:'app-resource-workspace-principal.v1',version:1,ready:await inspectWorkspaceResourcePrincipal(sql)},
    {id:'app-resources.v1',version:1,ready:!!tables.resources&&!!tables.grants},
    {id:'app-resource-hierarchy.v1',version:1,ready:hierarchy.ready},
    {id:'app-edit-sessions.v1',version:1,ready:editSessions},

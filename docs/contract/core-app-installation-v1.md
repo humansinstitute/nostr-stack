@@ -135,3 +135,30 @@ app-owned. The kernel neither manufactures a recovery record nor understands
 application table names. The reusable signed HTTP fixture is
 `tests/app-data-edit-sessions.test.ts`; it requires an explicitly owned local
 `CORE_FIXTURE_DATABASE_URL` and creates/drops its own database.
+
+
+## Explicit workspace audiences and effective resource permissions
+
+`app-resource-workspace-principal.v1` negotiates the installed database principal
+checks. A resource manager can explicitly submit
+`{principal_type:"workspace",principal_id:<this workspace UUID>,read,write,manage}`
+in the existing signed grant replacement or resource transaction. The audience
+is evaluated against current membership on every request, including members who
+join later; removing membership immediately denies access. A namespace, app
+connection, resource creation or schema installation never creates this grant or
+membership. Foreign workspace IDs are refused by both service validation and a
+database check. Existing actor/group grants remain unchanged.
+
+GET `resources/graph` and `resources/{id}` include
+`effective_permissions:{read:boolean,write:boolean,manage:boolean}` on visible
+resources, computed under the same authority locks with direct grants, explicit
+workspace grants, current groups and per-edge inheritance. Read access never
+implies write or manage. Link-only hidden ancestors carry only IDs/parent links,
+without these fields or content metadata. Graph enumeration computes three
+bounded permission sets, rather than querying each resource separately. Move
+previews include the effect of explicit workspace audiences on current members.
+
+These primitives support shared document canvases and inventory team boards.
+They contain no application workflow and do not widen access unless a current
+resource manager signs the explicit change. Resource management never grants
+workspace ownership or membership administration.

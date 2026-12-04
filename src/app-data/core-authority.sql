@@ -45,6 +45,19 @@ CREATE TABLE IF NOT EXISTS nstack_app_resource_grants (
    OR (principal_type='group' AND group_id=principal_id AND group_id IS NOT NULL AND actor_id IS NULL)),
  CHECK(can_read OR can_write OR can_manage)
 );
+-- Additive explicit workspace audience. Existing actor/group grants are unchanged;
+-- no grant is inserted and no workspace membership is created by this migration.
+DO $$ BEGIN
+ IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='nstack_app_resource_grants'::regclass AND conname='core_resource_principal_types') THEN
+  ALTER TABLE nstack_app_resource_grants DROP CONSTRAINT nstack_app_resource_grants_principal_type_check;
+  ALTER TABLE nstack_app_resource_grants DROP CONSTRAINT nstack_app_resource_grants_check;
+  ALTER TABLE nstack_app_resource_grants ADD CONSTRAINT core_resource_principal_types CHECK(principal_type IN ('actor','group','workspace'));
+  ALTER TABLE nstack_app_resource_grants ADD CONSTRAINT core_resource_principal_scope CHECK(
+   (principal_type='actor' AND actor_id=principal_id AND actor_id IS NOT NULL AND group_id IS NULL)
+   OR (principal_type='group' AND group_id=principal_id AND group_id IS NOT NULL AND actor_id IS NULL)
+   OR (principal_type='workspace' AND principal_id=workspace_id AND actor_id IS NULL AND group_id IS NULL));
+ END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS nstack_app_resource_grants_principal
  ON nstack_app_resource_grants(workspace_id,app_npub,principal_type,principal_id,resource_id);
 -- Authority changes invalidate the same sync cursor access generation as app rows.

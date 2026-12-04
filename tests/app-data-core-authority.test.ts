@@ -7,7 +7,7 @@ import { Hono } from 'hono';
 import { ensureCoreSchema } from '../src/schema/core-schema';
 import { setDb } from '../src/db';
 import { appResourcesRouter } from '../src/routes/app-resources';
-import { allowedCoreContainers, coreManage, corePermission, createCoreResource, lockCoreAuthority, readCoreResource, replaceCoreResourceGrants } from '../src/app-data/core-authority';
+import { inspectWorkspaceResourcePrincipal, allowedCoreContainers, coreManage, corePermission, createCoreResource, lockCoreAuthority, readCoreResource, replaceCoreResourceGrants } from '../src/app-data/core-authority';
 
 const fixture = process.env.CORE_FIXTURE_DATABASE_URL;
 if (fixture && (!['localhost', '127.0.0.1'].includes(new URL(fixture).hostname) || !new URL(fixture).pathname.startsWith('/core_fixture'))) throw Error('Only explicit disposable local core_fixture database allowed');
@@ -78,6 +78,7 @@ describe.skipIf(!fixture)('app-neutral resource authority', () => {
     expect((await replaceCoreResourceGrants(ctx(), id, body, sql)).replayed).toBe(true);
     expect(await permission('member', 'resource.read')).toBe(true);
     expect(await permission('member', 'resource.write')).toBe(false);
+    expect((await readCoreResource(ctx('member'),id,sql)).resource.effective_permissions).toEqual({read:true,write:false,manage:false});
     expect(await permission('member', 'workspace.manage')).toBe(false);
     const visible = await sql.begin(async tx => { await lockCoreAuthority(tx as any); return allowedCoreContainers(tx as any, ctx('member'), 'resource.read'); });
     expect(visible).toEqual([id]);
@@ -101,6 +102,13 @@ describe.skipIf(!fixture)('app-neutral resource authority', () => {
     expect((await request('owner', 'GET', fresh + '/grants')).body.grants).toEqual(grant.grants);
     expect((await request('member', 'GET', fresh + '/grants')).status).toBe(404);
     expect((await request('member', 'POST', fresh + '/grants', { expected_revision: '2', grants: [] })).status).toBe(404);
+  });
+  test('workspace-principal negotiation requires the installed validated namespace constraint',async()=>{
+    expect(await inspectWorkspaceResourcePrincipal(sql)).toBe(true);
+    const [scope]=await sql`SELECT pg_get_constraintdef(oid) AS definition FROM pg_constraint WHERE conrelid='nstack_app_resource_grants'::regclass AND conname='core_resource_principal_scope'`;
+    await sql.unsafe('ALTER TABLE nstack_app_resource_grants DROP CONSTRAINT core_resource_principal_scope');
+    try{expect(await inspectWorkspaceResourcePrincipal(sql)).toBe(false);}finally{await sql.unsafe('ALTER TABLE nstack_app_resource_grants ADD CONSTRAINT core_resource_principal_scope '+scope.definition);}
+    expect(await inspectWorkspaceResourcePrincipal(sql)).toBe(true);
   });
   test('revocation mutation cannot pass an admitted resource read transaction', async () => {
     let admitted!: () => void, release!: () => void;

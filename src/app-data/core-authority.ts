@@ -70,6 +70,7 @@ function permitted(column: string, actorParameter: string, permissionParameter: 
   return `(r.owner_actor_id=${actorParameter} OR EXISTS(SELECT 1 FROM ancestors a JOIN nstack_app_resource_grants g
     ON g.workspace_id=r.workspace_id AND g.app_npub=r.app_npub AND g.resource_id=a.ancestor_id
     WHERE a.resource_id=r.id AND g.${column} AND ((g.principal_type='actor' AND g.actor_id=${actorParameter})
+      OR (g.principal_type='workspace' AND g.principal_id=r.workspace_id)
       OR (g.principal_type='group' AND EXISTS(SELECT 1 FROM flightdeck_pg_group_memberships m
         WHERE m.workspace_id=r.workspace_id AND m.group_id=g.group_id AND m.actor_id=${actorParameter})))))
     AND NOT EXISTS(SELECT 1 FROM ancestors a WHERE a.resource_id=r.id AND (a.cycle OR
@@ -129,7 +130,7 @@ export async function createCoreResource(ctx: CoreAuthorityContext, id: string, 
     return { resource: serializeCoreResource(created), replayed: false };
   });
 }
-interface Grant { principal_type: 'actor' | 'group'; principal_id: string; read: boolean; write: boolean; manage: boolean }
+interface Grant { principal_type: 'actor' | 'group' | 'workspace'; principal_id: string; read: boolean; write: boolean; manage: boolean }
 function grants(input: unknown): { expected_revision: string; grants: Grant[] } {
   fields(input, ['expected_revision', 'grants']);
   const body = input as any;
@@ -138,7 +139,7 @@ function grants(input: unknown): { expected_revision: string; grants: Grant[] } 
   const seen = new Set<string>();
   for (const grant of body.grants) {
     fields(grant, ['principal_type', 'principal_id', 'read', 'write', 'manage']);
-    if (!['actor', 'group'].includes(grant.principal_type) || !uuid(grant.principal_id)
+    if (!['actor', 'group', 'workspace'].includes(grant.principal_type) || !uuid(grant.principal_id)
       || ['read', 'write', 'manage'].some(k => typeof grant[k] !== 'boolean') || !(grant.read || grant.write || grant.manage)) fail('bad_grant');
     const key = grant.principal_type + ':' + grant.principal_id.toLowerCase();
     if (seen.has(key)) fail('duplicate_grant');
@@ -162,6 +163,7 @@ export async function replaceCoreResourceGrantsInTransaction(db: Db, ctx: CoreAu
     for (const grant of body.grants) {
       const found = grant.principal_type === 'actor'
         ? await db`SELECT 1 FROM flightdeck_pg_workspace_memberships WHERE workspace_id=${ctx.workspace} AND actor_id=${grant.principal_id}`
+        : grant.principal_type==='workspace' ? (grant.principal_id===ctx.workspace?[{allowed:true}]:[])
         : await db`SELECT 1 FROM flightdeck_pg_groups WHERE workspace_id=${ctx.workspace} AND id=${grant.principal_id}`;
       if (!found.length) fail('unavailable', 404);
     }
@@ -178,7 +180,7 @@ export async function readCoreResource(ctx: CoreAuthorityContext, id: string, sq
   return resourceTransaction(ctx, false, sql, async db => {
     if (!await corePermission(db, ctx, 'resource.read', id)) fail('unavailable', 404);
     const [row] = await db`SELECT * FROM nstack_app_resources WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND id=${id}`;
-    return { resource: serializeCoreResource(row) };
+    return { resource: {...serializeCoreResource(row),effective_permissions:{read:true,write:await corePermission(db,ctx,'resource.write',id),manage:await corePermission(db,ctx,'resource.manage',id)}} };
   });
 }
 export async function readCoreResourceGrants(ctx: CoreAuthorityContext, id: string, sql: Db = getDb()) {
@@ -192,4 +194,15 @@ export async function readCoreResourceGrants(ctx: CoreAuthorityContext, id: stri
     if (entries.length > CORE_RESOURCE_GRANT_LIMIT) fail('grant_limit', 409);
     return { resource: serializeCoreResource(row), grants: entries };
   });
+}
+
+/** Negotiation checks the installed cross-namespace backstop, not just the new
+ * application code. Workspace audience remains explicit and membership-bound. */
+export async function inspectWorkspaceResourcePrincipal(sql:Db) {
+ const [present]=await sql`SELECT to_regclass('public.nstack_app_resource_grants')::text AS grants`;
+ if(!present?.grants)return false;
+ const constraints=await sql`SELECT conname,convalidated,pg_get_constraintdef(oid) AS definition FROM pg_constraint
+  WHERE conrelid='public.nstack_app_resource_grants'::regclass AND conname IN ('core_resource_principal_types','core_resource_principal_scope')`;
+ return constraints.length===2&&constraints.every(c=>c.convalidated&&c.definition.includes('workspace'))&&
+  constraints.some(c=>c.conname==='core_resource_principal_scope'&&c.definition.includes('principal_id = workspace_id')&&c.definition.includes('actor_id IS NULL')&&c.definition.includes('group_id IS NULL'));
 }

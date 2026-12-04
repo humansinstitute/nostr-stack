@@ -119,7 +119,7 @@ function descendants(resources: Map<string,Resource>, root: string) {
   });
 }
 interface GrantImage { resource_id: string; actor_id: string; read: boolean; write: boolean; manage: boolean }
-function effective(resources: Map<string,Resource>, members: any[], grants: any[], groups: any[], targets: Resource[]): GrantImage[] {
+function effective(workspace:string,resources: Map<string,Resource>, members: any[], grants: any[], groups: any[], targets: Resource[]): GrantImage[] {
   const byActor = new Map<string, Set<string>>();
   for (const member of members) byActor.set(member.actor_id, new Set());
   for (const link of groups) byActor.get(link.actor_id)?.add(link.group_id);
@@ -131,7 +131,7 @@ function effective(resources: Map<string,Resource>, members: any[], grants: any[
     let current: Resource | undefined = resource;
     const inherited = new Set<Permission>(['read','write','manage']);
     while (current) {
-      for (const grant of direct.get(current.id) ?? []) if (grant.principal_type === 'actor' ? grant.actor_id === member.actor_id : byActor.get(member.actor_id)?.has(grant.group_id)) {
+      for (const grant of direct.get(current.id) ?? []) if (grant.principal_type === 'workspace' ? grant.principal_id === workspace : grant.principal_type === 'actor' ? grant.actor_id === member.actor_id : byActor.get(member.actor_id)?.has(grant.group_id)) {
         for (const permission of ['read','write','manage'] as Permission[]) if (inherited.has(permission) && grant['can_' + permission]) permissions[permission] = true;
       }
       for (const permission of inherited) if (!current.inherit_permissions.includes(permission)) inherited.delete(permission);
@@ -155,7 +155,7 @@ async function previewLocked(sql: Db, ctx: Context, id: string, target: string |
   const ids = [...new Set([...resources.keys()])];
   const grants = await sql`SELECT * FROM nstack_app_resource_grants WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND resource_id=ANY(${ids}::uuid[]) ORDER BY resource_id,principal_type,principal_id LIMIT ${CORE_RESOURCE_LIMIT * 256 + 1}`;
   if (grants.length > CORE_RESOURCE_LIMIT * 256) fail('resource_preview_limit',413);
-  const before = effective(resources,members,grants,groups,affected), after = effective(moved,members,grants,groups,affected.map(row=>moved.get(row.id)!));
+  const before = effective(ctx.workspace,resources,members,grants,groups,affected), after = effective(ctx.workspace,moved,members,grants,groups,affected.map(row=>moved.get(row.id)!));
   const index = (entries: GrantImage[]) => new Map(entries.map(row=>[row.resource_id+':'+row.actor_id,row]));
   const prior = index(before), next = index(after), gained: GrantImage[] = [], lost: GrantImage[] = [];
   for (const key of new Set([...prior.keys(),...next.keys()])) {
@@ -181,11 +181,12 @@ export async function previewCoreResourceMove(ctx:Context,id:string,input:unknow
 export async function readCoreResourceGraph(ctx:Context,sql:Db=getDb()) {
   return held(ctx,false,sql,async db => {
     const resources = await graph(db,ctx);
-    const read = await allowedCoreContainers(db,ctx,'resource.read'), manage = await allowedCoreContainers(db,ctx,'resource.manage');
+    const read = await allowedCoreContainers(db,ctx,'resource.read'), write=await allowedCoreContainers(db,ctx,'resource.write'), manage = await allowedCoreContainers(db,ctx,'resource.manage');
+    const reads=new Set(read),writes=new Set(write),manages=new Set(manage);
     const visible = new Set([...read,...manage]), links = new Set<string>();
     for (const id of visible) { let parent = resources.get(id)?.parent_resource_id; while (parent) { if (!visible.has(parent)) links.add(parent); parent=resources.get(parent)?.parent_resource_id; } }
     return {workspace_id:ctx.workspace,app_npub:ctx.app,access_revision:await accessRevision(db,ctx),
-      resources:[...visible].sort().map(id=>serializeCoreResource(resources.get(id)!)),
+      resources:[...visible].sort().map(id=>({...serializeCoreResource(resources.get(id)!),effective_permissions:{read:reads.has(id),write:writes.has(id),manage:manages.has(id)}})),
       ancestor_links:[...links].sort().map(id=>({id,parent_resource_id:resources.get(id)!.parent_resource_id,link_only:true}))};
   });
 }
