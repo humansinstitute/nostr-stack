@@ -4119,3 +4119,14 @@ export interface AppRowsV1Row {
 
 /** Initial local setup only. Explicit assignment uses code possession; subsequent admin requests require NIP-98. */
 export interface InstallationClaimInput { code: string; admin_npub?: string }
+
+/** Explicit private-origin publication, finalized with an exact target row
+ * mutation in the same resources/transaction. No caller resource override. */
+export interface AppObjectPublishOperation {
+  kind: 'object_publish';
+  source_table: string;
+  source_key: string;
+  object_id: string;
+  table: string;
+  key: string;
+}

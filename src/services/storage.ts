@@ -557,6 +557,7 @@ export async function storageObjectsByHash(hash: string) {
   return getDb()<V4StorageObject[]>`
     SELECT * FROM v4_storage_objects
     WHERE sha256_hex = ${hash} AND sha256_verified_etag IS NOT NULL AND completed_at IS NOT NULL
+      AND COALESCE((to_jsonb(v4_storage_objects)->>'core_resource_bound')::boolean,false)=false
     ORDER BY id
   `;
 }

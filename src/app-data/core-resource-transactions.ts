@@ -1,3 +1,4 @@
+import { publishResourceObject } from './resource-storage';
 import { validateEditSessionProof } from './edit-sessions';
 import { normalizeWorkspaceContext } from './workspace-context';
 import { getDb } from '../db';
@@ -21,7 +22,8 @@ interface Move { kind: 'resource_move'; resource_id: string; parent_resource_id:
 interface Grants { kind: 'resource_grants'; resource_id: string; expected_revision: string; grants: unknown[] }
 interface Row { kind: 'row_insert' | 'row_update' | 'row_delete'; table: string; key: string; expected_row_version: string; data?: object; container_id?: string }
 interface Assert {kind:'edit_session_assert';table:string;key:string;lease_id:string;lease_token:string;editor_session_id:string}
-type Op = Create | Move | Grants | Row | Assert;
+type Publish = import('../types').AppObjectPublishOperation;
+type Op = Create | Move | Grants | Row | Assert | Publish;
 interface Input { client_mutation_id: string; expected_access_revision: string; ops: Op[] }
 function mask(value: unknown): asserts value is Permission[] {
   if (!Array.isArray(value) || value.length > 3 || new Set(value).size !== value.length || value.some(v => !['read','write','manage'].includes(v))) fail('bad_inheritance_mask');
@@ -47,6 +49,10 @@ export function validateCoreResourceTransaction(input: unknown): Input {
         fields(op,['kind','resource_id','expected_revision','grants']);
         if (!uuid(op.resource_id) || !decimal(op.expected_revision) || op.expected_revision === '0' || !Array.isArray(op.grants)) fail('bad_resource_grants');
         break;
+      case 'object_publish':
+        fields(op,['kind','source_table','source_key','object_id','table','key']);
+        if(!uuid(op.object_id)||[op.table,op.source_table].some(v=>typeof v!=='string'||!/^[a-z][a-z0-9_]{0,62}$/.test(v))||[op.key,op.source_key].some(v=>typeof v!=='string'||!/^[A-Za-z0-9._:-]{1,128}$/.test(v)))fail('bad_object_publication');
+        break;
       case 'edit_session_assert':
         fields(op,['kind','table','key','lease_id','lease_token','editor_session_id']);
         validateEditSessionProof({lease_id:op.lease_id,lease_token:op.lease_token,editor_session_id:op.editor_session_id});
@@ -63,7 +69,7 @@ export function validateCoreResourceTransaction(input: unknown): Input {
   }
   const moves = body.ops.filter(op => op.kind === 'resource_move');
   if (moves.length && (moves.length !== 1 || body.ops[0].kind !== 'resource_move' || body.ops.slice(1).some(op => !op.kind.startsWith('row_')&&op.kind!=='edit_session_assert'))) fail('move_must_precede_rows');
-  return {...body,ops:body.ops.map(op=>op.kind.startsWith('row_')||op.kind==='edit_session_assert'?op:{...op,resource_id:(op as Create|Move|Grants).resource_id.toLowerCase(),...('parent_resource_id' in op?{parent_resource_id:op.parent_resource_id===null?null:op.parent_resource_id.toLowerCase()}: {})}) as Op[]};
+  return {...body,ops:body.ops.map(op=>op.kind.startsWith('row_')||op.kind==='edit_session_assert'||op.kind==='object_publish'?op:{...op,resource_id:(op as Create|Move|Grants).resource_id.toLowerCase(),...('parent_resource_id' in op?{parent_resource_id:op.parent_resource_id===null?null:op.parent_resource_id.toLowerCase()}: {})}) as Op[]};
 }
 async function accessRevision(sql: Db, ctx: Context) {
   const [row] = await sql`SELECT access_revision::text AS value FROM flightdeck_pg_record_clock WHERE workspace_id=${ctx.workspace}`;
@@ -199,7 +205,8 @@ export async function transactCoreResources(ctx:Context,input:unknown,sql:Db=get
       if (receipt.request_sha256 !== checksum) fail('resource_mutation_reused',409);
       const results=[];
       for (const op of body.ops) {
-        if(op.kind==='edit_session_assert'){await authorizeCoreAppRecord(db,ctx,op.table,op.key,true);results.push({kind:op.kind,table:op.table,key:op.key});}
+        if(op.kind==='object_publish')results.push(await publishResourceObject(db,ctx,op,true));
+        else if(op.kind==='edit_session_assert'){await authorizeCoreAppRecord(db,ctx,op.table,op.key,true);results.push({kind:op.kind,table:op.table,key:op.key});}
         else if (op.kind.startsWith('row_')) results.push({kind:op.kind,...await readCoreResourceTransactionRow(db,ctx,(op as Row).table,(op as Row).key)});
         else {
           const item = op as Create|Move|Grants;
@@ -221,6 +228,7 @@ export async function transactCoreResources(ctx:Context,input:unknown,sql:Db=get
     const results=[];
     const proofs=new Map<string,Assert>();
     for (const op of body.ops) {
+      if(op.kind==='object_publish') {results.push(null);continue;}
       if(op.kind==='edit_session_assert'){
         await assertCoreEditSession(db,ctx,op.table,op.key,{lease_id:op.lease_id,lease_token:op.lease_token,editor_session_id:op.editor_session_id});
         proofs.set(op.table+'\0'+op.key,op);results.push({kind:op.kind,table:op.table,key:op.key});
@@ -250,6 +258,12 @@ export async function transactCoreResources(ctx:Context,input:unknown,sql:Db=get
         const edit_session=asserted?{lease_id:asserted.lease_id,lease_token:asserted.lease_token,editor_session_id:asserted.editor_session_id}:undefined;
         results.push({kind:op.kind,...await applyCoreResourceRowOperation(db,ctx,{...row,kind:row.kind.slice(4),edit_session})});
       }
+    }
+    // Successful row operations (including protected-head lease/CAS) precede
+    // durable attachments; any failure here rolls the entire transaction back.
+    for(const [index,op] of body.ops.entries()) if(op.kind==='object_publish'){
+      if(!body.ops.some(row=>(row.kind==='row_insert'||row.kind==='row_update')&&row.table===op.table&&row.key===op.key))fail('publication_requires_target_mutation',409);
+      results[index]=await publishResourceObject(db,ctx,op);
     }
     const result={status:'committed',client_mutation_id:body.client_mutation_id,access_revision:await accessRevision(db,ctx),results,replayed:false};
     if(Buffer.byteLength(JSON.stringify(result))>8_388_608)fail('resource_transaction_result_limit',413);

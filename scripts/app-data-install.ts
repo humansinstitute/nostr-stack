@@ -14,6 +14,7 @@ try {
   await tx.unsafe(`GRANT CREATE ON DATABASE "${db.name.replaceAll('"','""')}" TO nstack_app_owner`);
   const [coreMarker]=await tx`SELECT to_regclass('public.nstack_core_installation')::text AS present`;
   const core=Boolean(coreMarker?.present);
+  if(core) await tx.unsafe(readFileSync(new URL('../src/app-data/resource-storage.sql',import.meta.url),'utf8'));
   const authority=core?['flightdeck_pg_workspaces','flightdeck_pg_actors','flightdeck_pg_workspace_memberships','flightdeck_pg_groups','flightdeck_pg_group_memberships','flightdeck_pg_group_edges','nstack_app_resources','nstack_app_resource_grants']:['flightdeck_pg_workspaces','flightdeck_pg_actors','flightdeck_pg_workspace_memberships','flightdeck_pg_channels','flightdeck_pg_scopes','flightdeck_pg_permission_grants','flightdeck_pg_permission_definitions','flightdeck_pg_groups','flightdeck_pg_group_memberships','flightdeck_pg_group_edges','flightdeck_pg_daily_scope_agent_access','workspace_apps'];
   await tx.unsafe(`GRANT SELECT ON ${authority.join(',')} TO nstack_app_owner,nstack_app_runtime`);
   await tx.unsafe(`GRANT SELECT,INSERT,UPDATE,DELETE ON flightdeck_pg_record_clock,flightdeck_pg_record_journal,flightdeck_pg_record_current,flightdeck_pg_record_heads TO nstack_app_owner`);

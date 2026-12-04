@@ -1,3 +1,4 @@
+import { inspectPrivateObjectStorage } from '../app-data/resource-storage';
 import { inspectWorkspaceResourcePrincipal } from '../app-data/core-authority';
 import { verifyEditSessionEngine } from '../app-data/edit-sessions';
 import { canonicalWorkspaceId } from '../app-data/workspace-context';
@@ -24,6 +25,7 @@ export async function coreCapabilities(workspace:string,actor:string) {
   try {await verifyRevisionHistoryEngine(sql);history=true;}catch(e:any){if(e?.code!=='revision_history_unavailable')throw e;}
   let editSessions=false;try{await verifyEditSessionEngine(sql);editSessions=true;}catch(e:any){if(e?.code!=='edit_sessions_unavailable')throw e;}
   const hierarchy=await inspectCoreResourceHierarchy(sql);
+  const objects=await inspectPrivateObjectStorage(sql);
   const features=[
    {id:'app-installation.v1',version:1,ready:!!tables.approvals&&!!engine.writer},
    {id:'app-resource-workspace-principal.v1',version:1,ready:await inspectWorkspaceResourcePrincipal(sql)},
@@ -33,6 +35,8 @@ export async function coreCapabilities(workspace:string,actor:string) {
    {id:'app-row-history.v1',version:1,ready:history},
    {id:'app-signed-envelopes.v1',version:1,ready:!!engine.writer},
    {id:'app-resource-storage.v1',version:1,ready:!!tables.objects&&!!tables.resources&&!!engine.writer},
+   {id:'app-owner-storage.v1',version:1,ready:objects.owner&&!!engine.writer},
+   {id:'app-object-publication.v1',version:1,ready:objects.publication&&hierarchy.ready&&editSessions&&!!engine.writer},
    {id:'workspace-authority.v1',version:1,ready:!!tables.authority},
   ];
   return {contract:'nstack-core-capabilities-v1',workspace_id:workspace,ready:features.every(f=>f.ready),features,

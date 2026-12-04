@@ -63,7 +63,7 @@ GET `tables/{table}/rows/{key}/history?after_version=0&limit=50` uses current ro
 
 Under the same app base, POST `tables/{table}/rows/{key}/objects` prepares bounded bytes for an existing resource-scoped row using exact mutation ID, digest, length, filename and content type. Signed PUT `.../objects/{objectId}` stores the exact bytes and completes metadata. GET rechecks current live row/resource authority and verifies digest/length before returning an attachment. No presigned or public URL bypasses later authorization. Upload retries are identity-preserving; legacy object helpers refuse these bound objects even for their uploader.
 
-Objects are bounded to 8 MiB and admitted reads hold authority locks through retrieval. Applications encrypt private bytes before upload when provider confidentiality is required; storage ACLs alone do not provide that confidentiality. This object primitive does not select versions, transform media or migrate legacy files. Edit sessions below fence app row publication independently.
+Objects are bounded to 8 MiB and admitted reads hold authority locks through retrieval. Applications encrypt private bytes before upload when provider confidentiality is required; storage ACLs alone do not provide that confidentiality. This object primitive does not select versions, transform media or migrate legacy files. Owner-only rows and explicit atomic publication are defined in [private object publication](app-private-object-publication-v1.md); unpublished recovery bytes must use that private origin. Edit sessions fence protected target publication.
 
 ## Validation and activation
 
