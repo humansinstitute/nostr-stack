@@ -1,0 +1,50 @@
+{
+  "clock": 1806667200,
+  "payload": {
+    "type": "nstack-instance",
+    "version": 1,
+    "service_npub": "npub1rwzv24nmzfjypx2a8m264ws9vht3uxp5vpypnluuzl67n4waq78suk0wul",
+    "transports": {
+      "fips": {
+        "peer_npub": "npub1f49ke5fkzqev4x7j46uajq92f4zan6kcpty5yvm5c3g6wf2dqanqn7qsy2",
+        "host": "npub1f49ke5fkzqev4x7j46uajq92f4zan6kcpty5yvm5c3g6wf2dqanqn7qsy2.fips",
+        "port": 43111
+      }
+    },
+    "policy": {
+      "preferred": "fips",
+      "fallback": "none"
+    }
+  },
+  "event": {
+    "kind": 30383,
+    "created_at": 1806667200,
+    "tags": [
+      [
+        "d",
+        "nstack-instance-connection-v1"
+      ]
+    ],
+    "content": "{\"type\":\"nstack-instance\",\"version\":1,\"service_npub\":\"npub1rwzv24nmzfjypx2a8m264ws9vht3uxp5vpypnluuzl67n4waq78suk0wul\",\"transports\":{\"fips\":{\"peer_npub\":\"npub1f49ke5fkzqev4x7j46uajq92f4zan6kcpty5yvm5c3g6wf2dqanqn7qsy2\",\"host\":\"npub1f49ke5fkzqev4x7j46uajq92f4zan6kcpty5yvm5c3g6wf2dqanqn7qsy2.fips\",\"port\":43111}},\"policy\":{\"preferred\":\"fips\",\"fallback\":\"none\"}}",
+    "pubkey": "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+    "id": "a93e47c0dac35d6f995e7a809a991cdced9075c0c51263d065b61e9e0b3dc104",
+    "sig": "74daf106be6012790973c07340cdbc516a03abeefa47ef79b4184147751ac646d573c1b8047b94282e31a073291016539f5b759c1f29349bee43d1510a30348b"
+  },
+  "code": "nstack:instance:v1:eyJraW5kIjozMDM4MywiY3JlYXRlZF9hdCI6MTgwNjY2NzIwMCwidGFncyI6W1siZCIsIm5zdGFjay1pbnN0YW5jZS1jb25uZWN0aW9uLXYxIl1dLCJjb250ZW50Ijoie1widHlwZVwiOlwibnN0YWNrLWluc3RhbmNlXCIsXCJ2ZXJzaW9uXCI6MSxcInNlcnZpY2VfbnB1YlwiOlwibnB1YjFyd3p2MjRubXpmanlweDJhOG0yNjR3czl2aHQzdXhwNXZweXBubHV1emw2N240d2FxNzhzdWswd3VsXCIsXCJ0cmFuc3BvcnRzXCI6e1wiZmlwc1wiOntcInBlZXJfbnB1YlwiOlwibnB1YjFmNDlrZTVma3pxZXY0eDdqNDZ1YWpxOTJmNHphbjZrY3B0eTV5dm01YzNnNndmMmRxYW5xbjdxc3kyXCIsXCJob3N0XCI6XCJucHViMWY0OWtlNWZrenFldjR4N2o0NnVhanE5MmY0emFuNmtjcHR5NXl2bTVjM2c2d2YyZHFhbnFuN3FzeTIuZmlwc1wiLFwicG9ydFwiOjQzMTExfX0sXCJwb2xpY3lcIjp7XCJwcmVmZXJyZWRcIjpcImZpcHNcIixcImZhbGxiYWNrXCI6XCJub25lXCJ9fSIsInB1YmtleSI6IjFiODRjNTU2N2IxMjY0NDA5OTVkM2VkNWFhYmEwNTY1ZDcxZTE4MzQ2MDQ4MTlmZjljMTdmNWU5ZDVkZDA3OGYiLCJpZCI6ImE5M2U0N2MwZGFjMzVkNmY5OTVlN2E4MDlhOTkxY2RjZWQ5MDc1YzBjNTEyNjNkMDY1YjYxZTllMGIzZGMxMDQiLCJzaWciOiI3NGRhZjEwNmJlNjAxMjc5MDk3M2MwNzM0MGNkYmM1MTZhMDNhYmVlZmE0N2VmNzliNDE4NDE0Nzc1MWFjNjQ2ZDU3M2MxYjgwNDdiOTQyODJlMzFhMDczMjkxMDE2NTM5ZjViNzU5YzFmMjkzNDliZWU0M2QxNTEwYTMwMzQ4YiJ9",
+  "nonce": "abababababababababababababababababababababababababababababababab",
+  "request_url": "http://npub1f49ke5fkzqev4x7j46uajq92f4zan6kcpty5yvm5c3g6wf2dqanqn7qsy2.fips:43111/api/v4/installation/identity-proof?nonce=abababababababababababababababababababababababababababababababab",
+  "proof": {
+    "kind": 30384,
+    "created_at": 1806667200,
+    "tags": [
+      [
+        "d",
+        "nstack-connection-challenge-v1"
+      ]
+    ],
+    "content": "{\"nonce\":\"abababababababababababababababababababababababababababababababab\",\"service_npub\":\"npub1rwzv24nmzfjypx2a8m264ws9vht3uxp5vpypnluuzl67n4waq78suk0wul\",\"request_url\":\"http://npub1f49ke5fkzqev4x7j46uajq92f4zan6kcpty5yvm5c3g6wf2dqanqn7qsy2.fips:43111/api/v4/installation/identity-proof?nonce=abababababababababababababababababababababababababababababababab\",\"expires_at\":1806667260}",
+    "pubkey": "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+    "id": "36f8e0c3299a05353c13f7fb0f913f31917daf0c13c4eee32d841d03ff9cc08a",
+    "sig": "6044029afae05885afe87f7ba4544c5707d3e29a2dd380778ffa9332af576bf4af5a6d2c3b0977e0f53a5fc17c4918757753a6029e761aaaea05010551376628"
+  }
+}

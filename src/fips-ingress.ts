@@ -74,6 +74,10 @@ export function createFipsIngressFetch(config: FipsIngressConfig, appFetch: AppF
   };
 }
 
+let activeIngress: FipsIngressConfig | null = null;
+/** Successful dedicated socket in this process; configuration alone is insufficient. */
+export function currentFipsIngress(): FipsIngressConfig | null { return activeIngress ? {...activeIngress} : null; }
+
 type ListenerOptions = { hostname: string; port: number; idleTimeout: 0; fetch: AppFetch };
 
 /** A failed optional bind cannot prevent the ordinary NStack listener starting. */
@@ -83,6 +87,7 @@ export function startFipsIngress(
   serve: (options: ListenerOptions) => { stop: () => unknown } = (options) => Bun.serve(options),
   report: (message: string) => void = console.info,
 ) {
+  activeIngress = null;
   try {
     const config = readFipsIngressConfig(env);
     if (!config) return { status: 'disabled' as const };
@@ -92,6 +97,9 @@ export function startFipsIngress(
       idleTimeout: 0,
       fetch: createFipsIngressFetch(config, appFetch),
     });
+    activeIngress = config;
+    const stop = server.stop.bind(server);
+    server.stop = () => { if (activeIngress === config) activeIngress = null; return stop(); };
     report(`[nstack-fips] listening ${config.origin} on ${config.bindAddress}:${config.bindPort}`);
     return { status: 'listening' as const, config, server };
   } catch {

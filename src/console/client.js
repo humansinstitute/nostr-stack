@@ -752,3 +752,30 @@ if(adminContinuation){
   const resume=()=>{if(currentSigner()?.getPublicKey&&currentSigner()?.signEvent){run($('connect'),connect);}else if(Date.now()<until)resumeTimer=setTimeout(resume,100);};resume();
  }
 }
+
+// Public instance metadata is available before sign-in and workspace selection.
+let instanceRequest = 0;
+async function loadInstanceConnection(){
+ const revision=++instanceRequest;
+ $('copyInstance').disabled=true;$('instanceCode').value='';$('instanceQr').hidden=true;$('instanceQr').removeAttribute('src');$('instanceRoutes').replaceChildren();
+ $('instanceStatus').textContent='Checking configured connection routes…';
+ try{
+  const response=await transportFetch(API_BASE+'/api/v4/installation/connection-envelope',{headers:{Accept:'application/json'}});
+  const result=await response.json();if(revision!==instanceRequest||!$('instanceDialog').open)return;
+  const status=result.status;
+  if(status)$('instanceStatus').textContent=status.fips.message+' '+status.https.message+' End-to-end reachability has not been verified.';
+  if(!response.ok)throw Error(status?'No connection code is available with the current ready/configured routes.':'Connection metadata is unavailable. Try again.');
+  if(typeof result.envelope!=='string'||!result.envelope.startsWith('nstack:instance:v1:')||new TextEncoder().encode(result.envelope).length>2200||result.qr?.available!==true||!/^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(result.qr.png_data_url))throw Error('Invalid connection metadata.');
+  // Readable labels come from the same signed bytes copied/scanned by clients.
+  const encoded=result.envelope.slice('nstack:instance:v1:'.length).replaceAll('-','+').replaceAll('_','/');
+  const event=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Uint8Array.from(atob(encoded+'='.repeat((4-encoded.length%4)%4)),c=>c.charCodeAt(0))));
+  const payload=JSON.parse(event.content),entries=[['Backend identity',payload.service_npub]];
+  if(payload.transports.fips){const f=payload.transports.fips;entries.push(['FIPS · preferred',f.host+':'+f.port]);}
+  if(payload.transports.https)entries.push([payload.transports.fips?'HTTPS · explicit alternative':'HTTPS · preferred',payload.transports.https.url]);
+  $('instanceRoutes').append(details(entries));$('instanceCode').value=result.envelope;$('instanceQr').src=result.qr.png_data_url;$('instanceQr').hidden=false;$('copyInstance').disabled=false;
+ }catch(error){if(revision===instanceRequest&&$('instanceDialog').open)$('instanceStatus').textContent+=( ' '+error.message);}
+}
+$('instanceConnect').onclick=()=>{$('instanceDialog').showModal();loadInstanceConnection();};
+$('reloadInstance').onclick=()=>loadInstanceConnection();
+$('instanceDialog').addEventListener('close',()=>{++instanceRequest;$('instanceCode').value='';$('instanceQr').removeAttribute('src');$('instanceQr').hidden=true;$('copyInstance').disabled=true;});
+$('copyInstance').onclick=async()=>{try{await navigator.clipboard.writeText($('instanceCode').value);$('instanceStatus').textContent='Code copied. Paste it into your app and review the connection route.';}catch{$('instanceCode').focus();$('instanceCode').select();$('instanceStatus').textContent='Select and copy the code above.';}};

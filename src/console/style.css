@@ -9,3 +9,5 @@ p,footer{overflow-wrap:anywhere}
 .archive-toggle{display:flex;align-items:center;gap:10px;min-height:44px}.archive-toggle input{width:20px;height:20px;min-height:20px;padding:0;flex:none;accent-color:var(--purple)}
 
 input[type="checkbox"]{width:auto;min-height:auto;margin-left:12px}
+
+#instanceQr{display:block;width:min(100%,560px);height:auto;margin:1rem auto;image-rendering:pixelated}#instanceQr[hidden]{display:none}#instanceCode{width:100%;min-height:7rem;overflow-wrap:anywhere}#instanceRoutes dd{overflow-wrap:anywhere}

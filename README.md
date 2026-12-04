@@ -15,6 +15,11 @@ The browser console at `/ui` supports workspace administration; `/admin` and
 `/table-viewer` provide operator tools. Agents and applications use the same
 access-controlled APIs without requiring a companion suite.
 
+The console’s **Connect app · QR / code** entry identifies this backend before
+workspace selection. The signed [instance connection v1](docs/contract/instance-connection-v1.md)
+code contains locally ready FIPS and/or explicitly configured HTTPS. Sign-in,
+workspace access and app schema approval remain separate.
+
 This repository contains the Bun API service, Postgres schemas, storage
 integration, OpenAPI contract, browser console and administration tools.
 NStack stores shared data and enforces permissions; agent process supervision

@@ -1,3 +1,4 @@
+import {instanceConnectionMetadata} from '../services/instance-connection-metadata';
 import {nip19} from 'nostr-tools';
 import type {InstallationClaimInput} from '../types';
 import {readFile} from 'node:fs/promises';
@@ -15,6 +16,15 @@ import { claimInstallation, installedAdmin } from '../installation/state';
 
 export const installationRouter = new Hono();
 const directory = () => process.env.NSTACK_SETUP_DIRECTORY;
+
+installationRouter.get('/connection-envelope',async(c)=>{
+ c.header('Cache-Control','no-store');
+ try{
+  const result=await instanceConnectionMetadata();
+  if(!result.envelope)return c.json({error:'instance_connection_unavailable',status:result.status},409);
+  return c.json(result);
+ }catch{return c.json({error:'instance_connection_unavailable'},503);}
+});
 
 installationRouter.get('/status', (c) => {
   c.header('Cache-Control','no-store');

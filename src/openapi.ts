@@ -8327,6 +8327,9 @@ export function buildOpenApiDocument(origin: string) {
       '/api/v4/installation/settings/apply': {
         post: { tags: ['Installation'], security: [{ nip98: [] }], summary: 'Validate and queue a fixed NStack settings apply/restart with rollback', responses: { '202': { description: 'Durable operation queued; only labelled installation NStack restarts' }, '400': { description: 'Invalid or unknown settings' }, '403': { description: 'Administrator required' }, '409': { description: 'Busy, locked or recovery required' } } },
       },
+      '/api/v4/installation/connection-envelope': {
+        get: { tags: ['Installation'], security: [], summary: 'Public signed instance-v1 connection code and actual PNG QR before workspace selection', description: 'No access grant. Current operator transports only; FIPS requires locally listening ingress and a fresh matching host heartbeat when managed. Clients must verify the existing fresh installation identity-proof over the explicit selected route. No automatic fallback. See docs/contract/instance-connection-v1.md.', responses: { '200': { description: 'version:1, envelope (max2200 bytes), qr:{available:true,png_data_url}, status:{fips,https,remote_reachability:not_verified}' }, '409': { description: 'No usable configured transport; safe readiness status and no envelope' }, '503': { description: 'Signing or QR unavailable; no envelope or secrets' } } },
+      },
       '/api/v4/installation/identity-proof': {
         get: { tags: ['Installation'], summary: 'Public nonce-bound service identity proof for operator reachability verification', parameters: [{ name: 'nonce', in: 'query', required: true, schema: { type: 'string', pattern: '^[a-f0-9]{64}$' } }], responses: { '200': { description: 'Service-signed kind-30384 proof; no credentials or access grant' }, '400': { description: 'Invalid nonce' } } },
       },

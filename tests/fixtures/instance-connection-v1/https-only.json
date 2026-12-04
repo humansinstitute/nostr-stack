@@ -1,0 +1,48 @@
+{
+  "clock": 1806667200,
+  "payload": {
+    "type": "nstack-instance",
+    "version": 1,
+    "service_npub": "npub1rwzv24nmzfjypx2a8m264ws9vht3uxp5vpypnluuzl67n4waq78suk0wul",
+    "transports": {
+      "https": {
+        "url": "https://xn--bcher-kva.example"
+      }
+    },
+    "policy": {
+      "preferred": "https",
+      "fallback": "none"
+    }
+  },
+  "event": {
+    "kind": 30383,
+    "created_at": 1806667200,
+    "tags": [
+      [
+        "d",
+        "nstack-instance-connection-v1"
+      ]
+    ],
+    "content": "{\"type\":\"nstack-instance\",\"version\":1,\"service_npub\":\"npub1rwzv24nmzfjypx2a8m264ws9vht3uxp5vpypnluuzl67n4waq78suk0wul\",\"transports\":{\"https\":{\"url\":\"https://xn--bcher-kva.example\"}},\"policy\":{\"preferred\":\"https\",\"fallback\":\"none\"}}",
+    "pubkey": "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+    "id": "2fab0d578d50a3b156a1773e927ade0e57cca15400a7e3b43bc9ef815f3c235c",
+    "sig": "4412a2df0e4e0446b7f3ef62c38c961bcd47e48e3e53f6adda56eaa84c5958cc745974fb18bca936ba677cfb6de7821b4035e5724e753cac16e85b7325641518"
+  },
+  "code": "nstack:instance:v1:eyJraW5kIjozMDM4MywiY3JlYXRlZF9hdCI6MTgwNjY2NzIwMCwidGFncyI6W1siZCIsIm5zdGFjay1pbnN0YW5jZS1jb25uZWN0aW9uLXYxIl1dLCJjb250ZW50Ijoie1widHlwZVwiOlwibnN0YWNrLWluc3RhbmNlXCIsXCJ2ZXJzaW9uXCI6MSxcInNlcnZpY2VfbnB1YlwiOlwibnB1YjFyd3p2MjRubXpmanlweDJhOG0yNjR3czl2aHQzdXhwNXZweXBubHV1emw2N240d2FxNzhzdWswd3VsXCIsXCJ0cmFuc3BvcnRzXCI6e1wiaHR0cHNcIjp7XCJ1cmxcIjpcImh0dHBzOi8veG4tLWJjaGVyLWt2YS5leGFtcGxlXCJ9fSxcInBvbGljeVwiOntcInByZWZlcnJlZFwiOlwiaHR0cHNcIixcImZhbGxiYWNrXCI6XCJub25lXCJ9fSIsInB1YmtleSI6IjFiODRjNTU2N2IxMjY0NDA5OTVkM2VkNWFhYmEwNTY1ZDcxZTE4MzQ2MDQ4MTlmZjljMTdmNWU5ZDVkZDA3OGYiLCJpZCI6IjJmYWIwZDU3OGQ1MGEzYjE1NmExNzczZTkyN2FkZTBlNTdjY2ExNTQwMGE3ZTNiNDNiYzllZjgxNWYzYzIzNWMiLCJzaWciOiI0NDEyYTJkZjBlNGUwNDQ2YjdmM2VmNjJjMzhjOTYxYmNkNDdlNDhlM2U1M2Y2YWRkYTU2ZWFhODRjNTk1OGNjNzQ1OTc0ZmIxOGJjYTkzNmJhNjc3Y2ZiNmRlNzgyMWI0MDM1ZTU3MjRlNzUzY2FjMTZlODViNzMyNTY0MTUxOCJ9",
+  "nonce": "abababababababababababababababababababababababababababababababab",
+  "request_url": "https://xn--bcher-kva.example/api/v4/installation/identity-proof?nonce=abababababababababababababababababababababababababababababababab",
+  "proof": {
+    "kind": 30384,
+    "created_at": 1806667200,
+    "tags": [
+      [
+        "d",
+        "nstack-connection-challenge-v1"
+      ]
+    ],
+    "content": "{\"nonce\":\"abababababababababababababababababababababababababababababababab\",\"service_npub\":\"npub1rwzv24nmzfjypx2a8m264ws9vht3uxp5vpypnluuzl67n4waq78suk0wul\",\"request_url\":\"https://xn--bcher-kva.example/api/v4/installation/identity-proof?nonce=abababababababababababababababababababababababababababababababab\",\"expires_at\":1806667260}",
+    "pubkey": "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+    "id": "368b89775924cceba1894b3ad26bd5d9fdda63f340087889135695c473c89a86",
+    "sig": "f66cea7285cb627eb05cbc658f03fefef8828f83668a6a1e8049c9d4bf00735db2d624578f40a06c3e4f04c315a9310e3f44cd4728088b83d867dcd3e46386bf"
+  }
+}

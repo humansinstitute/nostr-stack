@@ -4132,3 +4132,15 @@ export interface AppObjectPublishOperation {
   table: string;
   key: string;
 }
+
+/** Public instance locator; no workspace or access grant. */
+export interface InstanceConnectionV1 {
+  type: 'nstack-instance'; version: 1; service_npub: string;
+  transports: { fips?: { peer_npub: string; host: string; port: number }; https?: { url: string } };
+  policy: { preferred: 'fips' | 'https'; fallback: 'none' };
+}
+export interface InstanceConnectionStatus {
+  fips: { state: 'locally_ready' | 'unavailable'; message: string };
+  https: { state: 'configured' | 'unavailable'; message: string };
+  remote_reachability: 'not_verified';
+}
