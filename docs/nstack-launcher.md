@@ -245,8 +245,10 @@ workspace/files before removing the old archive folder. Pulling alone does not
 activate new server code or move the helper. Archives remain available for users
 who prefer a bundled runtime; no new archive download is required for this flow.
 
-The first-admin page now displays signer connection/signing progress and asks you
-to review the public identity **in the page** before signing. Cancel before sending
+The first-admin page offers a browser extension, a browser-local nsec, or public
+npub assignment using the one-time setup code. Review the full npub and Applesauce
+relay profile card **in the page** before confirming; later admin login still
+requires signing. The page displays connection/signing progress. Cancel before sending
 leaves the installation unclaimed; dismiss any pending external signer prompt
 before retrying. After a send with an uncertain response, check status before
 retrying. The server remains the authority for the one-time claim.

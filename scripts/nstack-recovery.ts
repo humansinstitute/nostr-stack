@@ -80,6 +80,6 @@ export async function recoverInstallation(root:string,project:string,quiet=false
  if(!daemon||volume?.Name!==mount.Name||volume.Labels?.['com.docker.compose.project']!==project||volume.Labels?.['com.docker.compose.volume']!=='bootstrap'||typeof volume.CreatedAt!=='string')throw Error('Cannot bind recovery to durable installation volume.');
  const path=await saveRecovery(root,project,identity,url,state.claimed,state.code,ready,{daemon,volume:mount.Name,created:volume.CreatedAt});
  if(!quiet){console.log(`Recovery file: ${path}\nSetup URL: ${url}\n${ready?'Installation ready.':'Installation not ready yet; rerun recovery after startup or setup with the same name.'}\n${state.claimed?'Administrator already claimed or managed; use the existing administrator identity.':'The unused one-time administrator claim code is in the private recovery file.'}`);}
- return {path,url,ready,claimed:state.claimed,storageProvider:state.storageProvider};
+ return {path,url,ready,claimed:state.claimed,storageProvider:state.storageProvider,claimCode:state.claimed?undefined:state.code};
 }
 if(import.meta.main)await recoverInstallation(resolve(import.meta.dir,'..'),process.argv[2]||'nstack');

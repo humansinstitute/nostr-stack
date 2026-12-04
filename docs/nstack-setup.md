@@ -27,7 +27,7 @@ current source updates. Follow the [checksum/extraction instructions](nstack-lau
 
 Docker Desktop on macOS Apple Silicon, or Docker Engine with a recent Compose v2
 plugin on Linux arm64 (glibc), must already be running. The packaged runtime needs
-no host Bun, Node or Git; Git-clone setup requires host Bun and Git. A Nostr signer is needed to claim administration.
+no host Bun, Node or Git; Git-clone setup requires host Bun and Git. You can assign an administrator npub with the one-time setup code; signing with that identity is required for later administrator login.
 Allow several minutes for the first build, working network access and substantial
 Docker disk space. SeaweedFS has a 2 GiB memory limit and a two-CPU limit; the Go
 source build needs additional memory and disk. A small Docker allocation may fail
@@ -52,8 +52,20 @@ storage image and records its immutable image ID. **Do not use a bare Compose
 `up --build` command**: it does not select or build the storage profile. The
 launcher is the supported beginner path.
 
-Enter it in the setup screen, connect your Nostr signer, and confirm that identity
-as installation administrator. The signed claim is atomic and cannot be repeated.
+Interactive terminal setup completion also prints the unused one-time code, after
+readiness and helper registration succeed. Redirected/noninteractive output,
+recovery output and service/container logs omit it. Claimed or environment-managed
+installations never print a new code.
+
+Enter it in the setup screen and choose a browser extension, an nsec entered only
+in this browser, or a public npub to assign. Review the full npub and the profile
+card before confirming. The browser uses locally bundled, locked Applesauce to
+fetch signed public profiles from relays; unavailable or slow profiles show an
+explicit fallback. Names and pictures are self-published, so verify the full npub.
+Entered nsecs are never saved or sent to NStack/relays and are cleared on cancel,
+completion or leaving the page. Public npub assignment requires the protected
+setup code, without a signature at assignment time; later administrator login
+still requires that identity's signer. The claim is atomic and cannot be repeated.
 Create a workspace from the existing console after claiming. Instance ownership
 does not imply workspace membership or automatic app registration.
 
@@ -104,7 +116,7 @@ Source developers can still use `bun run nstack:setup` (or run
 `bun scripts/nstack-host.ts supervise <project>` alongside an already-started
 bundle). The launcher installs a per-project launchd user agent (macOS) or systemd user service (Linux) using a hash-named source snapshot, so closing the terminal does not stop FIPS routes. User services restart on login; Linux operation before login requires the operator’s explicit linger policy. The source launcher requires host Bun and Docker; the packaged launcher uses
 its included runtime. Archives are unsigned candidates pending release review;
-upstream runtime signing does not sign the launcher. It points to the private local recovery file for an unused claim code; secrets
+upstream runtime signing does not sign the launcher. It retains the private local recovery file and prints an unused claim code only at interactive setup completion; service secrets
 are never printed to the terminal. It does not read or replace existing host keys.
 
 A healthy existing persistent daemon is reused. A missing runtime can be installed

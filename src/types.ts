@@ -4113,3 +4113,6 @@ export interface AppRowsV1Row {
   created_by_npub: string;
   updated_by_npub: string;
 }
+
+/** Initial local setup only. Explicit assignment uses code possession; subsequent admin requests require NIP-98. */
+export interface InstallationClaimInput { code: string; admin_npub?: string }

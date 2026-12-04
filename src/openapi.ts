@@ -4886,7 +4886,7 @@ export function buildOpenApiDocument(origin: string) {
         },
       },
       '/ui/advanced': { get: { tags: ['Admin'], security: [], summary: 'Open the preserved developer dashboard and billing tools', responses: { '200': { description: 'Advanced dashboard HTML; data operations require NIP-98' } } } },
-      '/ui/assets/{name}': { get: { tags: ['Admin'], security: [], summary: 'Read a bundled NStack console asset', parameters: [{ name: 'name', in: 'path', required: true, schema: { type: 'string', enum: ['nstack-horizontal-white.svg', 'InterVariable.ttf', 'Inter-OFL.txt', 'crypto.js', 'crypto-LICENSE.txt'] } }], responses: { '200': { description: 'Approved static console asset' }, '404': { description: 'Asset not found' } } } },
+      '/ui/assets/{name}': { get: { tags: ['Admin'], security: [], summary: 'Read a bundled NStack console asset', parameters: [{ name: 'name', in: 'path', required: true, schema: { type: 'string', enum: ['nstack-horizontal-white.svg', 'InterVariable.ttf', 'Inter-OFL.txt', 'crypto.js', 'crypto-LICENSE.txt', 'claim.js', 'claim-LICENSE.txt'] } }], responses: { '200': { description: 'Approved static console asset' }, '404': { description: 'Asset not found' } } } },
       '/api/v4/flightdeck-pg/service': {
         get: {
           tags: ['Flight Deck PG'],
@@ -8330,7 +8330,7 @@ export function buildOpenApiDocument(origin: string) {
         get: { tags: ['Installation'], summary: 'Read safe installation and transport readiness', responses: { '200': { description: 'Public readiness only, no code or credentials' } } },
       },
       '/api/v4/installation/claim': {
-        post: { tags: ['Installation'], security: [{ nip98: [] }], summary: 'Claim a fresh installation using signed possession and local one-time code', requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', properties: { code: { type: 'string', pattern: '^[a-f0-9]{48}$' } }, required: ['code'], additionalProperties: false } } } }, responses: { '201': { description: 'Administrator durably claimed' }, '401': { description: 'Invalid NIP-98 proof' }, '409': { description: 'Invalid local code or claim closed' } } },
+        post: { tags: ['Installation'], security: [{ nip98: [] }, {}], summary: 'Assign a fresh installation administrator using the local one-time code', description: 'With admin_npub, the protected one-time code authorizes public identity assignment without signing. Without admin_npub, a valid NIP-98 proof selects its signer. Only available for unclaimed local setup, never environment-managed administration. Subsequent admin login always requires signing.', requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', properties: { code: { type: 'string', pattern: '^[a-f0-9]{48}$' }, admin_npub: { type: 'string', description: 'Optional canonical npub to assign without a signature; never a secret key' } }, required: ['code'], additionalProperties: false } } } }, responses: { '201': { description: 'Administrator durably claimed' }, '401': { description: 'Invalid NIP-98 proof' }, '409': { description: 'Invalid local code or claim closed' } } },
       },
       '/api/v4/workspaces/{workspaceOwnerNpub}/apps/{appNpub}/connection-token': {
         get: {

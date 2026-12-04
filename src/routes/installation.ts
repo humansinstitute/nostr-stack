@@ -1,3 +1,5 @@
+import {nip19} from 'nostr-tools';
+import type {InstallationClaimInput} from '../types';
 import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {readHostStatus,hostOperations} from '../installation/host-state';
@@ -28,11 +30,31 @@ installationRouter.post('/claim', bodyLimit({maxSize:1024,onError:(c)=>c.json({e
   if (Number(c.req.header('content-length') || 0) > 1024) return c.json({error:'claim_payload_too_large'},413);
   const raw = await c.req.raw.clone().text();
   if (raw.length > 1024) return c.json({error:'claim_payload_too_large'},413);
-  const signer = await verifyNip98Auth(c.req.raw);
-  if (!signer) return c.json({error:'nip98_auth_required'},401);
-  let body;
+  // The protected setup code authorizes the initial assignment. An explicit
+  // public identity needs no signing key here; all later admin APIs still do.
+  if (c.req.header('content-type')?.split(';')[0].trim().toLowerCase() !== 'application/json') return c.json({error:'json_required'},415);
+  const origin = c.req.header('origin');
+  if (origin && origin !== getEffectiveRequestUrl(c.req.raw).origin) return c.json({error:'claim_origin_mismatch'},403);
+  let body: InstallationClaimInput;
   try { body=JSON.parse(raw); } catch { return c.json({error:'invalid_json'},400); }
-  if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).some(k=>k!=='code'))return c.json({error:'invalid_claim_shape'},400);
+  if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).some(k=>k!=='code'&&k!=='admin_npub'))return c.json({error:'invalid_claim_shape'},400);
+  let signer: string | null = null;
+  if ('admin_npub' in body) {
+    try {
+      if(typeof body.admin_npub !== 'string')throw Error();
+      const decoded=nip19.decode(body.admin_npub);
+      if(decoded.type!=='npub'||nip19.npubEncode(decoded.data)!==body.admin_npub)throw Error();
+      signer=body.admin_npub;
+    } catch { return c.json({error:'invalid_admin_npub'},400); }
+    if(c.req.header('authorization')) {
+      const proof=await verifyNip98Auth(c.req.raw);
+      if(!proof)return c.json({error:'nip98_auth_required'},401);
+      if(proof!==signer)return c.json({error:'claim_identity_mismatch'},403);
+    }
+  } else {
+    signer=await verifyNip98Auth(c.req.raw);
+    if(!signer)return c.json({error:'nip98_auth_required'},401);
+  }
   if (typeof body.code !== 'string' || !await claimInstallation(dir,body.code,signer)) {
     return c.json({error:'claim_invalid_or_closed'},409);
   }

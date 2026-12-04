@@ -354,3 +354,12 @@ test('workspace report storage is explicitly optional with bounded generic metri
   expect(schema.properties.storage.properties.groups.maxItems).toBe(8);
   expect(schema.properties.storage.properties.groups.items.properties.metrics.maxItems).toBe(32);
 });
+
+test('installation claim documents code-authorized public assignment and preserves signed login requirement',async()=>{
+ const body=await (await createApp().request('/openapi.json')).json();
+ const route=body.paths['/api/v4/installation/claim'].post;
+ expect(route.security).toEqual([{nip98:[]},{}]);
+ expect(route.requestBody.content['application/json'].schema.required).toEqual(['code']);
+ expect(route.requestBody.content['application/json'].schema.properties.admin_npub.type).toBe('string');
+ expect(route.description).toContain('Subsequent admin login always requires signing');
+});

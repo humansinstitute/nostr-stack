@@ -1,8 +1,8 @@
 /** Render only after the API, actual backend, recovery save and OS helper all succeed. */
 export function formatSetupFinish(state: {
   project: string; path: string; url: string; ready: boolean; claimed: boolean;
-  storageProvider: string; helperRegistered: boolean; packaged: boolean;
-}, color = false): string {
+  claimCode?: string; storageProvider: string; helperRegistered: boolean; packaged: boolean;
+}, color = false, interactive = false): string {
   if (!state.ready || !['seaweedfs','external-s3'].includes(state.storageProvider) || !state.helperRegistered) {
     throw Error('Setup incomplete; refusing to print success. Retry the same installation name.');
   }
@@ -14,11 +14,12 @@ export function formatSetupFinish(state: {
     heading('SUCCESS — NStack is ready'),
     `Installation: ${state.project}`, `Storage backend: ${state.storageProvider==='seaweedfs'?'SeaweedFS':'external S3 (explicit configuration)'} (verified running configuration)`,
     `Open: ${state.url}`, `Private recovery file: ${state.path}`,
+    ...(!state.claimed && interactive && /^[a-f0-9]{48}$/.test(state.claimCode || '') ? [`Unused one-time administrator claim code: ${state.claimCode}`, 'Keep this code private. It can assign administration once only.'] : []),
     '----------------------------------------------------------------', heading('NEXT STEPS'),
     `1. Open ${state.url}`,
     state.claimed
       ? '2. Administration is already claimed or managed. Connect the existing administrator Nostr signer; no new claim code is issued.'
-      : '2. Open the private recovery file locally. Enter its one-time claim code on the setup page, connect your Nostr signer and confirm the administrator identity.',
+      : '2. Open the private recovery file locally. Enter its one-time claim code on the setup page, choose a browser signer, enter an nsec locally, or assign an npub, then confirm the administrator identity.',
     state.claimed ? '3. Check your workspaces and files in the console.' : '3. Create a workspace in the console, then add your apps or files.',
     `4. Keep the installation folder and recovery file private. Refresh recovery after claiming: ${recovery}`,
     '', 'PERSISTENCE',

@@ -29,3 +29,7 @@ tests
 **/*.p8
 **/*.pem
 **/*.key
+
+# Local one-time administrator recovery material must never enter images.
+nstack-*-setup.txt
+.nstack-recovery-*.tmp

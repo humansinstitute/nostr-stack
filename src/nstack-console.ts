@@ -12,6 +12,6 @@ export function buildNstackConsoleHtml(apiBaseUrl: string,options:{defaultWorksp
 
 // Deliberately closed asset list: never expose arbitrary repository files.
 export function consoleAsset(name: string) {
-  if (!['nstack-horizontal-white.svg', 'InterVariable.ttf', 'Inter-OFL.txt', 'crypto.js', 'crypto-LICENSE.txt'].includes(name)) return null;
+  if (!['nstack-horizontal-white.svg', 'InterVariable.ttf', 'Inter-OFL.txt', 'crypto.js', 'crypto-LICENSE.txt', 'claim.js', 'claim-LICENSE.txt'].includes(name)) return null;
   return Bun.file(new URL('assets/' + name, root));
 }

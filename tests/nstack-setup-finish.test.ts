@@ -32,3 +32,11 @@ test('explicit external storage is labelled accurately instead of claiming Seawe
  const out=formatSetupFinish({...state,storageProvider:'external-s3'});
  expect(out).toContain('external S3 (explicit configuration)');expect(out).not.toContain('Storage backend: SeaweedFS');
 });
+
+test('unused setup code appears only for interactive completion; claimed/managed and redirected output stay private',()=>{
+ const claimCode='a'.repeat(48);
+ expect(formatSetupFinish({...state,claimCode},false,true)).toContain(`Unused one-time administrator claim code: ${claimCode}`);
+ expect(formatSetupFinish({...state,claimCode},true,false)).not.toContain(claimCode);
+ expect(formatSetupFinish({...state,claimCode,claimed:true},false,true)).not.toContain(claimCode);
+ expect(formatSetupFinish({...state,claimCode:'invalid'},false,true)).not.toContain('Unused one-time administrator claim code:');
+});

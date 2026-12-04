@@ -152,4 +152,6 @@ const recovery=await recoverInstallation(root,project,true);
 if(!recovery.ready||recovery.storageProvider!==storageProvider)throw Error('Installation readiness or actual storage backend could not be verified. Setup is incomplete; retry the same name.');
 const helper=await manageHostService('install',project);
 if(helper.state!=='registered')throw Error('Host helper registration incomplete; retry the same installation name.');
-console.log(formatSetupFinish({project,...recovery,helperRegistered:true,packaged:await stamp.exists()},!!process.stdout.isTTY&&!('NO_COLOR' in process.env)&&process.env.TERM!=='dumb'));
+// Refresh after helper registration: another browser may have claimed meanwhile.
+const completionState=await recoverInstallation(root,project,true);
+console.log(formatSetupFinish({project,...completionState,helperRegistered:true,packaged:await stamp.exists()},!!process.stdout.isTTY&&!('NO_COLOR' in process.env)&&process.env.TERM!=='dumb',!!process.stdout.isTTY&&!!process.stdin.isTTY));
