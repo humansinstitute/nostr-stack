@@ -1,3 +1,4 @@
+import { canonicalWorkspaceId } from '../app-data/workspace-context';
 import { nip19 } from 'nostr-tools';
 import { getDb } from '../db';
 import { digest, fail, fields } from '../app-data/manifest';
@@ -76,6 +77,7 @@ async function bounded(sql: Db, workspace: string) {
   if ([counts.members, counts.groups, counts.links].some(n => n > CORE_AUTHORITY_LIMIT)) fail('authority_capacity_limit', 409);
 }
 export async function readCoreAuthority(workspace: string, signer: string, sql: Db = getDb()) {
+  workspace=canonicalWorkspaceId(workspace);
   return sql.begin(async tx => {
     const db = tx as unknown as Db;
     await lock(db, false); await authorize(db, workspace, signer, false); await bounded(db, workspace);
@@ -88,6 +90,7 @@ export async function readCoreAuthority(workspace: string, signer: string, sql: 
   });
 }
 export async function changeCoreAuthority(workspace: string, signer: string, input: unknown, sql: Db = getDb()) {
+  workspace=canonicalWorkspaceId(workspace);
   const body = validateCoreAuthorityChange(input), checksum = digest(input);
   return sql.begin(async tx => {
     const db = tx as unknown as Db;

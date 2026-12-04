@@ -29,6 +29,7 @@ appDataRouter.all('/:workspaceId/apps/:appNpub/*',async c=>{
   else if(suffix==='installation/preview'&&method==='POST')result=await service.previewInstallation(ctx,body);
   else if(suffix==='registration'&&method==='POST')result=await service.registration(ctx);
   else if(suffix==='manifest'&&method==='PUT')result=await service.stage(ctx,body);
+  else if(suffix==='manifest'&&method==='GET')result=await service.readManifest(ctx);
   else if(suffix==='manifest/approve'&&method==='POST')result=await service.approve(ctx,body);
   else if(suffix==='capabilities'&&method==='GET')result=await service.capabilities(ctx);
   else if(/^tables\/[a-z][a-z0-9_]*\/rows\/[^/]+\/history$/.test(suffix??'')&&method==='GET'){const p=suffix!.split('/');result=await service.history(ctx,p[1],decodeURIComponent(p[3]),{...c.req.query(),...(c.req.query('limit')===undefined?{}:{limit:Number(c.req.query('limit'))})});}

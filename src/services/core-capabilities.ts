@@ -1,0 +1,37 @@
+import { canonicalWorkspaceId } from '../app-data/workspace-context';
+import { inspectCoreResourceHierarchy } from '../app-data/core-resource-transactions';
+import { connection, verifyRole, type Db } from '../app-data/connections';
+import { fail } from '../app-data/manifest';
+import { verifyRevisionHistoryEngine } from '../app-data/revision-history';
+
+/** Authenticated infrastructure negotiation before any app is registered. No DDL,
+ * app-specific release data or permission grant is performed by this operation. */
+export async function coreCapabilities(workspace:string,actor:string) {
+ workspace=canonicalWorkspaceId(workspace);
+ return connection().begin(async tx=>{
+  const sql=tx as unknown as Db;await verifyRole(sql);await sql`SELECT nstack_app.lock_authority()`;
+  const [member]=await sql`SELECT 1 FROM flightdeck_pg_workspaces w
+   JOIN flightdeck_pg_workspace_memberships m ON m.workspace_id=w.id
+   JOIN flightdeck_pg_actors a ON a.id=m.actor_id WHERE w.id=${workspace} AND w.app_npub IS NULL AND a.npub=${actor}`;
+  if(!member)fail('unavailable',404);
+  const [tables]=await sql`SELECT to_regclass('nstack_app.installation_approvals')::text AS approvals,
+   to_regclass('nstack_app_resources')::text AS resources,to_regclass('nstack_app_resource_grants')::text AS grants,
+   to_regclass('nstack_app_resource_objects')::text AS objects,to_regclass('nstack_core_authority_revisions')::text AS authority`;
+  const [engine]=await sql`SELECT to_regprocedure('nstack_app.write_row(uuid,text,text,text,jsonb,bigint,uuid,uuid,boolean)')::text AS writer`;
+  let history=false;
+  try {await verifyRevisionHistoryEngine(sql);history=true;}catch(e:any){if(e?.code!=='revision_history_unavailable')throw e;}
+  const hierarchy=await inspectCoreResourceHierarchy(sql);
+  const features=[
+   {id:'app-installation.v1',version:1,ready:!!tables.approvals&&!!engine.writer},
+   {id:'app-resources.v1',version:1,ready:!!tables.resources&&!!tables.grants},
+   {id:'app-resource-hierarchy.v1',version:1,ready:hierarchy.ready},
+   {id:'app-row-history.v1',version:1,ready:history},
+   {id:'app-signed-envelopes.v1',version:1,ready:!!engine.writer},
+   {id:'app-resource-storage.v1',version:1,ready:!!tables.objects&&!!tables.resources&&!!engine.writer},
+   {id:'workspace-authority.v1',version:1,ready:!!tables.authority},
+  ];
+  return {contract:'nstack-core-capabilities-v1',workspace_id:workspace,ready:features.every(f=>f.ready),features,
+   limits:{app_tables:100,resource_count:1000,resource_grants:256,atomic_rows:100,object_bytes:8388608},
+   resource_inheritance:hierarchy.ready,private_content_encryption:false};
+ });
+}

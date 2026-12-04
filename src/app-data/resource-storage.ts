@@ -1,3 +1,4 @@
+import { normalizeWorkspaceContext } from './workspace-context';
 import { createHash, randomUUID } from 'node:crypto';
 import { getDb } from '../db';
 import { authorizeCoreAppRecord, type Context } from './service';
@@ -10,6 +11,7 @@ const hash=(bytes:Uint8Array)=>createHash('sha256').update(bytes).digest('hex');
 const metadata=(r:any)=>({object_id:r.object_id,resource_id:r.resource_id,logical_table:r.logical_table,row_key:r.row_key,
  size_bytes:r.expected_size,sha256_hex:r.expected_sha256,completed_at:r.completed_at??null});
 export async function prepareResourceObject(ctx:Context,table:string,key:string,input:any) {
+ normalizeWorkspaceContext(ctx);
  fields(input,['client_mutation_id','sha256_hex','size_bytes','file_name','content_type']);
  if(!uuid(input.client_mutation_id)||typeof input.sha256_hex!=='string'||!/^[a-f0-9]{64}$/.test(input.sha256_hex)||
  !Number.isInteger(input.size_bytes)||input.size_bytes<1||input.size_bytes>8388608||
@@ -33,6 +35,7 @@ export async function prepareResourceObject(ctx:Context,table:string,key:string,
  });
 }
 async function bound<T>(ctx:Context,table:string,key:string,id:string,write:boolean,fn:(sql:ReturnType<typeof getDb>,row:V4StorageObject,binding:any)=>Promise<T>) {
+ normalizeWorkspaceContext(ctx);
  if(!uuid(id))fail('unavailable',404);
  return getDb().begin(async tx=>{
   const sql=tx as unknown as ReturnType<typeof getDb>;await lockCoreAuthority(sql);

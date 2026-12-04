@@ -2,6 +2,7 @@ import { appDataPaths } from './app-data/openapi';
 import { appResourcesPaths } from './app-resources-openapi';
 import { appResourceStoragePaths } from './app-resource-storage-openapi';
 import { coreMembershipsPaths } from './core-memberships-openapi';
+import { coreResourceTransactionPaths } from './core-resource-transactions-openapi';
 import { coreWorkspacePaths } from './core-workspaces-openapi';
 import { appRowsV1Paths } from './app-rows-v1-openapi';
 import { appDbNativePaths } from './app-db-native-openapi';
@@ -4680,6 +4681,7 @@ export function buildOpenApiDocument(origin: string) {
       ...appResourcesPaths,
       ...appResourceStoragePaths,
       ...coreMembershipsPaths,
+      ...coreResourceTransactionPaths,
       ...appDbNativePaths,
       ...appDataPaths,
       ...appRowsV1Paths,

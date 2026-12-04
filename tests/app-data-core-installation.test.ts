@@ -77,6 +77,24 @@ describe.skipIf(!fixture)('app-owned declarative installation on fresh core', ()
     await closeDb(); await admin.unsafe(`DROP DATABASE IF EXISTS "${name}"`); await admin.end();
   });
 
+  test('authenticated core capabilities negotiate infrastructure before any app registration', async () => {
+    const get=async(actor:string)=>{
+      const url=`http://localhost/api/v5/workspaces/${workspace}/capabilities`;
+      const event=finalizeEvent({kind:27235,created_at:Math.floor(Date.now()/1000),content:'',tags:[['u',url],['method','GET']]},key(actor));
+      const response=await app.request(url,{headers:{authorization:'Nostr '+Buffer.from(JSON.stringify(event)).toString('base64')}});
+      return {status:response.status,body:await response.json() as any};
+    };
+    const result=await get('owner');
+    expect(result).toMatchObject({status:200,body:{contract:'nstack-core-capabilities-v1',workspace_id:workspace,ready:true,private_content_encryption:false}});
+    expect(result.body.features).toContainEqual({id:'app-row-history.v1',version:1,ready:true});
+    expect((await get('member')).status).toBe(200);
+    expect((await get('outsider')).status).toBe(404);
+    expect(await sql`SELECT * FROM nstack_app.registrations`).toHaveLength(0);
+    await sql.unsafe('ALTER TABLE nstack_app.row_revisions DISABLE TRIGGER app_data_revision_history_immutable');
+    try {expect((await get('owner')).body).toMatchObject({ready:false,features:expect.arrayContaining([{id:'app-row-history.v1',version:1,ready:false}])});}
+    finally {await sql.unsafe('ALTER TABLE nstack_app.row_revisions ENABLE ALWAYS TRIGGER app_data_revision_history_immutable');}
+  });
+
   test('preview and cancellation create no registration, manifest or application tables', async () => {
     const result = await request('inventory', 'installation/preview', { manifest: manifest('inventory') });
     expect(result).toMatchObject({ status: 200, body: { workspace_id: workspace, app_npub: npub('inventory'), expected_version: 0, expected_sha256: null, manifest_sha256: digest(manifest('inventory')) } });
@@ -202,6 +220,33 @@ describe.skipIf(!fixture)('app-owned declarative installation on fresh core', ()
     await closeAppData(); delete process.env.NSTACK_APP_DATA_RUNTIME_URL;
     try { expect(await request('history', route, undefined, 'owner', 'GET')).toMatchObject({ status: 503, body: { code: 'app_data_not_configured' } }); }
     finally { process.env.NSTACK_APP_DATA_RUNTIME_URL = configuredRuntime; await closeAppData(); }
+  });
+
+  test('app-declared durable signatures bind author, body, workspace, app and record across every row write', async () => {
+    const m:any=manifest('signed');
+    m.tables.records.columns.proof={type:'text',max_len:8192};m.tables.records.revision_history=true;
+    m.tables.records.signed_envelopes=[{event_column:'proof',kind:33358,content_column:'title',tags:{
+      workspace:{context:'workspace_id'},application:{context:'app_npub'},record:{context:'record_id'},protocol:{literal:'approved_item'},
+    }}];
+    expect((await request('signed','installation',approve(m))).status).toBe(200);
+    const event=(title:string,who='owner',tags=[['workspace',workspace],['application',npub('signed')],['record','proof'],['protocol','approved_item']])=>
+      JSON.stringify(finalizeEvent({kind:33358,created_at:Math.floor(Date.now()/1000),content:title,tags},key(who)));
+    const valid=event('Approved');
+    expect((await request('signed','tables/records/rows/proof',mutation({title:'Approved',proof:event('Approved','member')}))).status).toBe(422);
+    expect((await request('signed','tables/records/rows/proof',mutation({title:'Approved',proof:valid})))).toMatchObject({status:200,body:{row:{row_version:'1'}}});
+    expect((await request('signed','tables/records/rows/proof',mutation({title:'Altered'},'1'),'owner','PATCH')).status).toBe(422);
+    expect((await request('signed','tables/records/rows/other',mutation({title:'Approved',proof:valid}))).status).toBe(422);
+    const duplicate=event('Approved','owner',[['workspace',workspace],['workspace',workspace],['application',npub('signed')],['record','proof'],['protocol','approved_item']]);
+    expect((await request('signed','tables/records/rows/proof',mutation({proof:duplicate},'1'),'owner','PATCH')).status).toBe(422);
+    const elsewhere=structuredClone(m);expect((await request('signed_other','installation',approve(elsewhere))).status).toBe(200);
+    expect((await request('signed_other','tables/records/rows/proof',mutation({title:'Approved',proof:valid}))).status).toBe(422);
+    const update=event('Approved again');
+    expect((await request('signed','tables/records/rows/proof',mutation({title:'Approved again',proof:update},'1'),'owner','PATCH')).body.row.row_version).toBe('2');
+    const narrowed=structuredClone(m);narrowed.version=2;delete narrowed.tables.records.signed_envelopes;
+    expect((await request('signed','installation',approve(narrowed,m))).status).toBe(409);
+    const read=await request('signed','manifest',undefined,'member','GET');
+    expect(read).toMatchObject({status:200,body:{manifest_version:1,manifest_sha256:digest(m),manifest:m}});
+    expect((await request('signed','manifest',undefined,'outsider','GET')).status).toBe(404);
   });
 
   test('different app and workspace namespaces stay isolated and SQL is refused', async () => {

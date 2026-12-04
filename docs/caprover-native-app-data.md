@@ -1,32 +1,35 @@
-# Fresh CapRover native App Data
+# CapRover core App Data and explicit app installation
 
-The fresh API entrypoint supports an explicit, one-installation App Data setup before serving requests. This is a new-install operation, not an upgrade or content migration. Existing services and endpoint authentication are unchanged.
+A fresh API starts an app-neutral core. Generic persistence infrastructure is installed separately from every application's schema: startup must not register Ambulando, approve a bundled manifest, create its domain tables or silently activate compatibility-family authority.
 
-Set `NSTACK_FRESH_APP_DATA=true` on the **new API only**. Keep these existing fresh-install settings:
+## Fresh core setup
 
-- `ADMIN_NPUB` and `FD_PG_CREATOR_NPUB`: the same human workspace owner.
-- `FD_PG_APP_NPUB`: the intended Ambulando app namespace.
-- `FD_PG_SECOND_ACTOR_NPUB` and `FD_PG_SECOND_ACTOR_DISPLAY_NAME`: the deliberately enrolled setup agent. It remains in Agents, not Admins.
-- `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`: the dedicated new platform database and its installation operator connection.
-- A private persistent `/run/nstack` volume belonging exclusively to this new API replica. Preserve it together with the database in recovery backups.
+Use a new API replica, private persistent `/run/nstack` volume and dedicated new database. Keep `ADMIN_NPUB` and `FD_PG_CREATOR_NPUB` equal to the explicitly configured human owner. Configure the normal `DB_*`, storage and public origin values. The installer generates its own service identity and an app-neutral workspace with owner membership.
 
-Do not supply App Data passwords or copy credentials from another installation. Setup generates independent 256-bit passwords in mode-0600 `/run/nstack/app-data-credentials.json`, binds them to the database host/name, and installs restricted `nstack_app_owner` and `nstack_app_runtime` logins. The entrypoint supplies `NSTACK_APP_DATA_PROVISIONER_URL` and `NSTACK_APP_DATA_RUNTIME_URL` to the API in process memory. Credentials are never logged. The platform database connection remains separate from both engine connections.
+`setupCoreAppData` creates restricted `nstack_app_owner` and `nstack_app_runtime` logins, installs the generic schema and verifies actual role restrictions. Its protected mode-0600 `/run/nstack/core-app-data-credentials.json` binds independent generated credentials to the exact database target and an ownership marker. Restart reuses and verifies them, including after an interrupted infrastructure setup. It refuses unknown pre-existing roles, unsafe role flags/memberships, credential loss/corruption or target changes rather than adopting or rotating them. The process receives `NSTACK_APP_DATA_PROVISIONER_URL` and `NSTACK_APP_DATA_RUNTIME_URL` in memory; neither is an app's signing identity or a client credential.
 
-The setup uses `scripts/app-data-install.ts`, insert-only workspace app registration, and the existing App Data registration/stage/approve services for the bundled reviewed Ambulando v5.2 manifest. Those services execute as the configured setup agent using one exact temporary actor-level `workspace.manage` grant, recorded as created by that agent. A `finally` block revokes the grant before startup can complete. An interrupted setup reuses its persisted grant ID and identical manifest checksum; unrelated grants and disabled app registrations are preserved. No human signer is impersonated, and no HTTP authorization bypass is added.
+`NSTACK_FRESH_APP_DATA=true` and `FD_PG_APP_NPUB` are not needed to enable this fresh core path. The core path does not import an Ambulando release file or use a temporary agent `workspace.manage` grant. There is no preinstalled app and no automatic v5.2 or read-position-family activation.
 
-Only `resource_view_state` authority is activated through `activateGenericFamily`. A new installation has zero typed history and an empty import ledger, so there are no images to pass to `importRows`; existing typed history is refused rather than silently migrated. Native and compatibility read-position writes then share the same generic table. Other typed families remain supported through their existing contracts.
+## Owner-approved applications and upgrades
 
-Successful setup writes `/run/nstack/app-data-initialized.json`. Repeat startup verifies the configured workspace, role restrictions and generic authority, without rerunning workspace defaults or resetting data/passwords. Additional workspaces may be created later. Missing credentials for existing engine roles, a changed owner/app/operator/manifest, unsafe role memberships or elevated database privileges fail closed and require an explicit operator adoption/recovery decision. Preserve the flag on subsequent starts; removing it does not configure native engine connections.
+The app carries its declarative schema and public namespace identity. After backend connection and workspace selection:
+
+1. Read the authenticated core capabilities and app installation status. Missing configuration/readiness is a failure to resolve, not permission to switch to another storage path.
+2. POST the app manifest to `installation/preview`. Review the exact workspace/app, target version/hash, previous version/hash and table/field/index/policy additions. This read-only review creates no registration or app tables.
+3. Explicitly sign POST `installation` with that exact manifest, `manifest_sha256`, `expected_version` and `expected_sha256`. Registration, compilation and approval evidence commit atomically; no arbitrary client SQL is accepted.
+4. On a lost answer, retry the same approved body. On a stale base or changed schema, review again. Cancellation sends no installation request. Routine additive app upgrades use a new app-owned manifest through the same API without an NStack rebuild.
+
+See [the versioned contract](contract/core-app-installation-v1.md). Source support and fixture checks do not by themselves establish that an installed Ambulando client exposes every new flow; native/client acceptance remains part of delivery.
+
+## Existing installation compatibility
+
+A supported existing legacy installation retains its tables, canonical records/history, compatibility routes, markers and credentials. Its previous explicit `NSTACK_FRESH_APP_DATA` path remains compatibility/recovery behavior for that installation, not the fresh-install procedure. Historical `app-data-credentials.json` / `app-data-initialized.json`, exact temporary-grant recovery and resource-view-state authority must not be relabelled, regenerated or silently migrated. Partial legacy schemas require explicit recovery; attaching an old database to a new private setup volume does not authorize adoption.
 
 ## Validation
 
-`tests/caprover-app-data-setup.test.ts` accepts only an explicit task-owned local PostgreSQL URL named `/app_data_fresh_fixture` via `APP_DATA_FRESH_FIXTURE_URL`. Initialize that empty database with `bun run db:init`, then run:
+Use task-owned isolated PostgreSQL and API resources. The core suites `core-schema`, `core-workspaces`, `core-app-data-setup`, `app-data-core-installation` and the real console suites verify no app domain/registration before approval, exact authorization, cancel/stale/retry/rollback, independent schema upgrades and existing-data preservation. `tests/core-startup.test.ts` opt-in Docker validation rebuilds the source, runs the actual entrypoint, creates a workspace/app through signed requests, restarts only its task-owned API and checks identity, credentials and data retention. Its synthetic S3 readiness fixture is not actual provider validation.
 
-```sh
-bun test ./tests/caprover-app-data-setup.test.ts ./tests/caprover-runtime.test.ts
-```
-
-Run in a newly rebuilt task-owned API container for runtime evidence. Checks cover signed native writes/snapshot, signed compatibility read-position writes/record snapshot, personal-row isolation, runtime SQL/role denial, temporary grant revocation, interruptions after staging/approval/activation/revocation, and repeat startup after another workspace and user edits. They also reject elevated roles on a later startup. Production activation still requires the manager's new API deployment and public smoke checks after storage is healthy.
+The historical `caprover-app-data-setup` suite covers only the explicit compatibility path on a deliberately bootstrapped legacy fixture. Initializing an empty database with current `db:init` produces core, not that old app fixture. Neither suite authorizes shared runtime activation; deployment/public HTTPS and storage checks remain manager-reviewed acceptance steps.
 
 ## Runtime identity and backup hold
 

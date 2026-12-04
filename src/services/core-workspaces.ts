@@ -65,6 +65,7 @@ export async function createCoreWorkspace(signer: string, service: string, input
 }
 export async function readCoreWorkspace(signer: string, workspaceId: string, sql: Db = getDb()) {
   if (!validUuid(workspaceId)) fail('invalid_workspace_id');
+  workspaceId=workspaceId.toLowerCase();
   const [workspace] = await sql`SELECT w.* FROM flightdeck_pg_workspaces w
     WHERE w.id=${workspaceId} AND EXISTS(SELECT 1 FROM flightdeck_pg_workspace_memberships m JOIN flightdeck_pg_actors a ON a.id=m.actor_id WHERE m.workspace_id=w.id AND a.npub=${signer})`;
   if (!workspace) fail('workspace_unavailable', 404);

@@ -1,3 +1,5 @@
+import { canonicalWorkspaceId, normalizeWorkspaceContext } from './workspace-context';
+import { verifyRowEnvelopes } from './signed-envelope';
 import { readRevisionHistory, validateRevisionHistoryInput, verifyRevisionHistoryEngine } from './revision-history';
 import { nip19 } from 'nostr-tools';
 import { randomUUID } from 'crypto';
@@ -9,7 +11,7 @@ import { additive,checks,columnSql,delegations,digest,fail,fields,ident,literal,
 export type Context={workspace:string;app:string;actor:string;readVersion?:number;approvalEvent?:Record<string,unknown>};
 const aclTables='flightdeck_pg_workspaces,flightdeck_pg_actors,flightdeck_pg_workspace_memberships,flightdeck_pg_channels,flightdeck_pg_scopes,flightdeck_pg_permission_grants,flightdeck_pg_group_memberships,flightdeck_pg_group_edges,workspace_apps';
 export async function transaction<T>(ctx:Context,ddl:boolean,fn:(sql:Db,w:any,actor:any)=>Promise<T>,allowUnregistered=false):Promise<T> {
- if(!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(ctx.workspace)) fail('bad_workspace');
+ normalizeWorkspaceContext(ctx);
  try {const decoded=nip19.decode(ctx.app);if(decoded.type!=='npub'||nip19.npubEncode(decoded.data as string)!==ctx.app) fail('bad_app');}catch{fail('bad_app');}
  return connection(ddl).begin(async tx=>{
   const sql=tx as unknown as Db;await verifyRole(sql,ddl);
@@ -213,6 +215,7 @@ async function readPhysical(sql:Db,r:any,name:string,key:string,owner?:string) {
  return found?.row;
 }
 export async function verifyBinding(sql:Db,ctx:Context,r:any,name:string) {
+ normalizeWorkspaceContext(ctx);
  if(r?.manifest?.tables[name]?.revision_history)await verifyRevisionHistoryEngine(sql);
  const [b]=await sql`SELECT * FROM nstack_app.bindings WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND logical_table=${name}`;
  if(!b||b.state!=='active') fail('binding_unavailable',409);
@@ -225,6 +228,14 @@ export async function read(ctx:Context,name:string,key:string) {
   const row=await readPhysical(sql,r,name,key,actor.id);
   if(!row||row.deleted_at||!await rowAllowed(sql,ctx,w,actor,t,r.manifest,row)) fail('unavailable',404);
   return {row:projectRow(r,name,row)};
+ });
+}
+/** Authorized consumers can inspect the exact immutable schema they are using. */
+export async function readManifest(ctx:Context) {
+ return transaction(ctx,false,async(sql)=>{
+  const r=await active(sql,ctx);
+  return {workspace_id:ctx.workspace,app_npub:ctx.app,manifest_version:r.readerVersion,
+   manifest_sha256:digest(r.reader),manifest:r.reader,storage_manifest_version:r.version,storage_manifest_sha256:digest(r.manifest)};
  });
 }
 type Op={table:string;key:string;kind:'insert'|'update'|'delete';input:any};
@@ -266,6 +277,8 @@ function rules(t:Table,current:any,data:any,kind:'insert'|'update'|'delete',now:
 /** One authorized, validated row write. Returns a neutral conflict or the committed row. */
 async function apply(sql:Db,ctx:Context,w:any,actor:any,r:any,op:Op) {
  const {table:name,key,kind,input}=op,t=table(r.manifest,name),reader=readerTable(r,name);
+ if((t.resource_key||t.signed_envelopes?.length)&&t.columns.id.type==='uuid'&&key!==key.toLowerCase())fail('noncanonical_row_key',422);
+ if(kind==='insert'&&t.resource_key&&key!==String(input.container_id).toLowerCase())fail('resource_key_mismatch',422);
  if(input.data){fields(input.data,Object.keys(reader.columns).filter(c=>c!=='id'&&!reader.columns[c].server));for(const [c,v] of Object.entries(input.data))value(reader.columns[c],v);}
  await verifyBinding(sql,ctx,r,name);
  const current=await readPhysical(sql,r,name,key,actor.id);
@@ -289,6 +302,11 @@ async function apply(sql:Db,ctx:Context,w:any,actor:any,r:any,op:Op) {
  } else if(input.container_id!==undefined&&input.container_id!==current.container_id) fail('immutable_scope');
  if(t.profile==='MR') Object.assign(d,{updated_at:now,updated_by_actor_id:actor.id});
  if(Buffer.byteLength(JSON.stringify(d))>262144) fail('row_too_large',413);
+ if(t.signed_envelopes?.length){
+  const [author]=current?await sql`SELECT npub FROM flightdeck_pg_actors WHERE id=${current.created_by_actor_id}`:[{npub:ctx.actor}];
+  if(!author)fail('unavailable',404);
+  verifyRowEnvelopes(t,{...current,...d},author.npub,{workspace:ctx.workspace,app:ctx.app,key,resource:(current?.container_id??input.container_id)});
+ }
  // Validate parent visibility as well as the database-enforced same-container/owner FK.
  // Actor-scoped references restrict parent removal: tombstone the caller's live children first (same atomic batch).
  if(kind==='delete'&&t.key_scope==='actor') for(const [child,ct] of Object.entries(r.manifest.tables)) for(const fk of ct.foreign_keys??[]) if(fk.table===name&&ct.key_scope==='actor') {
@@ -399,16 +417,17 @@ export async function query(ctx:Context,name:string,input:any) {
   fields(order[0],['column','direction']);
   const column=order[0].column,dir=order[0].direction??'asc';
   if(!t.columns[column]||t.columns[column].nullable||!['asc','desc'].includes(dir)||['json','bool'].includes(t.columns[column].type)) fail('bad_order');
+  const queryColumn=(name:string):Column|undefined=>name==='container_id'&&t.policy.mode==='container'?{type:'uuid'}:t.columns[name];
   const equality:string[]=[];
-  for(const f of where) {fields(f,['column','op','value']);if(!t.columns[f.column]||!['eq','neq','is_null','in','lt','lte','gt','gte','prefix'].includes(f.op)) fail('bad_filter');if(f.op==='eq') equality.push(f.column);}
-  const indexes=[tie(t),...t.indexes.map(i=>[...i,...tie(t).filter(c=>!i.includes(c))])];
+  for(const f of where) {fields(f,['column','op','value']);if(f.column==='container_id'&&f.op!=='eq')fail('bad_filter');if(!queryColumn(f.column)||!['eq','neq','is_null','in','lt','lte','gt','gte','prefix'].includes(f.op)) fail('bad_filter');if(f.op==='eq') equality.push(f.column);}
+  const indexes=[tie(t),...(t.policy.mode==='container'?[['container_id',...tie(t)]]:[]),...t.indexes.map(i=>[...i,...tie(t).filter(c=>!i.includes(c))])];
   const used=[...new Set([...where.map((f:any)=>f.column),column])];
   if(!indexes.some(i=>{const eq=equality.filter(c=>c!==column);return eq.every(c=>i.slice(0,eq.length).includes(c))&&i[eq.length]===column&&used.every(c=>[...eq,column].includes(c));})) fail('index_required');
   const vis=await visibility(sql,ctx,w,actor,t,r.manifest),params:any[]=[];
   const bind=(v:any)=>{params.push(v);return '$'+params.length;};
   const clauses=[vis(ident,bind),`workspace_id=${bind(ctx.workspace)}::uuid`,'deleted_at IS NULL'];
   for(const f of where) {
-   const q=ident(f.column),d=t.columns[f.column];
+   const q=ident(f.column),d=queryColumn(f.column)!;
    if(f.op==='is_null'){if(typeof f.value!=='boolean') fail('bad_filter');clauses.push(q+(f.value?' IS NULL':' IS NOT NULL'));continue;}
    if(f.op==='in'){if(!Array.isArray(f.value)||!f.value.length||f.value.length>100) fail('bad_filter');for(const v of f.value)value(d,v);clauses.push(`${q} IN (${f.value.map(bind).join(',')})`);continue;}
    value(d,f.value);
@@ -576,7 +595,7 @@ export async function installationStatus(ctx:Context) {
 }
 
 export async function listInstallations(workspace:string,actor:string) {
- if(!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(workspace))fail('bad_workspace');
+ workspace=canonicalWorkspaceId(workspace);
  return connection().begin(async tx=>{
   const sql=tx as unknown as Db;await verifyRole(sql);await sql`SELECT nstack_app.lock_authority()`;
   const [member]=await sql`SELECT 1 FROM flightdeck_pg_workspace_memberships m JOIN flightdeck_pg_actors a ON a.id=m.actor_id WHERE m.workspace_id=${workspace} AND a.npub=${actor}`;
@@ -601,6 +620,7 @@ export async function history(ctx:Context,name:string,key:string,input:any) {
 }
 /** For shared server primitives which hold the same authority locks through commit. */
 export async function authorizeCoreAppRecord(sql:Db,ctx:Context,name:string,key:string,write=false) {
+ normalizeWorkspaceContext(ctx);
  const [w]=await sql`SELECT * FROM flightdeck_pg_workspaces WHERE id=${ctx.workspace} AND app_npub IS NULL`;
  const [actor]=await sql`SELECT a.* FROM flightdeck_pg_actors a JOIN flightdeck_pg_workspace_memberships m ON m.actor_id=a.id WHERE m.workspace_id=${ctx.workspace} AND a.npub=${ctx.actor}`;
  if(!w||!actor)fail('unavailable',404);
@@ -608,4 +628,34 @@ export async function authorizeCoreAppRecord(sql:Db,ctx:Context,name:string,key:
  const row=await readPhysical(sql,r,name,key,actor.id);
  if(!row||row.deleted_at||!await rowAllowed(sql,ctx,w,actor,t,r.manifest,row,write?'update':'read'))fail('unavailable',404);
  return {row,actor,workspace:w,table:t};
+}
+
+/** Internal control-plane adapter for the generic resource/row coordinator. The
+ * caller must hold core authority/resource locks and the namespace advisory lock.
+ * It reuses the same schema, reader, CAS, history and row-policy enforcement as
+ * ordinary v5 writes; it accepts no physical identifiers, SQL or owner override. */
+export async function applyCoreResourceRowOperation(sql:Db,ctx:Context,input:any) {
+ normalizeWorkspaceContext(ctx);
+ fields(input,['table','key','kind','expected_row_version','data','container_id']);
+ if(!['insert','update','delete'].includes(input.kind)||typeof input.table!=='string'||!/^[a-z][a-z0-9_]*$/.test(input.table)||typeof input.key!=='string'||!keyPattern.test(input.key)||!expectedVersion(input.expected_row_version))fail('bad_batch');
+ const [w]=await sql`SELECT * FROM flightdeck_pg_workspaces WHERE id=${ctx.workspace} AND app_npub IS NULL`;
+ const [actor]=await sql`SELECT a.* FROM flightdeck_pg_actors a JOIN flightdeck_pg_workspace_memberships m ON m.actor_id=a.id WHERE m.workspace_id=${ctx.workspace} AND a.npub=${ctx.actor}`;
+ if(!w||!actor)fail('unavailable',404);
+ const r=await active(sql,ctx);
+ const op={table:input.table,key:input.key,kind:input.kind,input:{expected_row_version:input.expected_row_version,data:input.data,container_id:input.container_id}};
+ validateReaderInput(r,op.table,op.input);
+ const result:any=await apply(sql,ctx,w,actor,r,op);
+ if(result.conflict)fail('row_conflict',409);
+ return {table:op.table,key:op.key,row:projectRow(r,op.table,result.row)};
+}
+/** Replays report current authorized canonical rows rather than stale receipt
+ * images. A tombstone can be returned only under its current retained row ACL. */
+export async function readCoreResourceTransactionRow(sql:Db,ctx:Context,name:string,key:string) {
+ normalizeWorkspaceContext(ctx);
+ const [w]=await sql`SELECT * FROM flightdeck_pg_workspaces WHERE id=${ctx.workspace} AND app_npub IS NULL`;
+ const [actor]=await sql`SELECT a.* FROM flightdeck_pg_actors a JOIN flightdeck_pg_workspace_memberships m ON m.actor_id=a.id WHERE m.workspace_id=${ctx.workspace} AND a.npub=${ctx.actor}`;
+ if(!w||!actor)fail('unavailable',404);
+ const r=await active(sql,ctx),t=table(r.manifest,name);readerTable(r,name);await verifyBinding(sql,ctx,r,name);
+ const row=await readPhysical(sql,r,name,key,actor.id);
+ return row&&await rowAllowed(sql,ctx,w,actor,t,r.manifest,row)?{table:name,key,row:projectRow(r,name,row)}:{table:name,key,unavailable:true};
 }

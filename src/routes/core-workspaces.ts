@@ -6,6 +6,7 @@ import { installedAdmin } from '../installation/state';
 import { CoreWorkspaceError, createCoreWorkspace, listCoreWorkspaces, readCoreWorkspace } from '../services/core-workspaces';
 import { listInstallations } from '../app-data/service';
 import { AppDbError } from '../services/app-db';
+import { coreCapabilities } from '../services/core-capabilities';
 
 export const coreWorkspacesRouter = new Hono();
 coreWorkspacesRouter.use('/', bodyLimit({ maxSize: 16_384, onError: c => c.json({ code: 'request_too_large' }, 413) }));
@@ -19,6 +20,10 @@ coreWorkspacesRouter.onError((error, c) => {
 coreWorkspacesRouter.get('/:workspaceId/installations', async c => {
   const signer = await requireNip98Auth(c); if (signer instanceof Response) return signer;
   return c.json(await listInstallations(c.req.param('workspaceId'),signer));
+});
+coreWorkspacesRouter.get('/:workspaceId/capabilities', async c => {
+  const signer = await requireNip98Auth(c); if (signer instanceof Response) return signer;
+  return c.json(await coreCapabilities(c.req.param('workspaceId'),signer));
 });
 coreWorkspacesRouter.post('/', async c => {
   const signer = await requireNip98Auth(c); if (signer instanceof Response) return signer;

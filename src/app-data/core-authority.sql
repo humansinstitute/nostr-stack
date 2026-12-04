@@ -10,6 +10,22 @@ CREATE TABLE IF NOT EXISTS nstack_app_resources (
  PRIMARY KEY(workspace_id,app_npub,id),
  FOREIGN KEY(workspace_id,owner_actor_id) REFERENCES flightdeck_pg_workspace_memberships(workspace_id,actor_id)
 );
+-- Existing flat resources keep null parents and no inherited permissions.
+ALTER TABLE nstack_app_resources ADD COLUMN IF NOT EXISTS parent_resource_id uuid;
+ALTER TABLE nstack_app_resources ADD COLUMN IF NOT EXISTS inherit_permissions text[] NOT NULL DEFAULT '{}';
+DO $$ BEGIN
+ IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='nstack_app_resources'::regclass AND conname='core_resource_parent') THEN
+  ALTER TABLE nstack_app_resources ADD CONSTRAINT core_resource_parent FOREIGN KEY(workspace_id,app_npub,parent_resource_id)
+   REFERENCES nstack_app_resources(workspace_id,app_npub,id);
+ END IF;
+ IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='nstack_app_resources'::regclass AND conname='core_resource_inheritance') THEN
+  ALTER TABLE nstack_app_resources ADD CONSTRAINT core_resource_inheritance CHECK(
+   parent_resource_id IS DISTINCT FROM id
+   AND inherit_permissions <@ ARRAY['read','write','manage']::text[] AND cardinality(inherit_permissions)<=3
+   AND (parent_resource_id IS NOT NULL OR cardinality(inherit_permissions)=0));
+ END IF;
+END $$;
+CREATE INDEX IF NOT EXISTS nstack_app_resources_parent ON nstack_app_resources(workspace_id,app_npub,parent_resource_id);
 CREATE TABLE IF NOT EXISTS nstack_app_resource_grants (
  workspace_id uuid NOT NULL,
  app_npub text NOT NULL,

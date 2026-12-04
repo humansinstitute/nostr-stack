@@ -29,11 +29,29 @@ is atomic, reauthorizes retries, preserves actor identities and forbids removing
 the workspace owner or granting workspace ownership through an app. Changes made
 by other core writers also advance the authority revision.
 
-App resources are flat identities keyed by exact workspace/app/resource UUID, with owner and revision. They contain no application type or domain workflow. Resource routes support owner creation, authorized read and CAS replacement of up to 256 direct actor/group read/write/manage grants. They enforce current workspace membership and exact app registration. Resource management never grants workspace management. Direct group membership is supported; inheritance, moves and archival are not implemented by this stage.
+App resources are identities keyed by exact workspace/app/resource UUID, with owner and revision. They contain no application type or domain workflow. Resource routes support owner creation, authorized read and CAS replacement of up to 256 direct actor/group read/write/manage grants. They enforce current workspace membership and exact app registration. Resource management never grants workspace management. Direct group membership is supported. Existing flat resources remain roots with no inherited permissions. Hierarchy is optional and explicit per edge; archival remains app-owned.
 
 App manifests may alias `resource.read` and `resource.write` for container policies. Row authorization, bounded query/sync and record-bound storage share the same resource authority. Authority locks serialize revocation against admitted operations, and membership/grant changes advance the journal access generation. Namespace or resource UUID similarity grants no access. Existing channel-based compatibility authorization remains on its original routes.
 
 Independent consumers include Ambulando documents/chat and inventory orders with attachments. Acceptance includes foreign workspace/app denial, direct group revocation, CAS/retries and an admitted read that prevents revocation from overtaking its authority check.
+
+## Bounded hierarchy and atomic app initialization
+
+GET `resources/graph` returns authorized resources and link-only ancestor IDs. An ancestor link never implies permission to its app row, label, grants or content. Each child declares exactly which of read/write/manage it inherits; the default is none. The graph is bounded to 1,000 resources and depth 16. Direct grants and shared workspace/group membership remain authoritative.
+
+POST `resources/transaction` accepts an exact mutation UUID, graph `expected_access_revision` and at most 100 closed resource-create/grant/move or row insert/update/delete operations (1 MB request). This lets an app create its resource, metadata and first content rows atomically. Every row still passes manifest validation, CAS, durable signature, history, foreign-key and current authority checks. SQL, owner overrides and physical identifiers are refused. Retries reauthorize and return current canonical rows; reuse with changed intent conflicts.
+
+POST `resources/{resourceId}/move-preview` computes bounded effective actor gains/losses for the subtree. A move requires manage authority over source, old parent and new parent (workspace owner for root placement). Approval pins source/parent revisions, access revision and the exact preview digest; the server recomputes under the same locks. A move is first and the only resource-authority operation in its transaction; row operations may follow. IDs, histories and bound objects survive relocation. Cycles, stale previews and capacity overflow fail atomically.
+
+A container table may declare `resource_key:true` so its UUID row key must equal its immutable container UUID. App metadata then names the same resource instead of maintaining a second authority graph. Queries may use equality on the system `container_id`, backed by the compiler-owned container/key index and normal current-resource visibility. Other system-container predicates are refused.
+
+## Durable app-declared signatures and negotiation
+
+A table may declare at most four immutable `signed_envelopes` rules binding an event column, kind, content column and exact tags to columns, literals or workspace/app/record/resource context. Workspace/app/record bindings are mandatory; resource context requires a container table. Every write verifies the original row author's Nostr proof and exact content/tags. Updating signed fields requires a valid replacement proof from that author; a tombstone retains its proof. These are durable records, separate from fresh, exact-URL NIP-98 request authentication.
+
+Member-authenticated GET `/api/v5/workspaces/{workspaceId}/capabilities` negotiates ready infrastructure before registering an app. It verifies restricted roles and installed kernel structures, reports versioned features and bounds, and explicitly reports that storage does not provide private-content encryption. Unavailable infrastructure fails closed. GET the app's `manifest` returns its selected approved reader manifest/hash and current installation version/hash.
+
+Workspace UUID spelling is canonicalized internally before namespace, receipt and advisory-lock keys. Exact outgoing URL bytes remain part of NIP-98 authentication; a signature over a lowercase URL does not authenticate its uppercase variant. The mixed-case concurrency regression verifies parent tombstones serialize with actor-scoped child inserts across both URL spellings.
 
 ## Required revisions
 

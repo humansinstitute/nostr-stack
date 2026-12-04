@@ -1,3 +1,4 @@
+import { normalizeWorkspaceContext } from './workspace-context';
 import { nip19 } from 'nostr-tools';
 import { getDb } from '../db';
 import { digest, fail, fields, readAliases, writeAliases } from './manifest';
@@ -8,10 +9,11 @@ export const coreReadAliases = ['resource.read', ...readAliases] as const;
 export const coreWriteAliases = ['resource.write', ...writeAliases] as const;
 export const CORE_RESOURCE_LIMIT = 1000;
 export const CORE_RESOURCE_GRANT_LIMIT = 256;
+export const CORE_RESOURCE_MAX_DEPTH = 16;
 const uuid = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(value);
 const version = (value: unknown): value is string => typeof value === 'string' && /^(0|[1-9][0-9]{0,18})$/.test(value) && BigInt(value) <= 9223372036854775806n;
 function validateContext(ctx: CoreAuthorityContext) {
-  if (!uuid(ctx.workspace)) fail('bad_workspace');
+  normalizeWorkspaceContext(ctx);
   for (const identity of [ctx.app, ctx.actor]) {
     try { const decoded = nip19.decode(identity); if (decoded.type !== 'npub' || nip19.npubEncode(decoded.data) !== identity) fail('bad_identity'); }
     catch { fail('bad_identity'); }
@@ -43,39 +45,58 @@ function verbClass(verb: string): 'can_read' | 'can_write' | 'can_manage' | null
   if (verb === 'resource.manage') return 'can_manage';
   return null;
 }
-/** Flat resources and direct group memberships only. No app namespace, workspace
- * membership, legacy channel UUID or foreign resource implies resource access. */
+/** Only explicit ancestor grants inherit, and only across edges opting into the
+ * requested permission. Ownership, workspace management and membership never inherit.
+ * The bounded single-parent walk cannot turn hidden ancestor content into readable rows. */
+function ancestors(sourceFilter: string, permissionParameter: string) {
+  return `WITH RECURSIVE ancestors AS (
+    SELECT r.id AS resource_id,r.id AS ancestor_id,r.parent_resource_id,r.inherit_permissions,
+      0 AS depth,ARRAY[r.id] AS path,false AS cycle
+    FROM nstack_app_resources r WHERE r.workspace_id=$1 AND r.app_npub=$2 ${sourceFilter}
+    UNION ALL
+    SELECT a.resource_id,p.id,p.parent_resource_id,p.inherit_permissions,a.depth+1,a.path||p.id,p.id=ANY(a.path)
+    FROM ancestors a JOIN nstack_app_resources p ON p.workspace_id=$1 AND p.app_npub=$2 AND p.id=a.parent_resource_id
+    WHERE ${permissionParameter}=ANY(a.inherit_permissions) AND a.depth<${CORE_RESOURCE_MAX_DEPTH} AND NOT a.cycle
+  )`;
+}
+const permissionName = (column: string) => ({ can_read: 'read', can_write: 'write', can_manage: 'manage' }[column]!);
+function permitted(column: string, actorParameter: string, permissionParameter: string) {
+  return `(r.owner_actor_id=${actorParameter} OR EXISTS(SELECT 1 FROM ancestors a JOIN nstack_app_resource_grants g
+    ON g.workspace_id=r.workspace_id AND g.app_npub=r.app_npub AND g.resource_id=a.ancestor_id
+    WHERE a.resource_id=r.id AND g.${column} AND ((g.principal_type='actor' AND g.actor_id=${actorParameter})
+      OR (g.principal_type='group' AND EXISTS(SELECT 1 FROM flightdeck_pg_group_memberships m
+        WHERE m.workspace_id=r.workspace_id AND m.group_id=g.group_id AND m.actor_id=${actorParameter})))))
+    AND NOT EXISTS(SELECT 1 FROM ancestors a WHERE a.resource_id=r.id AND (a.cycle OR
+      (a.depth=${CORE_RESOURCE_MAX_DEPTH} AND a.parent_resource_id IS NOT NULL AND ${permissionParameter}=ANY(a.inherit_permissions))))`;
+}
 export async function corePermission(sql: Db, ctx: CoreAuthorityContext, verb: string, resourceId?: string): Promise<boolean> {
   if (verb === 'workspace.manage') return coreManage(sql, ctx);
   const column = verbClass(verb);
   if (!column || !uuid(resourceId)) return false;
   const actor = await context(sql, ctx);
   if (!actor) return false;
-  const [row] = await sql.unsafe(`SELECT 1 FROM nstack_app_resources r WHERE r.workspace_id=$1 AND r.app_npub=$2 AND r.id=$3
-    AND (r.owner_actor_id=$4 OR EXISTS(SELECT 1 FROM nstack_app_resource_grants g
-      WHERE g.workspace_id=r.workspace_id AND g.app_npub=r.app_npub AND g.resource_id=r.id AND g.${column}
-      AND ((g.principal_type='actor' AND g.actor_id=$4) OR (g.principal_type='group' AND EXISTS(
-        SELECT 1 FROM flightdeck_pg_group_memberships m WHERE m.workspace_id=r.workspace_id AND m.group_id=g.group_id AND m.actor_id=$4)))))`,
-    [ctx.workspace, ctx.app, resourceId, actor.actor_id]);
+  const [row] = await sql.unsafe(`${ancestors('AND r.id=$3', '$5')}
+    SELECT 1 FROM nstack_app_resources r WHERE r.workspace_id=$1 AND r.app_npub=$2 AND r.id=$3
+      AND ${permitted(column, '$4', '$5')}`, [ctx.workspace, ctx.app, resourceId, actor.actor_id, permissionName(column)]);
   return !!row;
 }
 export async function allowedCoreContainers(sql: Db, ctx: CoreAuthorityContext, verb: string): Promise<string[]> {
   const column = verbClass(verb), actor = await context(sql, ctx);
   if (!column || !actor) return [];
-  const rows = await sql.unsafe(`SELECT r.id FROM nstack_app_resources r WHERE r.workspace_id=$1 AND r.app_npub=$2
-    AND (r.owner_actor_id=$3 OR EXISTS(SELECT 1 FROM nstack_app_resource_grants g
-      WHERE g.workspace_id=r.workspace_id AND g.app_npub=r.app_npub AND g.resource_id=r.id AND g.${column}
-      AND ((g.principal_type='actor' AND g.actor_id=$3) OR (g.principal_type='group' AND EXISTS(
-        SELECT 1 FROM flightdeck_pg_group_memberships m WHERE m.workspace_id=r.workspace_id AND m.group_id=g.group_id AND m.actor_id=$3)))))
-    ORDER BY r.id LIMIT ${CORE_RESOURCE_LIMIT + 1}`, [ctx.workspace, ctx.app, actor.actor_id]);
+  const rows = await sql.unsafe(`${ancestors('', '$4')}
+    SELECT r.id FROM nstack_app_resources r WHERE r.workspace_id=$1 AND r.app_npub=$2
+      AND ${permitted(column, '$3', '$4')} ORDER BY r.id LIMIT ${CORE_RESOURCE_LIMIT + 1}`,
+    [ctx.workspace, ctx.app, actor.actor_id, permissionName(column)]);
   if (rows.length > CORE_RESOURCE_LIMIT) fail('resource_limit', 409);
   return rows.map(row => row.id);
 }
-async function bump(sql: Db, ctx: CoreAuthorityContext) {
+/** Internal control-plane helper; callers hold lockCoreAuthority through commit. */
+export const coreResourceContext = context;
+export async function bumpCoreAccess(sql: Db, ctx: CoreAuthorityContext) {
   await sql`INSERT INTO flightdeck_pg_record_clock(workspace_id) VALUES(${ctx.workspace}) ON CONFLICT DO NOTHING`;
   await sql`UPDATE flightdeck_pg_record_clock SET access_revision=access_revision+1 WHERE workspace_id=${ctx.workspace}`;
 }
-function resource(row: any) { return { id: row.id, workspace_id: row.workspace_id, app_npub: row.app_npub, owner_actor_id: row.owner_actor_id, revision: String(row.revision), created_at: row.created_at }; }
+export function serializeCoreResource(row: any) { return { id: row.id, workspace_id: row.workspace_id, app_npub: row.app_npub, owner_actor_id: row.owner_actor_id, revision: String(row.revision), created_at: row.created_at, parent_resource_id: row.parent_resource_id ?? null, inherit_permissions: row.inherit_permissions ?? [] }; }
 async function resourceTransaction<T>(ctx: CoreAuthorityContext, write: boolean, sql: Db, run: (tx: Db) => Promise<T>): Promise<T> {
   validateContext(ctx);
   return sql.begin(async tx => {
@@ -93,13 +114,13 @@ export async function createCoreResource(ctx: CoreAuthorityContext, id: string, 
     if (!await coreManage(db, ctx)) fail('unavailable', 404);
     const actor = await context(db, ctx);
     const [prior] = await db`SELECT * FROM nstack_app_resources WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND id=${id}`;
-    if (prior) return { resource: resource(prior), replayed: true };
+    if (prior) return { resource: serializeCoreResource(prior), replayed: true };
     const [count] = await db`SELECT count(*)::int AS n FROM nstack_app_resources WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app}`;
     if (count.n >= CORE_RESOURCE_LIMIT) fail('resource_limit', 409);
     const [created] = await db`INSERT INTO nstack_app_resources(workspace_id,app_npub,id,owner_actor_id)
       VALUES(${ctx.workspace},${ctx.app},${id},${actor.actor_id}) RETURNING *`;
-    await bump(db, ctx);
-    return { resource: resource(created), replayed: false };
+    await bumpCoreAccess(db, ctx);
+    return { resource: serializeCoreResource(created), replayed: false };
   });
 }
 interface Grant { principal_type: 'actor' | 'group'; principal_id: string; read: boolean; write: boolean; manage: boolean }
@@ -120,13 +141,16 @@ function grants(input: unknown): { expected_revision: string; grants: Grant[] } 
   return { expected_revision: body.expected_revision, grants: body.grants.map((g: Grant) => ({ ...g, principal_id: g.principal_id.toLowerCase() })).sort((a: Grant, b: Grant) => (a.principal_type + a.principal_id).localeCompare(b.principal_type + b.principal_id)) };
 }
 export async function replaceCoreResourceGrants(ctx: CoreAuthorityContext, id: string, input: unknown, sql: Db = getDb()) {
+  return resourceTransaction(ctx, true, sql, db => replaceCoreResourceGrantsInTransaction(db, ctx, id, input));
+}
+/** Internal typed operation; never opens another transaction or accepts SQL. */
+export async function replaceCoreResourceGrantsInTransaction(db: Db, ctx: CoreAuthorityContext, id: string, input: unknown) {
   if (!uuid(id)) fail('bad_resource');
   const body = grants(input), checksum = digest(body);
-  return resourceTransaction(ctx, true, sql, async db => {
     if (!await corePermission(db, ctx, 'resource.manage', id)) fail('unavailable', 404);
     const [prior] = await db`SELECT * FROM nstack_app_resources WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND id=${id}`;
     if (String(prior.revision) !== body.expected_revision) {
-      if (BigInt(prior.revision) === BigInt(body.expected_revision) + 1n && prior.last_change_hash === checksum) return { resource: resource(prior), replayed: true };
+      if (BigInt(prior.revision) === BigInt(body.expected_revision) + 1n && prior.last_change_hash === checksum) return { resource: serializeCoreResource(prior), replayed: true };
       fail('resource_conflict', 409);
     }
     for (const grant of body.grants) {
@@ -140,16 +164,15 @@ export async function replaceCoreResourceGrants(ctx: CoreAuthorityContext, id: s
       VALUES(${ctx.workspace},${ctx.app},${id},${grant.principal_type},${grant.principal_id},${grant.principal_type === 'actor' ? grant.principal_id : null},${grant.principal_type === 'group' ? grant.principal_id : null},${grant.read},${grant.write},${grant.manage})`;
     const [updated] = await db`UPDATE nstack_app_resources SET revision=revision+1,last_change_hash=${checksum}
       WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND id=${id} RETURNING *`;
-    await bump(db, ctx);
-    return { resource: resource(updated), replayed: false };
-  });
+    await bumpCoreAccess(db, ctx);
+    return { resource: serializeCoreResource(updated), replayed: false };
 }
 export async function readCoreResource(ctx: CoreAuthorityContext, id: string, sql: Db = getDb()) {
   if (!uuid(id)) fail('bad_resource');
   return resourceTransaction(ctx, false, sql, async db => {
     if (!await corePermission(db, ctx, 'resource.read', id)) fail('unavailable', 404);
     const [row] = await db`SELECT * FROM nstack_app_resources WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND id=${id}`;
-    return { resource: resource(row) };
+    return { resource: serializeCoreResource(row) };
   });
 }
 export async function readCoreResourceGrants(ctx: CoreAuthorityContext, id: string, sql: Db = getDb()) {
@@ -161,6 +184,6 @@ export async function readCoreResourceGrants(ctx: CoreAuthorityContext, id: stri
       FROM nstack_app_resource_grants WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND resource_id=${id}
       ORDER BY principal_type,principal_id LIMIT ${CORE_RESOURCE_GRANT_LIMIT + 1}`;
     if (entries.length > CORE_RESOURCE_GRANT_LIMIT) fail('grant_limit', 409);
-    return { resource: resource(row), grants: entries };
+    return { resource: serializeCoreResource(row), grants: entries };
   });
 }

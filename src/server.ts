@@ -3,6 +3,7 @@ import { coreWorkspacesRouter } from './routes/core-workspaces';
 import { appResourcesRouter } from './routes/app-resources';
 import { appResourceStorageRouter } from './routes/app-resource-storage';
 import { coreMembershipsRouter } from './routes/core-memberships';
+import { coreResourceTransactionsRouter } from './routes/core-resource-transactions';
 import { appRowsV1Router } from './routes/app-rows-v1';
 import { nappletRouter } from './routes/napplets';
 import { registeredAppStorageRouter } from './routes/registered-app-storage';
@@ -174,6 +175,7 @@ export function createApp(options: CreateAppOptions = {}) {
   }
   app.route('/api/v5/workspaces', coreWorkspacesRouter);
   app.route('/api/v5/workspaces', coreMembershipsRouter);
+  app.route('/api/v5/workspaces', coreResourceTransactionsRouter);
   app.route('/api/v5/workspaces', appResourcesRouter);
   app.route('/api/v5/workspaces', appResourceStorageRouter);
   app.route('/api/v5/workspaces', appDataRouter);

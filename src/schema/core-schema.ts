@@ -42,6 +42,7 @@ export async function ensureCoreSchema(sql: Db = getDb()): Promise<void> {
     await tx.unsafe(readFileSync(new URL('./core-v1.sql', import.meta.url), 'utf8'));
     await tx.unsafe(readFileSync(new URL('./core-record-journal.sql', import.meta.url), 'utf8'));
     await tx.unsafe(readFileSync(new URL('../app-data/core-authority.sql', import.meta.url), 'utf8'));
+    await tx.unsafe(readFileSync(new URL('../app-data/core-resource-transactions.sql', import.meta.url), 'utf8'));
     await tx.unsafe(readFileSync(new URL('../app-data/resource-storage.sql', import.meta.url), 'utf8'));
     await tx.unsafe(readFileSync(new URL('./core-memberships.sql', import.meta.url), 'utf8'));
     await tx.unsafe(managedAppStorageSql);
