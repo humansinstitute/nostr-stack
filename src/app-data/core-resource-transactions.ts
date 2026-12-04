@@ -1,3 +1,4 @@
+import { validateEditSessionProof } from './edit-sessions';
 import { normalizeWorkspaceContext } from './workspace-context';
 import { getDb } from '../db';
 import type { Db } from './connections';
@@ -7,7 +8,7 @@ import {
   CORE_RESOURCE_LIMIT, CORE_RESOURCE_MAX_DEPTH, lockCoreAuthority,
   replaceCoreResourceGrantsInTransaction, serializeCoreResource,
 } from './core-authority';
-import { applyCoreResourceRowOperation, readCoreResourceTransactionRow, type Context } from './service';
+import { authorizeCoreAppRecord, assertCoreEditSession, applyCoreResourceRowOperation, readCoreResourceTransactionRow, type Context } from './service';
 
 export const CORE_RESOURCE_TRANSACTION_LIMIT = 100;
 export const CORE_RESOURCE_PREVIEW_PAIR_LIMIT = 10_000;
@@ -19,7 +20,8 @@ interface Create { kind: 'resource_create'; resource_id: string; parent_resource
 interface Move { kind: 'resource_move'; resource_id: string; parent_resource_id: string | null; inherit_permissions: Permission[]; confirmation_sha256: string }
 interface Grants { kind: 'resource_grants'; resource_id: string; expected_revision: string; grants: unknown[] }
 interface Row { kind: 'row_insert' | 'row_update' | 'row_delete'; table: string; key: string; expected_row_version: string; data?: object; container_id?: string }
-type Op = Create | Move | Grants | Row;
+interface Assert {kind:'edit_session_assert';table:string;key:string;lease_id:string;lease_token:string;editor_session_id:string}
+type Op = Create | Move | Grants | Row | Assert;
 interface Input { client_mutation_id: string; expected_access_revision: string; ops: Op[] }
 function mask(value: unknown): asserts value is Permission[] {
   if (!Array.isArray(value) || value.length > 3 || new Set(value).size !== value.length || value.some(v => !['read','write','manage'].includes(v))) fail('bad_inheritance_mask');
@@ -45,6 +47,11 @@ export function validateCoreResourceTransaction(input: unknown): Input {
         fields(op,['kind','resource_id','expected_revision','grants']);
         if (!uuid(op.resource_id) || !decimal(op.expected_revision) || op.expected_revision === '0' || !Array.isArray(op.grants)) fail('bad_resource_grants');
         break;
+      case 'edit_session_assert':
+        fields(op,['kind','table','key','lease_id','lease_token','editor_session_id']);
+        validateEditSessionProof({lease_id:op.lease_id,lease_token:op.lease_token,editor_session_id:op.editor_session_id});
+        if(typeof op.table!=='string'||!/^[a-z][a-z0-9_]{0,62}$/.test(op.table)||typeof op.key!=='string'||!/^[A-Za-z0-9._:-]{1,128}$/.test(op.key))fail('bad_edit_session');
+        break;
       case 'row_insert': case 'row_update': case 'row_delete': {
         fields(op,['kind','table','key','expected_row_version','data','container_id']);
         if (typeof op.table !== 'string' || !/^[a-z][a-z0-9_]{0,62}$/.test(op.table) || typeof op.key !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(op.key) || !decimal(op.expected_row_version)) fail('bad_batch');
@@ -55,8 +62,8 @@ export function validateCoreResourceTransaction(input: unknown): Input {
     }
   }
   const moves = body.ops.filter(op => op.kind === 'resource_move');
-  if (moves.length && (moves.length !== 1 || body.ops[0].kind !== 'resource_move' || body.ops.slice(1).some(op => !op.kind.startsWith('row_')))) fail('move_must_precede_rows');
-  return {...body,ops:body.ops.map(op=>op.kind.startsWith('row_')?op:{...op,resource_id:(op as Create|Move|Grants).resource_id.toLowerCase(),...('parent_resource_id' in op?{parent_resource_id:op.parent_resource_id===null?null:op.parent_resource_id.toLowerCase()}: {})}) as Op[]};
+  if (moves.length && (moves.length !== 1 || body.ops[0].kind !== 'resource_move' || body.ops.slice(1).some(op => !op.kind.startsWith('row_')&&op.kind!=='edit_session_assert'))) fail('move_must_precede_rows');
+  return {...body,ops:body.ops.map(op=>op.kind.startsWith('row_')||op.kind==='edit_session_assert'?op:{...op,resource_id:(op as Create|Move|Grants).resource_id.toLowerCase(),...('parent_resource_id' in op?{parent_resource_id:op.parent_resource_id===null?null:op.parent_resource_id.toLowerCase()}: {})}) as Op[]};
 }
 async function accessRevision(sql: Db, ctx: Context) {
   const [row] = await sql`SELECT access_revision::text AS value FROM flightdeck_pg_record_clock WHERE workspace_id=${ctx.workspace}`;
@@ -191,7 +198,8 @@ export async function transactCoreResources(ctx:Context,input:unknown,sql:Db=get
       if (receipt.request_sha256 !== checksum) fail('resource_mutation_reused',409);
       const results=[];
       for (const op of body.ops) {
-        if (op.kind.startsWith('row_')) results.push({kind:op.kind,...await readCoreResourceTransactionRow(db,ctx,(op as Row).table,(op as Row).key)});
+        if(op.kind==='edit_session_assert'){await authorizeCoreAppRecord(db,ctx,op.table,op.key,true);results.push({kind:op.kind,table:op.table,key:op.key});}
+        else if (op.kind.startsWith('row_')) results.push({kind:op.kind,...await readCoreResourceTransactionRow(db,ctx,(op as Row).table,(op as Row).key)});
         else {
           const item = op as Create|Move|Grants;
           if (!await corePermission(db,ctx,'resource.manage',item.resource_id)) fail('unavailable',404);
@@ -210,8 +218,12 @@ export async function transactCoreResources(ctx:Context,input:unknown,sql:Db=get
     }
     if (await accessRevision(db,ctx)!==body.expected_access_revision) fail('resource_access_conflict',409);
     const results=[];
+    const proofs=new Map<string,Assert>();
     for (const op of body.ops) {
-      if (op.kind === 'resource_create') {
+      if(op.kind==='edit_session_assert'){
+        await assertCoreEditSession(db,ctx,op.table,op.key,{lease_id:op.lease_id,lease_token:op.lease_token,editor_session_id:op.editor_session_id});
+        proofs.set(op.table+'\0'+op.key,op);results.push({kind:op.kind,table:op.table,key:op.key});
+      } else if (op.kind === 'resource_create') {
         if (!await coreManage(db,ctx)) fail('unavailable',404);
         const resources=await graph(db,ctx);
         if (resources.has(op.resource_id)) fail('resource_conflict',409);
@@ -233,7 +245,9 @@ export async function transactCoreResources(ctx:Context,input:unknown,sql:Db=get
         await bumpCoreAccess(db,ctx);results.push({kind:op.kind,resource:serializeCoreResource(moved),source_parent_resource_id:preview.source_parent_resource_id,access_changes:preview.access_changes});
       } else {
         const row=op as Row;
-        results.push({kind:op.kind,...await applyCoreResourceRowOperation(db,ctx,{...row,kind:row.kind.slice(4)})});
+        const asserted=proofs.get(row.table+'\0'+row.key);
+        const edit_session=asserted?{lease_id:asserted.lease_id,lease_token:asserted.lease_token,editor_session_id:asserted.editor_session_id}:undefined;
+        results.push({kind:op.kind,...await applyCoreResourceRowOperation(db,ctx,{...row,kind:row.kind.slice(4),edit_session})});
       }
     }
     const result={status:'committed',client_mutation_id:body.client_mutation_id,access_revision:await accessRevision(db,ctx),results,replayed:false};

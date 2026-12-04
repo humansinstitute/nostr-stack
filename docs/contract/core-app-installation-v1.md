@@ -57,14 +57,79 @@ Workspace UUID spelling is canonicalized internally before namespace, receipt an
 
 An MR table may declare `revision_history:true`. The trusted write engine captures each serialized row version, including tombstones, in generic immutable revision persistence in the same transaction. A direct row mutation cannot omit history. Enabling capture on an existing table starts with an explicit baseline; it does not invent earlier versions. Once enabled, an additive manifest cannot disable it.
 
-GET `tables/{table}/rows/{key}/history?after_version=0&limit=50` uses current row authority, including a retained tombstone, and the selected approved read profile. It returns bounded immutable snapshots with decimal-string row versions and capture provenance. Older reader profiles do not receive new fields. Missing or altered capture/immutability infrastructure fails closed during binding verification. This primitive supports document versions and inventory stock changes; it is not an edit-lease or concurrent document session protocol.
+GET `tables/{table}/rows/{key}/history?after_version=0&limit=50` uses current row authority, including a retained tombstone, and the selected approved read profile. It returns bounded immutable snapshots with decimal-string row versions and capture provenance. Older reader profiles do not receive new fields. Missing or altered capture/immutability infrastructure fails closed during binding verification. This primitive supports document versions and inventory stock changes; edit sessions below provide the separate fenced editing primitive.
 
 ## Record-bound private objects
 
 Under the same app base, POST `tables/{table}/rows/{key}/objects` prepares bounded bytes for an existing resource-scoped row using exact mutation ID, digest, length, filename and content type. Signed PUT `.../objects/{objectId}` stores the exact bytes and completes metadata. GET rechecks current live row/resource authority and verifies digest/length before returning an attachment. No presigned or public URL bypasses later authorization. Upload retries are identity-preserving; legacy object helpers refuse these bound objects even for their uploader.
 
-Objects are bounded to 8 MiB and admitted reads hold authority locks through retrieval. Applications encrypt private bytes before upload when provider confidentiality is required; storage ACLs alone do not provide that confidentiality. This primitive does not implement application edit leases, version selection, media transforms or legacy file migration.
+Objects are bounded to 8 MiB and admitted reads hold authority locks through retrieval. Applications encrypt private bytes before upload when provider confidentiality is required; storage ACLs alone do not provide that confidentiality. This object primitive does not select versions, transform media or migrate legacy files. Edit sessions below fence app row publication independently.
 
 ## Validation and activation
 
 Opt-in suites use explicit localhost `CORE_FIXTURE_DATABASE_URL` databases owned by the test. They exercise real PostgreSQL, restricted role logins, signed Hono routes, browser signing/retry flows, namespace denial, rollback, resource revocation and revision/storage enforcement. Docker startup validation is separate from shared runtime activation. No passing source or fixture suite authorizes restarting an existing service, migrating its data, or claiming a native update was installed.
+
+
+## Bounded generic edit sessions
+
+The versioned `app-edit-sessions.v1` capability verifies the installed trusted
+functions and restricted persistence, including both writer signatures. Missing
+or altered enforcement fails closed; table presence alone never advertises it.
+The explicit App Data installer installs the matching SQL kernel. No shared
+service is activated merely by a source update.
+
+An MR table with global keys may opt into `edit_session_required:true`. Enabling
+it is an approved additive tightening; removing it is non-additive. Actor-keyed
+required tables are currently rejected before approval. Existing tables without
+the flag retain their original behavior. A provisional insert can exist before
+acquisition, allowing record-bound object upload; every subsequent update or
+tombstone requires a proof, including batch and resource transactions. The
+restricted database writer also enforces this requirement through the old
+signature, so omitting the argument or setting a session flag cannot bypass it.
+
+Under `tables/{table}/rows/{key}`:
+
+- GET `edit-sessions` returns `{sessions:[{id,holder_actor_npub,editor_session_id,expires_at,mode}],modes:["exclusive","concurrent"]}` without tokens.
+- POST `edit-sessions/acquire` takes `{editor_session_id,mode,ttl_seconds?,client_mutation_id,expected_lease_id?}`.
+- POST `edit-sessions/{leaseId}/renew` takes `{lease_token,ttl_seconds?,client_mutation_id}`.
+- POST `edit-sessions/{leaseId}/release` takes `{lease_token,client_mutation_id}` and returns `{released:true}`.
+
+Acquisition and renewal return `{session:{id,lease_token,editor_session_id,
+holder_actor_npub,expires_at,mode}}`. TTL defaults to 120 seconds and must be an
+integer from 1 to 300. Server time is authoritative. Editor IDs and mutation IDs
+are bounded to 128 characters, tokens to 256; there are at most 32 active
+concurrent holders per row. Exclusive and concurrent modes cannot coexist.
+Explicit takeover must name the sole active exclusive lease; stale IDs and sets
+of concurrent holders cannot be silently evicted. Tokens are random, never
+returned by inspection, and private from the restricted runtime's table reads.
+Renewal/release bind the requesting actor to the session's token. Reusing an
+actor/app mutation ID with changed target, operation or input conflicts. Exact
+successful retries return the original result, even after expiry; this never
+reactivates that proof or extends its expiry.
+
+Ordinary and batch operations carry
+`edit_session:{lease_id,lease_token,editor_session_id}`. The resource coordinator
+accepts `{kind:"edit_session_assert",table,key,lease_id,lease_token,editor_session_id}`
+before a protected row operation. Assertions grant no permission; each actual
+write still rechecks the proof and all normal row rules. The same namespace and
+authority locks serialize acquisition, renewal, release, takeover, writes and
+current membership/resource revocation through commit. Expiry is checked again
+at the database write, using the server clock. A failed proof, row CAS or history
+write rolls back the full transaction and its receipt. Successful transaction
+receipt retries reauthorize current rows without requiring the original lease
+to remain unexpired.
+
+Held sessions produce 409 `edit_session_held` with bounded `sessions` details and
+no tokens. Expired/released/superseded proofs produce 409 `edit_session_invalid`.
+Changed retry intent produces 409 `mutation_id_reused` (resource transaction
+receipts retain `resource_mutation_reused`). Current denied row/workspace access
+is neutral 404. Coordinator stale row CAS remains 409 `row_conflict`; ordinary
+CAS retains its existing conflict row/version response. All mutations use the
+same exact URL/body NIP-98 binding as ordinary App Data requests.
+
+Independent consumers include document publishing and CAD drawing heads.
+Recovery records, version semantics, editor UI and private-byte encryption remain
+app-owned. The kernel neither manufactures a recovery record nor understands
+application table names. The reusable signed HTTP fixture is
+`tests/app-data-edit-sessions.test.ts`; it requires an explicitly owned local
+`CORE_FIXTURE_DATABASE_URL` and creates/drops its own database.

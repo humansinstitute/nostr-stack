@@ -33,6 +33,13 @@ appDataRouter.all('/:workspaceId/apps/:appNpub/*',async c=>{
   else if(suffix==='manifest/approve'&&method==='POST')result=await service.approve(ctx,body);
   else if(suffix==='capabilities'&&method==='GET')result=await service.capabilities(ctx);
   else if(/^tables\/[a-z][a-z0-9_]*\/rows\/[^/]+\/history$/.test(suffix??'')&&method==='GET'){const p=suffix!.split('/');result=await service.history(ctx,p[1],decodeURIComponent(p[3]),{...c.req.query(),...(c.req.query('limit')===undefined?{}:{limit:Number(c.req.query('limit'))})});}
+  else if(/^tables\/[a-z][a-z0-9_]*\/rows\/[^/]+\/edit-sessions(?:\/acquire|\/[^/]+\/(?:renew|release))?$/.test(suffix??'')){
+   const p=suffix!.split('/');
+   if(p.length===5&&method==='GET')result=await service.editSessions(ctx,p[1],decodeURIComponent(p[3]),'inspect',{});
+   else if(p.length===6&&p[5]==='acquire'&&method==='POST')result=await service.editSessions(ctx,p[1],decodeURIComponent(p[3]),'acquire',body);
+   else if(p.length===7&&method==='POST')result=await service.editSessions(ctx,p[1],decodeURIComponent(p[3]),p[6],body,p[5]);
+   else return c.json({code:'unavailable'},404);
+  }
   else if(suffix==='sync'&&method==='POST')result=await service.sync(ctx,body);
   else if(suffix==='batch'&&method==='POST')result=await service.batch(ctx,body);
   else {

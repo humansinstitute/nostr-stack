@@ -1,9 +1,10 @@
+import { editSessionDb, validateEditSessionInput, validateEditSessionProof, verifyEditSessionEngine } from './edit-sessions';
 import { canonicalWorkspaceId, normalizeWorkspaceContext } from './workspace-context';
 import { verifyRowEnvelopes } from './signed-envelope';
 import { readRevisionHistory, validateRevisionHistoryInput, verifyRevisionHistoryEngine } from './revision-history';
 import { nip19 } from 'nostr-tools';
 import { randomUUID } from 'crypto';
-import { coreManage, corePermission, allowedCoreContainers } from './core-authority';
+import { requireCoreWorkspaceOwner, corePermission, allowedCoreContainers } from './core-authority';
 import { authorizeFlightDeckPgOperation } from '../services/flightdeck-pg-authorization';
 import { connection,verifyRole,type Db } from './connections';
 import { snapshotLimits,SnapshotLimitError } from './limits';
@@ -29,7 +30,7 @@ async function permission(sql:Db,ctx:Context,w:any,verb:string,container?:string
  const decision=await authorizeFlightDeckPgOperation({actorNpub:ctx.actor,appNpub:w.app_npub,workspaceId:ctx.workspace,permission:verb as any,resource:container?{type:'channel',channelId:container}:{type:'workspace'}},sql);
  return decision.allowed;
 }
-async function manage(sql:Db,ctx:Context,w:any){if(w.app_npub===null){if(!await coreManage(sql,ctx))fail('unavailable',404);return;}if(!await permission(sql,ctx,w,'workspace.manage')) fail('unavailable',404);}
+async function manage(sql:Db,ctx:Context,w:any){if(w.app_npub===null){await requireCoreWorkspaceOwner(sql,ctx);return;}if(!await permission(sql,ctx,w,'workspace.manage')) fail('unavailable',404);}
 export async function registration(ctx:Context) {
  return transaction(ctx,true,async(sql,w)=>{
   if(w.app_npub===null)fail('exact_approval_required',409);
@@ -117,6 +118,7 @@ async function approveInTransaction(sql:Db,ctx:Context,w:any,input:any) {
   if((prior?.version??0)!==next.version-1) fail('approval_order_conflict',409);
   validateManifest(next.manifest);additive(prior?.manifest,next.manifest);await validateDeclaredProfile(sql,ctx,next.manifest);await aliasesRegistered(sql,ctx,next.manifest);
   const m:Manifest=next.manifest,s=ident(r.schema_name);
+  if(Object.values(m.tables).some(t=>t.edit_session_required))await verifyEditSessionEngine(sql);
   if(Object.values(m.tables).some(t=>t.revision_history))await verifyRevisionHistoryEngine(sql);
   if(!prior) await sql.unsafe(`CREATE SCHEMA ${s} AUTHORIZATION nstack_app_owner`);
   for(const [name,t] of Object.entries(m.tables)) {
@@ -156,6 +158,7 @@ async function approveInTransaction(sql:Db,ctx:Context,w:any,input:any) {
      }
     }
    }
+   await sql`UPDATE nstack_app.bindings SET edit_session_required=${!!t.edit_session_required} WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND logical_table=${name}`;
    for(const index of t.indexes) if(!old?.indexes.some(i=>digest(i)===digest(index))) await sql.unsafe(`CREATE INDEX ${ident('ix_'+digest([name,index]).slice(0,24))} ON ${q}(${index.map(ident).join(',')}${tieSql(t,index)})`);
   }
   // All tables exist before scoped foreign keys are installed; no forward-reference ordering hazard.
@@ -216,9 +219,11 @@ async function readPhysical(sql:Db,r:any,name:string,key:string,owner?:string) {
 }
 export async function verifyBinding(sql:Db,ctx:Context,r:any,name:string) {
  normalizeWorkspaceContext(ctx);
+ if(r?.manifest?.tables[name]?.edit_session_required)await verifyEditSessionEngine(sql);
  if(r?.manifest?.tables[name]?.revision_history)await verifyRevisionHistoryEngine(sql);
  const [b]=await sql`SELECT * FROM nstack_app.bindings WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND logical_table=${name}`;
  if(!b||b.state!=='active') fail('binding_unavailable',409);
+ if(!!b.edit_session_required!==!!r.manifest.tables[name]?.edit_session_required)fail('edit_sessions_unavailable',503);
  const triggers=await sql`SELECT tgname,tgenabled,tgfoid='nstack_app.guard()'::regprocedure AS guard,tgfoid='nstack_app.capture()'::regprocedure AS capture FROM pg_trigger WHERE tgrelid=${b.schema_name+'.'+b.physical_table}::regclass AND NOT tgisinternal`;
  if(triggers.filter(t=>t.capture&&t.tgenabled!=='D').length!==1||triggers.some(t=>!t.guard&&!t.capture&&t.tgenabled!=='D')||!triggers.some(t=>t.tgname==='app_data_capture'&&t.capture&&t.tgenabled==='A')||!triggers.some(t=>t.tgname==='app_data_guard'&&t.guard&&t.tgenabled==='A')) fail('binding_guard_invalid',503);
 }
@@ -286,6 +291,10 @@ async function apply(sql:Db,ctx:Context,w:any,actor:any,r:any,op:Op) {
  const scope=current??{created_by_actor_id:actor.id,container_id:input.container_id??null,...ownerColumn?{[ownerColumn]:input.data?.[ownerColumn]}:{}};
  if(!await rowAllowed(sql,ctx,w,actor,t,r.manifest,scope,kind==='update'?'update':kind==='delete'?'delete':'insert')) fail('unavailable',404);
  if(current&&!await rowAllowed(sql,ctx,w,actor,t,r.manifest,current)) fail('unavailable',404);
+ if(t.edit_session_required&&kind!=='insert'){
+  if(input.edit_session!==undefined)validateEditSessionProof(input.edit_session);
+  await editSessionDb(()=>sql`SELECT nstack_app.assert_edit_session(${ctx.workspace},${ctx.app},${name},${key},${actor.id},${input.edit_session===undefined?null:sql.json(input.edit_session)})`);
+ }
  if((current?.row_version??'0')!==String(input.expected_row_version)||kind==='insert'&&current||kind!=='insert'&&!current||current?.deleted_at) return {conflict:true,table:name,key,row_version:current?.row_version??'0',row:current??null};
  if(t.profile==='IH'&&kind!=='insert') fail('immutable_history',409);
  const data=input.data??{};fields(data,Object.keys(t.columns).filter(c=>c!=='id'&&!t.columns[c].server));
@@ -319,11 +328,14 @@ async function apply(sql:Db,ctx:Context,w:any,actor:any,r:any,op:Op) {
   const parent=await readPhysical(sql,r,fk.table,parentKey,actor.id);
   if(!parent||parent.deleted_at||!await rowAllowed(sql,ctx,w,actor,r.manifest.tables[fk.table],r.manifest,parent)) fail('foreign_key_unavailable',422);
  }
- const [written]=await sql`SELECT nstack_app.write_row(${ctx.workspace},${ctx.app},${name},${key},${sql.json(d)},${String(input.expected_row_version)}::bigint,${actor.id},${scope.container_id},${kind==='delete'}) AS row`;
+ if(input.edit_session!==undefined)validateEditSessionProof(input.edit_session);
+ const [written]=await editSessionDb(()=>t.edit_session_required||input.edit_session!==undefined
+  ?sql`SELECT nstack_app.write_row(${ctx.workspace},${ctx.app},${name},${key},${sql.json(d)},${String(input.expected_row_version)}::bigint,${actor.id},${scope.container_id},${kind==='delete'},${input.edit_session===undefined?null:sql.json(input.edit_session)}) AS row`
+  :sql`SELECT nstack_app.write_row(${ctx.workspace},${ctx.app},${name},${key},${sql.json(d)},${String(input.expected_row_version)}::bigint,${actor.id},${scope.container_id},${kind==='delete'}) AS row`);
  return {row:written.row};
 }
 export async function mutate(ctx:Context,name:string,key:string,input:any,kind:'insert'|'update'|'delete') {
- fields(input,['client_mutation_id','expected_row_version','data','container_id']);
+ fields(input,['client_mutation_id','expected_row_version','data','container_id','edit_session']);
  if(!mutationId(input.client_mutation_id)||!expectedVersion(input.expected_row_version)) fail('bad_mutation');
  if(!keyPattern.test(key)) fail('bad_key');
  return transaction(ctx,false,async(sql,w,actor)=>{
@@ -349,9 +361,9 @@ export async function batch(ctx:Context,input:any) {
  fields(input,['client_mutation_id','ops']);
  if(!mutationId(input.client_mutation_id)||!Array.isArray(input.ops)||input.ops.length<1||input.ops.length>maxBatch) fail('bad_batch');
  const ops:Op[]=input.ops.map((o:any)=>{
-  fields(o,['table','key','kind','expected_row_version','data','container_id']);
+  fields(o,['table','key','kind','expected_row_version','data','container_id','edit_session']);
   if(!['insert','update','delete'].includes(o.kind)||typeof o.table!=='string'||!/^[a-z][a-z0-9_]*$/.test(o.table)||typeof o.key!=='string'||!keyPattern.test(o.key)||!expectedVersion(o.expected_row_version)) fail('bad_batch');
-  return {table:o.table,key:o.key,kind:o.kind,input:{expected_row_version:o.expected_row_version,data:o.data,container_id:o.container_id}};
+  return {table:o.table,key:o.key,kind:o.kind,input:{expected_row_version:o.expected_row_version,data:o.data,container_id:o.container_id,edit_session:o.edit_session}};
  });
  // A repeated row would make a reported conflict version transient; one operation per row keeps every reported version canonical.
  if(new Set(ops.map(o=>o.table+'\0'+o.key)).size!==ops.length) fail('duplicate_batch_key');
@@ -524,7 +536,7 @@ export async function capabilities(ctx:Context) {
    // Same guard/emitter verification every write performs; a drifted binding is reported, not hidden.
    let verified=false;
    if(b?.state==='active') try{await verifyBinding(sql,ctx,r,name);verified=true;}catch(e:any){if(e?.name!=='AppDbError')throw e;}
-   tables.push({name,profile:t.profile,key_scope:t.key_scope??'global',policy_mode:t.policy.mode,
+   tables.push({name,...(r.manifest.tables[name]?.edit_session_required?{edit_session_required:true}:{}),profile:t.profile,key_scope:t.key_scope??'global',policy_mode:t.policy.mode,
     columns:Object.fromEntries(Object.entries(t.columns).map(([c,d])=>[c,{type:d.type,nullable:!!d.nullable}])),
     foreign_keys:(t.foreign_keys??[]).map(fk=>({column:fk.columns[0],table:fk.table,on_delete:fk.on_delete})),
     binding:{state:b?.state??'missing',verified}});
@@ -584,7 +596,7 @@ export async function previewInstallation(ctx:Context,input:any) {
   additive(current?.manifest,input.manifest);await aliasesRegistered(sql,ctx,input.manifest);
   if(input.manifest.version!==(current?.version??0)+1)fail('installation_conflict',409);
   return {workspace_id:ctx.workspace,app_npub:ctx.app,expected_version:current?.version??0,expected_sha256:current?.checksum??null,
-   manifest:input.manifest,manifest_sha256:digest(input.manifest),added_verbs:Object.fromEntries(Object.entries(input.manifest.verbs).filter(([name])=>!current?.manifest.verbs[name])),changes:Object.entries(input.manifest.tables as Manifest['tables']).map(([name,t])=>({table:name,created:!current?.manifest.tables[name],added_columns:Object.keys(t.columns).filter(c=>!current?.manifest.tables[name]?.columns[c]),changed_columns:Object.entries(t.columns).filter(([c,d])=>current?.manifest.tables[name]?.columns[c]&&digest(d)!==digest(current.manifest.tables[name].columns[c])).map(([column,after])=>({column,before:current.manifest.tables[name].columns[column],after})),added_indexes:t.indexes.filter(index=>!current?.manifest.tables[name]?.indexes.some((old:string[])=>digest(old)===digest(index))),revision_history:{before:current?.manifest.tables[name]?.revision_history===true,after:t.revision_history===true}}))};
+   manifest:input.manifest,manifest_sha256:digest(input.manifest),added_verbs:Object.fromEntries(Object.entries(input.manifest.verbs).filter(([name])=>!current?.manifest.verbs[name])),changes:Object.entries(input.manifest.tables as Manifest['tables']).map(([name,t])=>({table:name,created:!current?.manifest.tables[name],added_columns:Object.keys(t.columns).filter(c=>!current?.manifest.tables[name]?.columns[c]),changed_columns:Object.entries(t.columns).filter(([c,d])=>current?.manifest.tables[name]?.columns[c]&&digest(d)!==digest(current.manifest.tables[name].columns[c])).map(([column,after])=>({column,before:current.manifest.tables[name].columns[column],after})),added_indexes:t.indexes.filter(index=>!current?.manifest.tables[name]?.indexes.some((old:string[])=>digest(old)===digest(index))),edit_session_required:{before:current?.manifest.tables[name]?.edit_session_required===true,after:t.edit_session_required===true},revision_history:{before:current?.manifest.tables[name]?.revision_history===true,after:t.revision_history===true}}))};
  },true);
 }
 export async function installationStatus(ctx:Context) {
@@ -636,13 +648,13 @@ export async function authorizeCoreAppRecord(sql:Db,ctx:Context,name:string,key:
  * ordinary v5 writes; it accepts no physical identifiers, SQL or owner override. */
 export async function applyCoreResourceRowOperation(sql:Db,ctx:Context,input:any) {
  normalizeWorkspaceContext(ctx);
- fields(input,['table','key','kind','expected_row_version','data','container_id']);
+ fields(input,['table','key','kind','expected_row_version','data','container_id','edit_session']);
  if(!['insert','update','delete'].includes(input.kind)||typeof input.table!=='string'||!/^[a-z][a-z0-9_]*$/.test(input.table)||typeof input.key!=='string'||!keyPattern.test(input.key)||!expectedVersion(input.expected_row_version))fail('bad_batch');
  const [w]=await sql`SELECT * FROM flightdeck_pg_workspaces WHERE id=${ctx.workspace} AND app_npub IS NULL`;
  const [actor]=await sql`SELECT a.* FROM flightdeck_pg_actors a JOIN flightdeck_pg_workspace_memberships m ON m.actor_id=a.id WHERE m.workspace_id=${ctx.workspace} AND a.npub=${ctx.actor}`;
  if(!w||!actor)fail('unavailable',404);
  const r=await active(sql,ctx);
- const op={table:input.table,key:input.key,kind:input.kind,input:{expected_row_version:input.expected_row_version,data:input.data,container_id:input.container_id}};
+ const op={table:input.table,key:input.key,kind:input.kind,input:{expected_row_version:input.expected_row_version,data:input.data,container_id:input.container_id,edit_session:input.edit_session}};
  validateReaderInput(r,op.table,op.input);
  const result:any=await apply(sql,ctx,w,actor,r,op);
  if(result.conflict)fail('row_conflict',409);
@@ -658,4 +670,28 @@ export async function readCoreResourceTransactionRow(sql:Db,ctx:Context,name:str
  const r=await active(sql,ctx),t=table(r.manifest,name);readerTable(r,name);await verifyBinding(sql,ctx,r,name);
  const row=await readPhysical(sql,r,name,key,actor.id);
  return row&&await rowAllowed(sql,ctx,w,actor,t,r.manifest,row)?{table:name,key,row:projectRow(r,name,row)}:{table:name,key,unavailable:true};
+}
+
+/** Edit sessions grant no row permission. Authority and namespace locks are held
+ * through command commit, including idempotent retries and inspections. */
+export async function editSessions(ctx:Context,name:string,key:string,op:string,input:any,leaseId?:string) {
+ if(!keyPattern.test(key)||!['inspect','acquire','renew','release'].includes(op))fail('bad_edit_session');
+ validateEditSessionInput(op,input);
+ return transaction(ctx,false,async(sql,w,actor)=>{
+  const r=await active(sql,ctx),t=table(r.manifest,name);readerTable(r,name);await verifyBinding(sql,ctx,r,name);
+  await verifyEditSessionEngine(sql);
+  if(t.profile!=='MR'||t.key_scope==='actor')fail('edit_session_unsupported',409);
+  const row=await readPhysical(sql,r,name,key,actor.id);
+  if(!row||row.deleted_at||!await rowAllowed(sql,ctx,w,actor,t,r.manifest,row)||!await rowAllowed(sql,ctx,w,actor,t,r.manifest,row,'update'))fail('unavailable',404);
+  const body=leaseId===undefined?input:{...input,lease_id:leaseId};
+  const [result]=await editSessionDb(()=>sql`SELECT nstack_app.edit_session_command(${ctx.workspace},${ctx.app},${name},${key},${actor.id},${op},${sql.json(body)}) AS result`);
+  if(result.result.code) {const error:any=new (await import('../services/app-db')).AppDbError(result.result.code,409,result.result.code);error.details={sessions:result.result.sessions};throw error;}
+  return result.result;
+ });
+}
+export async function assertCoreEditSession(sql:Db,ctx:Context,name:string,key:string,proof:any) {
+ validateEditSessionProof(proof);
+ const {actor}=await authorizeCoreAppRecord(sql,ctx,name,key,true);
+ await verifyEditSessionEngine(sql);
+ await editSessionDb(()=>sql`SELECT nstack_app.assert_edit_session(${ctx.workspace},${ctx.app},${name},${key},${actor.id},${sql.json({...proof})})`);
 }

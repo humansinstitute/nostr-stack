@@ -39,6 +39,12 @@ export async function coreManage(sql: Db, ctx: CoreAuthorityContext): Promise<bo
   const row = await context(sql, ctx, false);
   return !!row && row.workspace_owner_npub === ctx.actor;
 }
+/** Installation control-plane authority must not depend on an existing app.
+ * Callers hold authority locks through commit; this assertion never returns a
+ * boolean that a management caller could accidentally ignore. */
+export async function requireCoreWorkspaceOwner(sql: Db, ctx: CoreAuthorityContext): Promise<void> {
+  if (!await coreManage(sql, ctx)) fail('unavailable', 404);
+}
 function verbClass(verb: string): 'can_read' | 'can_write' | 'can_manage' | null {
   if ((coreReadAliases as readonly string[]).includes(verb)) return 'can_read';
   if ((coreWriteAliases as readonly string[]).includes(verb)) return 'can_write';

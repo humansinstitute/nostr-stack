@@ -1,3 +1,4 @@
+import { verifyEditSessionEngine } from '../app-data/edit-sessions';
 import { canonicalWorkspaceId } from '../app-data/workspace-context';
 import { inspectCoreResourceHierarchy } from '../app-data/core-resource-transactions';
 import { connection, verifyRole, type Db } from '../app-data/connections';
@@ -20,11 +21,13 @@ export async function coreCapabilities(workspace:string,actor:string) {
   const [engine]=await sql`SELECT to_regprocedure('nstack_app.write_row(uuid,text,text,text,jsonb,bigint,uuid,uuid,boolean)')::text AS writer`;
   let history=false;
   try {await verifyRevisionHistoryEngine(sql);history=true;}catch(e:any){if(e?.code!=='revision_history_unavailable')throw e;}
+  let editSessions=false;try{await verifyEditSessionEngine(sql);editSessions=true;}catch(e:any){if(e?.code!=='edit_sessions_unavailable')throw e;}
   const hierarchy=await inspectCoreResourceHierarchy(sql);
   const features=[
    {id:'app-installation.v1',version:1,ready:!!tables.approvals&&!!engine.writer},
    {id:'app-resources.v1',version:1,ready:!!tables.resources&&!!tables.grants},
    {id:'app-resource-hierarchy.v1',version:1,ready:hierarchy.ready},
+   {id:'app-edit-sessions.v1',version:1,ready:editSessions},
    {id:'app-row-history.v1',version:1,ready:history},
    {id:'app-signed-envelopes.v1',version:1,ready:!!engine.writer},
    {id:'app-resource-storage.v1',version:1,ready:!!tables.objects&&!!tables.resources&&!!engine.writer},

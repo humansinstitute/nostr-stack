@@ -107,6 +107,21 @@ describe.skipIf(!fixture)('app-owned declarative installation on fresh core', ()
     expect(schemas).toHaveLength(0);
   });
 
+  test('first-install management needs current owner membership but no app registration; resources still need registration', async () => {
+    const label='unregistered_owner', m=manifest(label);
+    expect(await sql`SELECT 1 FROM nstack_app.registrations WHERE workspace_id=${workspace} AND app_npub=${npub(label)}`).toHaveLength(0);
+    expect((await request(label,'installation/preview',{manifest:m},'member')).status).toBe(404);
+    expect((await request(label,'installation',approve(m),'member')).status).toBe(404);
+    expect((await request(label,'resources',{resource_id:randomUUID()})).status).toBe(404);
+    expect((await request(label,'installation/preview',{manifest:m})).status).toBe(200);
+    expect(await sql`SELECT 1 FROM nstack_app.registrations WHERE workspace_id=${workspace} AND app_npub=${npub(label)}`).toHaveLength(0);
+    // An owner identity without its live membership is not an installation authority.
+    await sql`DELETE FROM flightdeck_pg_workspace_memberships WHERE workspace_id=${otherWorkspace} AND actor_id=${actorIds.owner}`;
+    try {expect((await request(label,'installation/preview',{manifest:m},'owner','POST',otherWorkspace)).status).toBe(404);}
+    finally {await sql`INSERT INTO flightdeck_pg_workspace_memberships(workspace_id,actor_id,role) VALUES(${otherWorkspace},${actorIds.owner},'owner')`;}
+    // Other tests assert a single installation receipt; use that same first installation below.
+  });
+
   test('only current owner approval of exact bytes and digest can install', async () => {
     const approval = approve(manifest('inventory'));
     expect((await request('inventory', 'installation', approval, 'member')).status).toBe(404);
