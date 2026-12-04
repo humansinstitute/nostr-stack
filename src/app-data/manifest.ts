@@ -9,7 +9,7 @@ export function fields(value: any, keys: string[]) {
   if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(k=>!keys.includes(k))) fail('invalid_fields');
 }
 export type Column = {type:'uuid'|'text'|'int'|'bigint'|'bool'|'timestamptz'|'json';nullable?:boolean;default?:any;max_len?:number;enum?:string[];max_bytes?:number;schema?:any;immutable?:boolean;monotonic?:'increase'|'decrease';transitions?:Record<string,string[]>;initial?:string[];server?:'now'|'counter'};
-export type Table = {edit_session_required?:boolean;resource_key?:boolean;signed_envelopes?:EnvelopeRule[];revision_history?:boolean;profile:'MR'|'IH';key_scope?:'global'|'actor';columns:Record<string,Column>;indexes:string[][];unique?:string[][];foreign_keys?:{columns:string[];table:string;references:string[];on_delete:'restrict'}[];policy:{mode:'owner_only'|'container'|'owner_or_grant';owner_column?:string;delegation?:string;grants?:{table:string;grantee_column:string;read_column?:string;write_column?:string};read?:string;insert?:string;update_own?:string;update_any?:string;delete_own?:string;delete_any?:string}};
+export type Table = {edit_session_required?:boolean;resource_key?:boolean;signed_envelopes?:EnvelopeRule[];revision_history?:boolean;profile:'MR'|'IH';key_scope?:'global'|'actor';columns:Record<string,Column>;indexes:string[][];unique?:string[][];foreign_keys?:{columns:string[];table:string;references:string[];on_delete:'restrict';same_creator?:boolean}[];policy:{mode:'owner_only'|'container'|'owner_or_grant';owner_column?:string;delegation?:string;grants?:{table:string;grantee_column:string;read_column?:string;write_column?:string};read?:string;insert?:string;update_own?:string;update_any?:string;delete_own?:string;delete_any?:string}};
 export type Manifest = {legacy_read_version?:number;version:number;app_slug:string;verbs:Record<string,string>;tables:Record<string,Table>};
 /** Existing channel-anchored registered permissions an app verb may alias, by class. Grant-management
  * (channel.manage/grant/grants.*) and every workspace/scope-anchored permission are deliberately absent. */
@@ -88,7 +88,8 @@ export function validateManifest(m:any): asserts m is Manifest {
       for(const [op,v] of Object.entries(t.policy)) if(op!=='mode'&&(typeof v!=='string'||!m.verbs[v]||!(op==='read'?readAliases:[...writeAliases,...manageAliases]).includes(m.verbs[v]))) fail('bad_policy_verb');
     }
     for(const fk of t.foreign_keys??[]) {
-      fields(fk,['columns','table','references','on_delete']);
+      fields(fk,['columns','table','references','on_delete','same_creator']);
+      if(fk.same_creator!==undefined&&typeof fk.same_creator!=='boolean'||fk.same_creator&&(!Array.isArray(fk.columns)||fk.columns.some(c=>!t.columns[c]?.immutable)))fail('bad_foreign_key');
       if(fk.on_delete!=='restrict'||!Array.isArray(fk.columns)||!Array.isArray(fk.references)||fk.columns.length!==1||fk.references.length!==1||fk.references[0]!=='id'||!m.tables[fk.table]||fk.columns.some(c=>!t.columns[c])||t.columns[fk.columns[0]].type!==m.tables[fk.table].columns.id.type) fail('bad_foreign_key');
     }
   }

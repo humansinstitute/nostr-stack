@@ -1,3 +1,4 @@
+import { verifyCreatorBoundReferences } from './creator-bound-references';
 import { requireManagePolicyEngine } from './member-authority';
 import { editSessionDb, validateEditSessionInput, validateEditSessionProof, verifyEditSessionEngine } from './edit-sessions';
 import { canonicalWorkspaceId, normalizeWorkspaceContext } from './workspace-context';
@@ -122,6 +123,7 @@ async function approveInTransaction(sql:Db,ctx:Context,w:any,input:any) {
   validateManifest(next.manifest);additive(prior?.manifest,next.manifest);await validateDeclaredProfile(sql,ctx,next.manifest);await aliasesRegistered(sql,ctx,next.manifest);
   const m:Manifest=next.manifest,s=ident(r.schema_name);
   if(Object.values(m.tables).some(t=>t.edit_session_required))await verifyEditSessionEngine(sql);
+  if(Object.values(m.tables).some(t=>t.foreign_keys?.some(f=>f.same_creator)))await verifyEditSessionEngine(sql);
   if(Object.values(m.tables).some(t=>t.revision_history))await verifyRevisionHistoryEngine(sql);
   if(!prior) await sql.unsafe(`CREATE SCHEMA ${s} AUTHORIZATION nstack_app_owner`);
   for(const [name,t] of Object.entries(m.tables)) {
@@ -172,6 +174,7 @@ async function approveInTransaction(sql:Db,ctx:Context,w:any,input:any) {
    // Actor-keyed parents are keyed (created_by_actor_id,id) inside a per-registration schema; they carry no (id,workspace_id,scope) unique.
    const wsCol=t.key_scope==='actor'?'':',workspace_id';
    await sql.unsafe(`ALTER TABLE ${s}.${ident(name)} ADD FOREIGN KEY (${fk.columns.map(ident).join(',')}${wsCol},${scope}) REFERENCES ${s}.${ident(fk.table)}(${fk.references.map(ident).join(',')}${wsCol},${scope}) ON DELETE RESTRICT`);
+   if(fk.same_creator&&scope!=='created_by_actor_id')await sql.unsafe(`ALTER TABLE ${s}.${ident(name)} ADD FOREIGN KEY (${fk.columns.map(ident).join(',')},workspace_id,created_by_actor_id) REFERENCES ${s}.${ident(fk.table)}(${fk.references.map(ident).join(',')},workspace_id,created_by_actor_id) ON DELETE RESTRICT`);
   }
   // Grants tables advance access_revision on every write, so sync clients discard rows whose authority changed.
   for(const o of Object.values(m.tables)) if(o.policy.grants) await sql`UPDATE nstack_app.bindings SET bumps_access=true WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND logical_table=${o.policy.grants.table}`;
@@ -227,6 +230,7 @@ export async function verifyBinding(sql:Db,ctx:Context,r:any,name:string) {
  if(r?.manifest?.tables[name]?.revision_history)await verifyRevisionHistoryEngine(sql);
  const [b]=await sql`SELECT * FROM nstack_app.bindings WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND logical_table=${name}`;
  if(!b||b.state!=='active') fail('binding_unavailable',409);
+ await verifyCreatorBoundReferences(sql,ctx,b,r.manifest.tables[name]);
  if(!!b.edit_session_required!==!!r.manifest.tables[name]?.edit_session_required)fail('edit_sessions_unavailable',503);
  const triggers=await sql`SELECT tgname,tgenabled,tgfoid='nstack_app.guard()'::regprocedure AS guard,tgfoid='nstack_app.capture()'::regprocedure AS capture FROM pg_trigger WHERE tgrelid=${b.schema_name+'.'+b.physical_table}::regclass AND NOT tgisinternal`;
  if(triggers.filter(t=>t.capture&&t.tgenabled!=='D').length!==1||triggers.some(t=>!t.guard&&!t.capture&&t.tgenabled!=='D')||!triggers.some(t=>t.tgname==='app_data_capture'&&t.capture&&t.tgenabled==='A')||!triggers.some(t=>t.tgname==='app_data_guard'&&t.guard&&t.tgenabled==='A')) fail('binding_guard_invalid',503);
@@ -332,6 +336,7 @@ async function apply(sql:Db,ctx:Context,w:any,actor:any,r:any,op:Op) {
   if(parentKey===null) continue;
   const parent=await readPhysical(sql,r,fk.table,parentKey,actor.id);
   if(!parent||parent.deleted_at||!await rowAllowed(sql,ctx,w,actor,r.manifest.tables[fk.table],r.manifest,parent)) fail('foreign_key_unavailable',422);
+  if(fk.same_creator&&parent.created_by_actor_id!==scope.created_by_actor_id)fail('unavailable',404);
  }
  if(input.edit_session!==undefined)validateEditSessionProof(input.edit_session);
  const [written]=await editSessionDb(()=>t.edit_session_required||input.edit_session!==undefined
@@ -543,7 +548,7 @@ export async function capabilities(ctx:Context) {
    if(b?.state==='active') try{await verifyBinding(sql,ctx,r,name);verified=true;}catch(e:any){if(e?.name!=='AppDbError')throw e;}
    tables.push({name,...(r.manifest.tables[name]?.edit_session_required?{edit_session_required:true}:{}),profile:t.profile,key_scope:t.key_scope??'global',policy_mode:t.policy.mode,
     columns:Object.fromEntries(Object.entries(t.columns).map(([c,d])=>[c,{type:d.type,nullable:!!d.nullable}])),
-    foreign_keys:(t.foreign_keys??[]).map(fk=>({column:fk.columns[0],table:fk.table,on_delete:fk.on_delete})),
+    foreign_keys:(t.foreign_keys??[]).map(fk=>({column:fk.columns[0],table:fk.table,on_delete:fk.on_delete,...(fk.same_creator?{same_creator:true}:{})})),
     binding:{state:b?.state??'missing',verified}});
   }
   return {contract:'app-data-v5',app_slug:manifest.app_slug,manifest_version:String(r.readerVersion),manifest_sha256:digest(manifest),
@@ -551,7 +556,7 @@ export async function capabilities(ctx:Context) {
    ready:tables.every(t=>t.binding.state==='active'&&t.binding.verified),tables,
    limits:{snapshot:{max_rows:snapshot.max_rows,max_bytes:snapshot.max_bytes,hard_max_rows:snapshot.hard_rows,per_actor_quota:snapshot.per_actor_quota,expiry_seconds:snapshot.expiry_seconds},
     page:{max_limit:200,max_bytes:1_000_000},query:{max_limit:200},batch:{max_ops:maxBatch},row:{max_bytes:262144}},
-   features:['manifest_read_profiles_v1','atomic_batch','actor_scoped_references','snapshot_limit_413_details']};
+   features:['manifest_read_profiles_v1','atomic_batch','actor_scoped_references','snapshot_limit_413_details',...(Object.values(r.manifest.tables).some((t:any)=>t.foreign_keys?.some((f:any)=>f.same_creator))?['creator_bound_references_v1']:[])]};
  });
 }
 

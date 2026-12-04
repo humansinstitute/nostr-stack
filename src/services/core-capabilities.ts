@@ -36,6 +36,7 @@ export async function coreCapabilities(workspace:string,actor:string) {
    {id:'app-resources.v1',version:1,ready:!!tables.resources&&!!tables.grants},
    {id:'app-resource-hierarchy.v1',version:1,ready:hierarchy.ready},
    {id:'app-edit-sessions.v1',version:1,ready:editSessions},
+   {id:'app-creator-bound-references.v1',version:1,ready:editSessions&&!!engine.writer},
    {id:'app-row-history.v1',version:1,ready:history},
    {id:'app-signed-envelopes.v1',version:1,ready:!!engine.writer},
    {id:'app-resource-storage.v1',version:1,ready:!!tables.objects&&!!tables.resources&&!!engine.writer},

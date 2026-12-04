@@ -236,3 +236,44 @@ manage-only-without-read authority fails closed. Read and manage inheritance are
 evaluated independently across each explicit edge. Ordinary write-based inserts
 retain their existing semantics. No app producer identity or workflow is built
 into NStack.
+
+## Optional creator-bound references
+
+A foreign key may add `same_creator:true` to bind the child row's immutable system
+`created_by_actor_id` to the referenced parent's actual creator. The FK column
+must already declare `immutable:true`; the flag does not change unrelated column
+rules, parent mutation permissions or ownership. Ordinary references retain
+existing semantics, including intentionally independent comments/reactions.
+
+For global container tables the compiler retains the existing
+`(reference,workspace_id,container_id)` FK and additionally installs
+`(reference,workspace_id,created_by_actor_id)` referencing the same namespace's
+parent `(id,workspace_id,created_by_actor_id)` unique key. Actor-key and owner-only
+references are already creator-bound; the declaration is redundant there. Parent
+IDs, app namespace, workspace and container remain independently enforced. The
+server still requires current readable parent, allowed child mutation and normal
+CAS/history/signature/edit-session checks. Manager permission cannot override
+creator equality. This proves creator identity, not signature content, recipient,
+parent version/hash or domain workflow.
+
+The exact trusted SQL writer pins inserted creator to its authenticated actor
+argument for opted-in tables, including its older signature; a payload cannot
+spoof the parent author to satisfy the FK. Updates retain the original immutable
+creator. HTTP detects a readable wrong-creator parent with neutral404; direct SQL
+rejects the composite FK or `app_data_creator_mismatch`. Same-batch parents must
+precede their children; failure rolls back all rows/history/receipts.
+
+Negotiate `app-creator-bound-references.v1` from workspace capabilities. Readiness
+requires matching installed trusted SQL writer semantics. Approved app table
+verification additionally checks both FK scopes, exact parent binding/namespace,
+validated immediate RESTRICT constraints and enabled internal enforcement
+triggers. Drift fails503 `creator_bound_reference_unavailable`. App capability
+features include `creator_bound_references_v1`, with `same_creator:true` only on
+opted-in FK descriptors. Source support alone does not install SQL enforcement or
+rewrite approved schemas.
+
+Existing approved FK/policy changes remain non-additive409. Apply this contract
+to a secure initial manifest or new table, then preserve it during ordinary
+additive upgrades. Independent consumers include signed discussion children and
+creator-owned inventory provenance/draft lines. Apps decide which references
+require equal authors; NStack contains no application-specific table/workflow.

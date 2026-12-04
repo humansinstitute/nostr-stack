@@ -78,6 +78,9 @@ DECLARE b nstack_app.bindings; q text; r jsonb; names text; values_sql text; upd
  PERFORM nstack_app.assert_manage_mutation(w,a,t,k,actor,remove OR d->>'deleted_at' IS NOT NULL,CASE WHEN v=0 THEN d ELSE NULL::jsonb END);
  q:=format('%I.%I',b.schema_name,b.physical_table);
  IF v=0 THEN
+   IF EXISTS(SELECT 1 FROM nstack_app.manifests m CROSS JOIN LATERAL jsonb_array_elements(m.manifest->'tables'->t->'foreign_keys') fk
+    WHERE m.workspace_id=w AND m.app_npub=a AND m.approved AND m.version=(SELECT max(version) FROM nstack_app.manifests WHERE workspace_id=w AND app_npub=a AND approved) AND fk->>'same_creator'='true')
+    AND d->>'created_by_actor_id' IS DISTINCT FROM actor::text THEN RAISE EXCEPTION 'app_data_creator_mismatch'; END IF;
    SELECT string_agg(format('%I',key),',' ORDER BY key),string_agg(format('(jsonb_populate_record(NULL::%s,$1)).%I',q,key),',' ORDER BY key) INTO names,values_sql FROM jsonb_object_keys(d) key;
    EXECUTE format('INSERT INTO %s (%s) SELECT %s RETURNING to_jsonb(%I.*)',q,names,values_sql,b.physical_table) USING d INTO r;
  ELSE
