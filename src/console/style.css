@@ -11,3 +11,4 @@ p,footer{overflow-wrap:anywhere}
 input[type="checkbox"]{width:auto;min-height:auto;margin-left:12px}
 
 #instanceQr{display:block;width:min(100%,560px);height:auto;margin:1rem auto;image-rendering:pixelated}#instanceQr[hidden]{display:none}#instanceCode{width:100%;min-height:7rem;overflow-wrap:anywhere}#instanceRoutes dd{overflow-wrap:anywhere}
+.settings-feedback{position:sticky;bottom:-32px;background:white;border:2px solid var(--purple);border-radius:8px;padding:16px;margin-top:16px;z-index:1;overflow-wrap:anywhere}.settings-feedback p{margin-bottom:8px}.settings-feedback button{margin:4px}.settings-feedback .error{color:#8F1717}

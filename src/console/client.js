@@ -599,7 +599,10 @@ async function installationSettings() {
   const fipsLabel=text('label','Enable FIPS'),fips=document.createElement('input');fips.type='checkbox';fips.checked=result.settings.fips_desired;fips.disabled=result.locked?.fips_desired;fipsLabel.append(fips);root.append(fipsLabel);
   const detected=result.host?.state==='ready'?{peer_npub:result.host.peer_npub,mesh_address:result.host.mesh_address,port:result.settings.fips?.port||43110}:result.settings.fips;
   root.append(text('h3','FIPS transport'),text('p',result.host?.state==='ready'?'Host daemon ready. NStack will reuse its persistent identity.':result.host?.requirement||'Host readiness has not been checked.'));
-  if(result.host?.state==='install_required')root.append(button('Set up FIPS on this computer',async()=>{if(!confirm('Install the supported host FIPS runtime using the normal OS authorization dialog? Existing daemon identities will be preserved.'))return;await api('/api/v4/installation/host/install','POST',{});status('Host setup queued. Complete the OS authorization dialog, then reopen Services and setup.');}));
+  if(result.host?.state==='install_required')root.append(button('Set up FIPS on this computer',async()=>{
+    notify('Install the supported host FIPS runtime using the normal OS authorization dialog? Existing daemon identities will be preserved.');
+    feedback.append(button('Install host runtime',async()=>{await perform(async()=>{notify('Waiting for your signer and host setup…');await api('/api/v4/installation/host/install','POST',{});notify('Host setup queued. Complete the OS authorization dialog, then reopen Services and setup.');});}));
+  }));
   const advanced=document.createElement('details');advanced.append(text('summary','Advanced transport details'));
   const inputs={};for(const [key,title,value] of [['peer_npub','Host daemon public npub',detected?.peer_npub||''],['mesh_address','Host daemon mesh IPv6',detected?.mesh_address||''],['port','Mesh service port',detected?.port||43110]]){const l=text('label',title),i=document.createElement('input');i.value=String(value);i.disabled=result.locked?.fips;i.autocomplete='off';l.append(i);advanced.append(l);inputs[key]=i;}
   root.append(advanced);
@@ -623,8 +626,30 @@ async function installationSettings() {
     moduleInputs[name]=fields;root.append(card);
   }
   root.append(text('p','Environment-controlled settings are locked. Generated credentials and service identity are protected and cannot be rotated here. Optional services apply independently and retain their data when disabled.','hint'));
-  if(result.operation?.state==='recovery_required')root.append(button('Retry recovery',async()=>{await api('/api/v4/installation/settings/recover','POST',{});status('Recovery queued. Reopen settings after the API reconnects.');}));
-  root.append(button('Validate and apply',async()=>{
+  if(result.operation?.state==='recovery_required')root.append(button('Retry recovery',async()=>{await perform(async()=>{notify('Waiting for your signer and requesting recovery…');const recovered=await api('/api/v4/installation/settings/recover','POST',{});submittedId=recovered.operation.id;notify('Recovery queued. Check apply status after this installation reconnects.');});feedback.append(checkStatus);}));
+  const feedback=document.createElement('section');feedback.className='settings-feedback';feedback.hidden=true;
+  const message=text('p','');message.setAttribute('role','status');message.setAttribute('aria-live','polite');
+  const notify=(value,error=false)=>{feedback.hidden=false;feedback.replaceChildren(message);message.textContent=value;message.classList.toggle('error',error);message.setAttribute('role',error?'alert':'status');feedback.scrollIntoView({block:'nearest'});};
+  const perform=async(action)=>{try{await action();}catch(e){notify(e.message||'Request failed. Check apply status before retrying.',true);}};
+  let submittedId=null,submittedDesired=null,attempted=false;
+  let reviewedInputs=[];
+  const editableInputs=disabled=>reviewedInputs.forEach(el=>el.disabled=disabled);
+  const checkStatus=button('Check apply status',async()=>{await perform(async()=>{
+    notify('Waiting for your signer and checking saved apply status…');
+    const latest=await api('/api/v4/installation/settings'),op=latest.operation;
+    if(!op){notify('No saved apply operation was found. You can validate and apply again.');validate.hidden=false;validate.disabled=false;editableInputs(false);return;}
+    if(attempted&&!submittedId&&op.id===result.operation?.id){notify('No new saved apply operation was found. The previous operation is '+op.state+'. You can review and retry.');validate.hidden=false;validate.disabled=false;editableInputs(false);return;}
+    if(submittedId&&op.id!==submittedId){notify('Another settings operation is now current. Reopen Services and setup to review it.',true);return;}
+    if(attempted&&submittedDesired&&JSON.stringify(op.desired)!==JSON.stringify(submittedDesired)){notify('The saved operation has different settings. Reopen Services and setup to review the current configuration.',true);return;}
+    if(op.state==='committed'){
+      notify('Settings applied. The controller committed the change. Refresh the connection code to check current transport readiness.');
+      feedback.append(button('Show connection QR / code',async()=>{$('objectDialog').close();$('instanceDialog').showModal();await loadInstanceConnection();}));
+    }else if(op.state==='rolled_back'){notify('Apply failed and previous settings were restored.'+(op.error?' Reason: '+op.error:''),true);validate.hidden=false;validate.disabled=false;editableInputs(false);}
+    else if(op.state==='recovery_required')notify('Apply failed and recovery is required. Reopen Services and setup and retry recovery.',true);
+    else notify('Apply is '+op.state+'. Wait for this installation to reconnect, then check apply status again.');
+  });feedback.append(checkStatus);});
+  const validate=button('Validate and apply',async()=>{await perform(async()=>{
+    notify('Validating settings…');
     const publicKeys=value=>value.split(/[\s,]+/).filter(Boolean).map(k=>{if(/^[a-f0-9]{64}$/.test(k))return k;const d=nip19.decode(k);if(d.type!=='npub')throw Error('Use public npubs only.');return d.data;});
     for(const [name,fields] of Object.entries(moduleInputs)){
       modules[name].enabled=fields.enabled.checked;
@@ -637,10 +662,23 @@ async function installationSettings() {
     }
     const desired={version:1,https_origin:https.value.trim(),fips_desired:fips.checked,modules,...(result.settings.fips_service_ports?{fips_service_ports:result.settings.fips_service_ports}:{})};
     if(inputs.peer_npub.value.trim()||inputs.mesh_address.value.trim())desired.fips={peer_npub:inputs.peer_npub.value.trim(),mesh_address:inputs.mesh_address.value.trim(),port:Number(inputs.port.value)};
-    if(!confirm(result.interruption+' Apply these settings?'))return;
-    const applied=await api('/api/v4/installation/settings/apply','POST',desired);
-    root.append(text('p','Change queued ('+applied.operation.state+'). The API will restart briefly. Reopen installation settings to check whether it committed or rolled back.','hint'));
-  },'primary'));
+    reviewedInputs=[...root.querySelectorAll('input,textarea')].filter(el=>!el.disabled);
+    editableInputs(true);validate.hidden=true;
+    notify(result.interruption+' Review the settings above, then apply or cancel. No change has been sent.');
+    const cancel=button('Cancel settings change',()=>{editableInputs(false);validate.hidden=false;notify('Cancelled. No settings change was sent.');});
+    const approve=button('Apply settings',async()=>{
+      attempted=true;submittedDesired=desired;cancel.disabled=true;validate.disabled=true;
+      notify('Waiting for your signer and submitting settings…');feedback.setAttribute('aria-busy','true');
+      try{
+        const applied=await api('/api/v4/installation/settings/apply','POST',desired);submittedId=applied.operation.id;
+        notify('Change queued ('+applied.operation.state+'). This installation may disconnect briefly. Check apply status after it reconnects.');
+      }catch(e){notify((e.message||'Apply response unavailable.')+' Check apply status before sending another change.',true);}
+      finally{feedback.removeAttribute('aria-busy');feedback.append(checkStatus);}
+    },'primary');
+    feedback.append(cancel,approve);approve.focus();
+  });},'primary');
+  root.append(validate,feedback);
+  if(result.operation){feedback.hidden=false;message.textContent='Last saved operation: '+result.operation.state+'. Check apply status for the current result.';feedback.append(message,checkStatus);}
   $('objectDetails').replaceChildren(root);$('objectDialog').showModal();
 }
 $('installationSettings').addEventListener('click',()=>run($('installationSettings'),installationSettings));

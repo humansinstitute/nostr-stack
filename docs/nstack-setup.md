@@ -227,3 +227,38 @@ Pulling current source does not alter a running installation. Its setup rerun wi
 block legacy state safely. Production provider inference, S3 APIs, and the
 explicit migration/rollback tools retain legacy compatibility; removing those is
 a separate migration decision, not part of ordinary clone setup.
+
+### Applying settings and checking a missing connection QR
+
+A ready host daemon is separate from an applied, listening NStack route. In
+**Services and setup**, select **Validate and apply**, review the settings in the
+page, then select **Apply settings**. Cancellation sends no change. The dialog
+shows signer/submission progress and the controller's queued state; saving a
+setting does not establish transport readiness.
+
+After this installation reconnects, select **Check apply status**. The dialog
+reports committed, pending, rolled back, or recovery required. If submission was
+interrupted, check status before retrying so an uncertain response does not cause
+an unnecessary second apply. A previous committed operation does not establish
+that a new submission succeeded.
+
+Once committed, **Show connection QR / code** checks current transport metadata.
+FIPS needs a fresh matching host observation and a listening dedicated ingress;
+HTTPS is advertised only when explicitly configured. Neither a ready daemon nor
+a controller commit alone creates a QR, and local readiness does not prove remote
+mesh reachability. Keep the existing installation name, identity and data when
+updating source; do not purge or reinstall to troubleshoot a missing QR.
+
+The repeatable browser/controller regression uses a disposable source image:
+
+```sh
+docker build -t nstack-apply-test:local .
+NSTACK_APPLY_TEST_IMAGE=nstack-apply-test:local bun test ./tests/installation-settings-runtime.browser.test.ts
+docker image rm nstack-apply-test:local
+```
+
+Set `CHROME_PATH` if Playwright needs an installed Chromium executable. The test
+removes its own container and private temporary settings. It exercises real
+installation routes, a controller commit, container restart, dedicated socket,
+signed proof/authentication and rendered PNG decoding. Host/TUN observations are
+simulated; it does not modify or verify a real FIPS daemon or remote mesh.
