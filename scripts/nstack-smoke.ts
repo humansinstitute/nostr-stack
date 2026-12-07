@@ -1,31 +1,14 @@
 import { createHash } from 'node:crypto';
-import { finalizeEvent, getPublicKey, nip19 } from 'nostr-tools';
+import { finalizeEvent, getPublicKey } from 'nostr-tools';
+import { formatSmokeProblems, readSmokeSettings } from './nstack-smoke-settings';
 
-const towerOrigin = requiredOrigin('NSTACK_SMOKE_TOWER_ORIGIN', ['http:', 'https:']);
-const relayOrigin = requiredOrigin('NSTACK_SMOKE_RELAY_ORIGIN', ['ws:', 'wss:']);
-const blossomOrigin = requiredOrigin('NSTACK_SMOKE_BLOSSOM_ORIGIN', ['http:', 'https:']);
-const expectedTowerEndpoint = optionalOrigin('NSTACK_SMOKE_EXPECTED_TOWER_ENDPOINT', ['http:', 'https:'], towerOrigin);
-const expectedRelayEndpoint = optionalOrigin('NSTACK_SMOKE_EXPECTED_RELAY_ENDPOINT', ['ws:', 'wss:'], relayOrigin);
-const expectedBlossomEndpoint = optionalOrigin('NSTACK_SMOKE_EXPECTED_BLOSSOM_ENDPOINT', ['http:', 'https:'], blossomOrigin);
-const nsec = String(process.env.NSTACK_SMOKE_NSEC || '').trim();
-if (!nsec.startsWith('nsec1')) throw new Error('NSTACK_SMOKE_NSEC must be supplied outside tracked files');
-const decoded = nip19.decode(nsec);
-if (decoded.type !== 'nsec') throw new Error('NSTACK_SMOKE_NSEC is not an nsec');
-const secret = decoded.data;
+const parsed = readSmokeSettings(process.env);
+if (!parsed.ok) {
+  console.error(formatSmokeProblems(parsed.problems));
+  process.exit(1);
+}
+const { towerOrigin, relayOrigin, blossomOrigin, expectedTowerEndpoint, expectedRelayEndpoint, expectedBlossomEndpoint, secret } = parsed.settings;
 const pubkey = getPublicKey(secret);
-
-function requiredOrigin(name: string, protocols: string[]) {
-  const value = String(process.env[name] || '').trim();
-  const url = new URL(value);
-  if (!protocols.includes(url.protocol) || url.username || url.password || url.search || url.hash || (url.pathname !== '/' && url.pathname !== '')) {
-    throw new Error(`${name} must be a root ${protocols.join(' or ')} origin`);
-  }
-  return url.origin;
-}
-
-function optionalOrigin(name: string, protocols: string[], fallback: string) {
-  return process.env[name] ? requiredOrigin(name, protocols) : fallback;
-}
 
 function event(kind: number, content: string, tags: string[][]) {
   return finalizeEvent({ kind, content, tags, created_at: Math.floor(Date.now() / 1000) - 1 }, secret);
