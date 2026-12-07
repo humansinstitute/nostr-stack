@@ -1,5 +1,6 @@
 import { ensureServiceIdentity } from './service-identity';
 import { startFipsIngress } from './fips-ingress';
+import { consoleAddressLine } from './console-address';
 
 const identity = await ensureServiceIdentity();
 
@@ -92,6 +93,7 @@ startAgentActivityLeaseSweeper();
 }
 
 console.log(`[nstack] listening on :${config.port}`);
+console.log(consoleAddressLine(config.directHttpsUrl, config.port));
 console.log(`[nstack] service npub: ${identity.npub}`);
 
 // Optional dedicated ingress (native mesh or Docker seam); shares app/DB/SSE hub.
