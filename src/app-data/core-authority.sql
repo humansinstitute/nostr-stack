@@ -13,6 +13,8 @@ CREATE TABLE IF NOT EXISTS nstack_app_resources (
 -- Existing flat resources keep null parents and no inherited permissions.
 ALTER TABLE nstack_app_resources ADD COLUMN IF NOT EXISTS parent_resource_id uuid;
 ALTER TABLE nstack_app_resources ADD COLUMN IF NOT EXISTS inherit_permissions text[] NOT NULL DEFAULT '{}';
+-- Opt-in parent flag: lets members with read access create strictly private (inherit_permissions='{}') self-owned children without parent management.
+ALTER TABLE nstack_app_resources ADD COLUMN IF NOT EXISTS allow_member_private_children boolean NOT NULL DEFAULT false;
 DO $$ BEGIN
  IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='nstack_app_resources'::regclass AND conname='core_resource_parent') THEN
   ALTER TABLE nstack_app_resources ADD CONSTRAINT core_resource_parent FOREIGN KEY(workspace_id,app_npub,parent_resource_id)

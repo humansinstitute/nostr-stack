@@ -105,7 +105,7 @@ export async function bumpCoreAccess(sql: Db, ctx: CoreAuthorityContext) {
   await sql`INSERT INTO flightdeck_pg_record_clock(workspace_id) VALUES(${ctx.workspace}) ON CONFLICT DO NOTHING`;
   await sql`UPDATE flightdeck_pg_record_clock SET access_revision=access_revision+1 WHERE workspace_id=${ctx.workspace}`;
 }
-export function serializeCoreResource(row: any) { return { id: row.id, workspace_id: row.workspace_id, app_npub: row.app_npub, owner_actor_id: row.owner_actor_id, revision: String(row.revision), created_at: row.created_at, parent_resource_id: row.parent_resource_id ?? null, inherit_permissions: row.inherit_permissions ?? [] }; }
+export function serializeCoreResource(row: any) { return { id: row.id, workspace_id: row.workspace_id, app_npub: row.app_npub, owner_actor_id: row.owner_actor_id, revision: String(row.revision), created_at: row.created_at, parent_resource_id: row.parent_resource_id ?? null, inherit_permissions: row.inherit_permissions ?? [], allow_member_private_children: Boolean(row.allow_member_private_children) }; }
 async function resourceTransaction<T>(ctx: CoreAuthorityContext, write: boolean, sql: Db, run: (tx: Db) => Promise<T>): Promise<T> {
   validateContext(ctx);
   return sql.begin(async tx => {
@@ -137,9 +137,23 @@ export async function createCoreResource(ctx: CoreAuthorityContext, id: string, 
   });
 }
 /** Current parent authority is separate from new-resource ownership; root creation
- * grants no authority on any existing source resource or workspace control plane. */
-export async function requireCoreCreationParent(sql:Db,ctx:CoreAuthorityContext,parent:string|null) {
-  if(parent!==null&&!await corePermission(sql,ctx,'resource.manage',parent))fail('unavailable',404);
+ * grants no authority on any existing source resource or workspace control plane.
+ * A parent resource opting into allow_member_private_children permits any member
+ * with read access on that parent to create strictly non-inheriting self-owned
+ * children without granting parent management or parent/manager read access. */
+export async function requireCoreCreationParent(sql:Db,ctx:CoreAuthorityContext,parent:string|null,inheritPermissions:string[]=[]) {
+  if(parent===null) return;
+  if(await corePermission(sql,ctx,'resource.manage',parent)) return;
+  if(inheritPermissions.length===0 && await corePermission(sql,ctx,'resource.read',parent)) {
+    const [row]=await sql`SELECT allow_member_private_children FROM nstack_app_resources WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND id=${parent}`;
+    if(row?.allow_member_private_children===true) return;
+  }
+  fail('unavailable',404);
+}
+export async function inspectMemberPrivateChildCapability(sql:Db) {
+  const [col]=await sql`SELECT column_name,data_type,is_nullable FROM information_schema.columns
+    WHERE table_schema='public' AND table_name='nstack_app_resources' AND column_name='allow_member_private_children'`;
+  return col?.data_type==='boolean' && col?.is_nullable==='NO';
 }
 export async function assertCoreResourceCapacity(sql:Db,ctx:CoreAuthorityContext,actorId:string) {
   const [count]=await sql`SELECT count(*)::int AS total,count(*) FILTER(WHERE owner_actor_id=${actorId})::int AS own

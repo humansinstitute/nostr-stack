@@ -18,7 +18,7 @@ const uuid = (value: unknown): value is string => typeof value === 'string' && /
 const decimal = (value: unknown): value is string => typeof value === 'string' && /^(0|[1-9][0-9]{0,18})$/.test(value) && BigInt(value) <= 9223372036854775806n;
 type Permission = 'read' | 'write' | 'manage';
 interface Resource { id: string; owner_actor_id: string; parent_resource_id: string | null; inherit_permissions: Permission[]; revision: string; [key: string]: any }
-interface Create { kind: 'resource_create'; resource_id: string; parent_resource_id: string | null; inherit_permissions: Permission[] }
+interface Create { kind: 'resource_create'; resource_id: string; parent_resource_id: string | null; inherit_permissions: Permission[]; allow_member_private_children?: boolean }
 interface Move { kind: 'resource_move'; resource_id: string; parent_resource_id: string | null; inherit_permissions: Permission[]; confirmation_sha256: string }
 interface Grants { kind: 'resource_grants'; resource_id: string; expected_revision: string; grants: unknown[] }
 interface Row { kind: 'row_insert' | 'row_update' | 'row_delete'; table: string; key: string; expected_row_version: string; data?: object; container_id?: string }
@@ -41,7 +41,11 @@ export function validateCoreResourceTransaction(input: unknown): Input {
   const rows = new Set<string>();
   for (const op of body.ops) {
     switch (op?.kind) {
-      case 'resource_create': fields(op,['kind','resource_id','parent_resource_id','inherit_permissions']); placement(op); break;
+      case 'resource_create':
+        fields(op,['kind','resource_id','parent_resource_id','inherit_permissions','allow_member_private_children']);
+        if (op.allow_member_private_children !== undefined && typeof op.allow_member_private_children !== 'boolean') fail('bad_resource');
+        placement(op);
+        break;
       case 'resource_move':
         fields(op,['kind','resource_id','parent_resource_id','inherit_permissions','confirmation_sha256']); placement(op);
         if (typeof op.confirmation_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(op.confirmation_sha256)) fail('bad_move_confirmation');
@@ -214,7 +218,7 @@ export async function transactCoreResources(ctx:Context,input:unknown,sql:Db=get
           const item = op as Create|Move|Grants;
           if (!await corePermission(db,ctx,'resource.manage',item.resource_id)) fail('unavailable',404);
           const [current] = await db`SELECT * FROM nstack_app_resources WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND id=${item.resource_id}`;
-          if(item.kind==='resource_create')await requireCoreCreationParent(db,ctx,item.parent_resource_id);
+          if(item.kind==='resource_create')await requireCoreCreationParent(db,ctx,item.parent_resource_id,item.inherit_permissions);
           if (item.kind === 'resource_move') {
             const original = receipt.result.results.find((r:any)=>r.kind==='resource_move');
             if (!current || String(current.revision)!==original.resource.revision || current.parent_resource_id!==item.parent_resource_id) fail('resource_move_superseded',409);
@@ -236,15 +240,16 @@ export async function transactCoreResources(ctx:Context,input:unknown,sql:Db=get
         await assertCoreEditSession(db,ctx,op.table,op.key,{lease_id:op.lease_id,lease_token:op.lease_token,editor_session_id:op.editor_session_id});
         proofs.set(op.table+'\0'+op.key,op);results.push({kind:op.kind,table:op.table,key:op.key});
       } else if (op.kind === 'resource_create') {
-        await requireCoreCreationParent(db,ctx,op.parent_resource_id);
+        await requireCoreCreationParent(db,ctx,op.parent_resource_id,op.inherit_permissions);
         const resources=await graph(db,ctx);
         if (resources.has(op.resource_id)) fail('resource_conflict',409);
         await assertCoreResourceCapacity(db,ctx,actor.actor_id);
-        if (op.parent_resource_id!==null && (!resources.has(op.parent_resource_id) || !await corePermission(db,ctx,'resource.manage',op.parent_resource_id))) fail('unavailable',404);
-        resources.set(op.resource_id,{id:op.resource_id,owner_actor_id:actor.actor_id,parent_resource_id:op.parent_resource_id,inherit_permissions:op.inherit_permissions,revision:'1'});
+        if (op.parent_resource_id!==null && !resources.has(op.parent_resource_id)) fail('unavailable',404);
+        const allowMemberPrivateChildren = op.allow_member_private_children === true;
+        resources.set(op.resource_id,{id:op.resource_id,owner_actor_id:actor.actor_id,parent_resource_id:op.parent_resource_id,inherit_permissions:op.inherit_permissions,allow_member_private_children:allowMemberPrivateChildren,revision:'1'});
         verifyGraph(resources);
-        const [created]=await db`INSERT INTO nstack_app_resources(workspace_id,app_npub,id,owner_actor_id,parent_resource_id,inherit_permissions)
-          VALUES(${ctx.workspace},${ctx.app},${op.resource_id},${actor.actor_id},${op.parent_resource_id},${op.inherit_permissions}) RETURNING *`;
+        const [created]=await db`INSERT INTO nstack_app_resources(workspace_id,app_npub,id,owner_actor_id,parent_resource_id,inherit_permissions,allow_member_private_children)
+          VALUES(${ctx.workspace},${ctx.app},${op.resource_id},${actor.actor_id},${op.parent_resource_id},${op.inherit_permissions},${allowMemberPrivateChildren}) RETURNING *`;
         await bumpCoreAccess(db,ctx); results.push({kind:op.kind,resource:serializeCoreResource(created)});
       } else if (op.kind === 'resource_grants') {
         const result=await replaceCoreResourceGrantsInTransaction(db,ctx,op.resource_id,{expected_revision:op.expected_revision,grants:op.grants});
