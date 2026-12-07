@@ -10,12 +10,12 @@ describe('startup console address', () => {
   test('never prints credentials, paths or a bind-all host', () => {
     const line = consoleAddressLine('https://operator:hunter2@tower.example.com/base?token=abc', 3100);
     expect(line).toBe('[nstack] console: https://tower.example.com/ui');
-    for (const value of ['', '   ', 'not a url', 'ftp://tower.example.com']) {
+    for (const value of ['', '   ', 'not a url', 'ftp://tower.example.com', 'http://0.0.0.0:3100', 'http://[::]:3100', 'https://[::]']) {
       const fallback = consoleAddressLine(value, 4123);
       expect(fallback).toContain('/ui');
       expect(fallback).toContain('port 4123');
       expect(fallback).toContain('SUPERBASED_DIRECT_HTTPS_URL');
-      expect(fallback).not.toMatch(/0\.0\.0\.0|localhost|127\.0\.0\.1/);
+      expect(fallback).not.toMatch(/0\.0\.0\.0|\[::\]|localhost|127\.0\.0\.1/);
     }
   });
 
