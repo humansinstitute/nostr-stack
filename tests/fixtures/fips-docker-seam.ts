@@ -15,8 +15,8 @@ gateway.server.listen({host:'::1',port:0,ipv6Only:true});
 await once(gateway.server,'listening');
 try {
   const port = (gateway.server.address() as {port:number}).port;
-  for (const [requestHost, origin, expected] of [[host,`http://${host}`,200],[host,'https://sb4.otherstuff.studio',401],['wrong.example',`http://${host}`,421]] as const) {
-    const r=await fetch(`http://[::1]:${port}${path}`,{method:'POST',body,headers:{host:requestHost,authorization:auth(origin),'x-forwarded-proto':'https','x-forwarded-host':'sb4.otherstuff.studio'},signal:AbortSignal.timeout(3000)});
+  for (const [requestHost, origin, expected] of [[host,`http://${host}`,200],[host,'https://nstack.example.invalid',401],['wrong.example',`http://${host}`,421]] as const) {
+    const r=await fetch(`http://[::1]:${port}${path}`,{method:'POST',body,headers:{host:requestHost,authorization:auth(origin),'x-forwarded-proto':'https','x-forwarded-host':'nstack.example.invalid'},signal:AbortSignal.timeout(3000)});
     if(r.status!==expected) throw new Error(`Expected ${expected}, got ${r.status}`);
     const text=await r.text();
     if(expected===200&&text!==body) throw new Error('Body changed');

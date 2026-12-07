@@ -8,18 +8,26 @@ import re
 import subprocess
 
 ROOT = Path(__file__).resolve().parent
-WORKSPACE = '2e5caefd-dd65-45d2-b747-ee874e8e5fc9'
-APP = 'npub1hd37reqgfcnz3pvzj4grknd2nkzc94p9ercmunrxx22razr2rfxsw6dns5'
-OWNER = 'npub1jss47s4fvv6usl7tn6yp5zamv2u60923ncgfea0e6thkza5p7c3q0afmzy'
-SERVICE = 'npub1995l838tl29llpxwvpdv6hc66cttrt6hrr8xyeq7kmdqevkeyk0qwvfxlc'
+# Explicit operator binding; never infer a production workspace from examples.
+def required(name):
+    value = os.environ.get(name)
+    if not value:
+        raise RuntimeError('Explicit ' + name + ' required')
+    return value
+
 
 def main():
+    WORKSPACE = required('GRASP_WORKSPACE_ID')
+    APP = required('GRASP_APP_NPUB')
+    OWNER = required('GRASP_OWNER_NPUB')
+    SERVICE = required('GRASP_WORKSPACE_SERVICE_NPUB')
+    origin = required('GRASP_TOWER_ORIGIN')
     evidence = ROOT.parent.parent / 'tmp/docs/handoffs/grasp-membership.json'
     subprocess.run(['git', 'check-ignore', '--quiet', str(evidence)], cwd=ROOT, check=True)
     if subprocess.check_output(['git', 'ls-files', '--', str(evidence)], cwd=ROOT).strip():
         raise RuntimeError('Membership evidence must be untracked')
     command = ['bun', 'clis/wingman.ts', 'flightdeck', 'members', 'list',
-               '--tower-url', 'https://sb4.otherstuff.studio', '--app-npub', APP,
+               '--tower-url', origin, '--app-npub', APP,
                '--workspace', WORKSPACE, '--bot-crypto', '--json']
     result = json.loads(subprocess.check_output(command,
         cwd=os.environ.get('AUTOPILOT_REPO', str(Path.home() / 'code/wm/autopilot')), timeout=30))

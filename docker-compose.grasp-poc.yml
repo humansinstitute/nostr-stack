@@ -15,7 +15,7 @@ services:
       NGIT_PRIVATE_PUBLIC_ORIGIN: "${GRASP_PUBLIC_ORIGIN:?set canonical origin}"
       NGIT_PRIVATE_MODE: "true"
       NGIT_PRIVATE_MEMBERS: "${GRASP_PRIVATE_MEMBERS:?refresh workspace membership}"
-      NGIT_REPOSITORY_WHITELIST: npub1llwrq3rtah3rg3r2dyfyht55ek7aa0ey7z47ujju407pzfp38shqa7zcvr
+      NGIT_REPOSITORY_WHITELIST: "${GRASP_MAINTAINERS:?set explicitly approved repository maintainers}"
       NGIT_GRASP06_ENABLE: "false"
       NGIT_SYNC_PLUS_ENABLED: "false"
       NGIT_USER_INDEX_RELAYS: ""

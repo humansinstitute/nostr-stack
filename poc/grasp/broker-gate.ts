@@ -4,7 +4,7 @@ import { validateSignedResponse, safeBrokerError } from './signed-response';
 const autopilot = process.env.AUTOPILOT_REPO ?? `${process.env.HOME}/code/wm/autopilot`;
 const { callCapabilityBroker, readCapabilityIdentity } = await import(`${autopilot}/src/mcp/capability-client.ts`);
 const { verifyEvent } = await import(`${autopilot}/node_modules/nostr-tools/lib/esm/index.js`);
-const actor = 'npub1llwrq3rtah3rg3r2dyfyht55ek7aa0ey7z47ujju407pzfp38shqa7zcvr';
+const actor = 'npub1rwzv24nmzfjypx2a8m264ws9vht3uxp5vpypnluuzl67n4waq78suk0wul';
 const identity = await readCapabilityIdentity().catch((error: unknown) => {
   console.error(JSON.stringify({error:safeBrokerError(error)}));
   process.exit(1);

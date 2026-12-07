@@ -2,10 +2,10 @@
   "enabled": false,
   "assignments": {
     "profileIds": [
-      "fd-npub1s46587g3k2axql224qz-2e5caefddd47ee874e8e5fc9-npub1hd37razr2rfxsw6dns5"
+      "synthetic-profile"
     ],
     "workspaceIds": [
-      "2e5caefd-dd65-45d2-b747-ee874e8e5fc9"
+      "10000000-0000-4000-8000-000000000001"
     ]
   },
   "id": "grasp-poc-synthetic-nostr",
@@ -33,7 +33,7 @@
       "exactTags": [
         [
           "relay",
-          "ws://npub109684nue495hq240u3dqzyf2kltk23u3mqkk9l44ga6szed4jcysramf74.fips:41007/"
+          "ws://npub1fu64hh9hes90w2808n8tjc2ajp5yhddjef0ctx4s7zmsgp6cwx4qgy4eg9.fips:41007/"
         ]
       ]
     },
@@ -60,11 +60,11 @@
         ],
         [
           "relays",
-          "ws://npub109684nue495hq240u3dqzyf2kltk23u3mqkk9l44ga6szed4jcysramf74.fips:41007/"
+          "ws://npub1fu64hh9hes90w2808n8tjc2ajp5yhddjef0ctx4s7zmsgp6cwx4qgy4eg9.fips:41007/"
         ],
         [
           "clone",
-          "http://npub109684nue495hq240u3dqzyf2kltk23u3mqkk9l44ga6szed4jcysramf74.fips:41007/npub1llwrq3rtah3rg3r2dyfyht55ek7aa0ey7z47ujju407pzfp38shqa7zcvr/synthetic.git"
+          "http://npub1fu64hh9hes90w2808n8tjc2ajp5yhddjef0ctx4s7zmsgp6cwx4qgy4eg9.fips:41007/npub1rwzv24nmzfjypx2a8m264ws9vht3uxp5vpypnluuzl67n4waq78suk0wul/synthetic.git"
         ],
         [
           "name",

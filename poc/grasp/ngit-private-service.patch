@@ -116,8 +116,8 @@ index 0000000..4cbff74
 +use nostr::prelude::{PublicKey, RelayUrl, Timestamp};
 +use std::sync::Arc;
 +pub const RELAY: &str =
-+    "ws://npub109684nue495hq240u3dqzyf2kltk23u3mqkk9l44ga6szed4jcysramf74.fips:41007/";
-+pub const CLONE: &str = "http://npub109684nue495hq240u3dqzyf2kltk23u3mqkk9l44ga6szed4jcysramf74.fips:41007/npub1llwrq3rtah3rg3r2dyfyht55ek7aa0ey7z47ujju407pzfp38shqa7zcvr/synthetic.git";
++    "ws://npub1fu64hh9hes90w2808n8tjc2ajp5yhddjef0ctx4s7zmsgp6cwx4qgy4eg9.fips:41007/";
++pub const CLONE: &str = "http://npub1fu64hh9hes90w2808n8tjc2ajp5yhddjef0ctx4s7zmsgp6cwx4qgy4eg9.fips:41007/npub1rwzv24nmzfjypx2a8m264ws9vht3uxp5vpypnluuzl67n4waq78suk0wul/synthetic.git";
 +pub fn enabled() -> bool {
 +    std::env::var("NGIT_POC_PRIVATE_SERVICE").as_deref() == Ok("1")
 +}
@@ -369,12 +369,12 @@ index b99ef80..6e334cc 100644
 +        );
 +        assert_eq!(
 +            extract_npub(crate::poc_private::CLONE).unwrap(),
-+            "npub1llwrq3rtah3rg3r2dyfyht55ek7aa0ey7z47ujju407pzfp38shqa7zcvr"
++            "npub1rwzv24nmzfjypx2a8m264ws9vht3uxp5vpypnluuzl67n4waq78suk0wul"
 +        );
 +        assert!(extract_npub(crate::poc_private::RELAY).is_err());
 +        assert!(!is_grasp_server_clone_url(
 +            &crate::poc_private::CLONE.replace(
-+                "/npub1llwrq3rtah3rg3r2dyfyht55ek7aa0ey7z47ujju407pzfp38shqa7zcvr/",
++                "/npub1rwzv24nmzfjypx2a8m264ws9vht3uxp5vpypnluuzl67n4waq78suk0wul/",
 +                "/invalid/"
 +            )
 +        ));

@@ -7,6 +7,10 @@ Flight Deck task and ignored handoff before operating an existing instance.
 Run-specific addresses, membership, results, screenshots and backups belong in
 Git-ignored `tmp/docs/handoffs/`, never in tracked documentation.
 
+The tracked signing drafts, adapters and patches use synthetic documentation
+identities only. Existing installations must retain their privately reviewed
+versions and exact grants; these examples do not authorize signing or publication.
+
 ## Existing instance
 
 Preserve the existing `local.env`, repository, cache and volume. Do not repeat
@@ -22,8 +26,10 @@ only. Keep Sync+, GRASP-06 and external relay discovery disabled.
 
 ## Membership refresh
 
-`refresh-membership.py` reads the explicitly bound workspace using the current
-broker-aware CLI. It rejects a changed identity binding, incomplete pagination,
+Set `GRASP_TOWER_ORIGIN`, `GRASP_WORKSPACE_ID`, `GRASP_APP_NPUB`,
+`GRASP_OWNER_NPUB` and `GRASP_WORKSPACE_SERVICE_NPUB` from reviewed private
+operator configuration before running the helper. `refresh-membership.py` reads
+the explicitly bound workspace using the current broker-aware CLI. It rejects a changed identity binding, incomplete pagination,
 invalid members or an absent owner before updating `local.env`. Review the
 captured public membership in ignored handoff storage. Configuration changes do
 not take effect until the two PoC containers are recreated:
@@ -66,9 +72,10 @@ HTTP and WebSocket probes travel through `docker exec` standard streams. No
 restored address is registered or published. It compares data, runs `git fsck`,
 and compares reachable objects, then tests auth age/signature/challenge/relay,
 canonical state and actual receive-pack ref denial, and member removal by
-configuration replacement plus recreation. Rick retains broker signing; fixture
-signing is never evidence of Rick's publisher operations. The isolated container
-is stopped in `finally`; volumes and archives remain private for review.
+configuration replacement plus recreation. The operator retains broker signing;
+fixture signing is never evidence of the operator's publisher operations. The
+isolated container is stopped in `finally`; volumes and archives remain private
+for review.
 
 `resume: true` reuses a recorded snapshot only after verifying its hash and the
 unchanged live baseline. Supply a fresh isolated name/volume for every retry.

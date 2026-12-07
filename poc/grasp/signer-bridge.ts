@@ -8,7 +8,7 @@ const { verifyEvent } = await import(`${autopilot}/node_modules/nostr-tools/lib/
 try {
   const input = JSON.parse(await Bun.stdin.text());
   const identity = await readCapabilityIdentity();
-  if (identity.botNpub !== 'npub1llwrq3rtah3rg3r2dyfyht55ek7aa0ey7z47ujju407pzfp38shqa7zcvr') throw new Error('Unexpected actor');
+  if (identity.botNpub !== 'npub1rwzv24nmzfjypx2a8m264ws9vht3uxp5vpypnluuzl67n4waq78suk0wul') throw new Error('Unexpected actor');
   if (input.operation === 'sign') {
     const event = input.event;
     if (event.pubkey !== identity.botPubkeyHex) throw new Error('Unexpected event actor');

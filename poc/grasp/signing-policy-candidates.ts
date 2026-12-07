@@ -1,12 +1,12 @@
 // Unsigned expectations of ngit c2cc591d, not captured signer output.
 // repo_ref.rs:940-1089; repo_state.rs:54-75; event_ordering.rs:175-181.
 export const ngitCommit = 'c2cc591dcfae5d46dc178c0ea87e8bc1802f09b3';
-export const relay = 'ws://npub109684nue495hq240u3dqzyf2kltk23u3mqkk9l44ga6szed4jcysramf74.fips:41007/';
-export const clone = 'http://npub109684nue495hq240u3dqzyf2kltk23u3mqkk9l44ga6szed4jcysramf74.fips:41007/npub1llwrq3rtah3rg3r2dyfyht55ek7aa0ey7z47ujju407pzfp38shqa7zcvr/synthetic.git';
+export const relay = 'ws://npub1fu64hh9hes90w2808n8tjc2ajp5yhddjef0ctx4s7zmsgp6cwx4qgy4eg9.fips:41007/';
+export const clone = 'http://npub1fu64hh9hes90w2808n8tjc2ajp5yhddjef0ctx4s7zmsgp6cwx4qgy4eg9.fips:41007/npub1rwzv24nmzfjypx2a8m264ws9vht3uxp5vpypnluuzl67n4waq78suk0wul/synthetic.git';
 export const oid = '1234567890abcdef1234567890abcdef12345678'; // synthetic, no Git objects
 export type Candidate = { kind: number; content: string; tags: string[][] };
 export function candidates(): Candidate[] {
-  // RepoRef: identifier/name synthetic, private=true, sole maintainer signer Rick;
+  // RepoRef: identifier/name synthetic, private=true, sole synthetic maintainer;
   // empty web/hashtags/upstream/blossoms/roles/moderators/extra_tags/events; no lead.
   // Explicit slash in RelayUrl input; clone remains a literal String.
   return [

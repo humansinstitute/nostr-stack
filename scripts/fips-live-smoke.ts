@@ -14,10 +14,12 @@ const fdEnv = await Bun.file(resolve(repo, '../flightdeck/.env')).text();
 const appNpub = /^FLIGHT_DECK_PG_APP_NPUB=["']?([^"'\r\n]+)["']?$/m.exec(fdEnv)?.[1];
 if (!appNpub) throw new Error('Flight Deck public app npub unavailable');
 const { buildBotCryptoAuthHeader, resolveCapabilityBrokerUrl } = await import(resolve(repo, '../autopilot/clis/lib/auth.ts'));
-const https = 'https://sb4.otherstuff.studio';
+const https = process.env.NSTACK_SMOKE_ORIGIN;
+if (!https || new URL(https).protocol !== 'https:' || new URL(https).origin !== https) throw new Error('Explicit HTTPS NSTACK_SMOKE_ORIGIN required');
 const broker = resolveCapabilityBrokerUrl(https);
-const workspace = '2e5caefd-dd65-45d2-b747-ee874e8e5fc9';
-const task = 'b5f96311-d672-46ca-ab2d-e0bb0cdde8f8';
+const workspace = process.env.NSTACK_SMOKE_WORKSPACE;
+const task = process.env.NSTACK_SMOKE_TASK;
+if (![workspace, task].every(value => typeof value === 'string' && /^[0-9a-f-]{36}$/.test(value))) throw new Error('Explicit workspace and task UUIDs required');
 const path = `/api/v4/flightdeck-pg/workspaces/${workspace}/tasks/${task}`;
 const meshSocket = `http://[${config.meshAddress}]:${config.port}`;
 async function read(mesh: boolean, authorization?: string) {

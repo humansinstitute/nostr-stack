@@ -1,6 +1,6 @@
 // Discovery and anonymous denials only. This does not prove populated-repo privacy.
 const origin = new URL(process.argv[2] ?? 'http://127.0.0.1:60546');
-const actor = 'npub1llwrq3rtah3rg3r2dyfyht55ek7aa0ey7z47ujju407pzfp38shqa7zcvr';
+const actor = 'npub1rwzv24nmzfjypx2a8m264ws9vht3uxp5vpypnluuzl67n4waq78suk0wul';
 const discovery = await fetch(origin, { headers: { Accept: 'application/nostr+json' }, signal: AbortSignal.timeout(5000) });
 const nip11 = await discovery.json();
 if (!discovery.ok || !nip11.supported_nips?.includes(42) || !nip11.supported_nips?.includes(98)

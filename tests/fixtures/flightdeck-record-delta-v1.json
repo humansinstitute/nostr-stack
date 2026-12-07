@@ -468,8 +468,8 @@
           "workspace_id": "10000000-0000-4000-8000-000000000001",
           "installation_id": "installation-example",
           "display_name": "Example Autopilot",
-          "fips_endpoint": "http://npub109684nue495hq240u3dqzyf2kltk23u3mqkk9l44ga6szed4jcysramf74.fips:43100",
-          "fips_transport_npub": "npub109684nue495hq240u3dqzyf2kltk23u3mqkk9l44ga6szed4jcysramf74",
+          "fips_endpoint": "http://npub1fu64hh9hes90w2808n8tjc2ajp5yhddjef0ctx4s7zmsgp6cwx4qgy4eg9.fips:43100",
+          "fips_transport_npub": "npub1fu64hh9hes90w2808n8tjc2ajp5yhddjef0ctx4s7zmsgp6cwx4qgy4eg9",
           "https_endpoint": "https://example.invalid/",
           "api_version": "1",
           "capabilities": [

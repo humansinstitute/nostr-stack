@@ -1,8 +1,5 @@
 # NStack FIPS ingress
 
-Contract for task `b5f96311-d672-46ca-ab2d-e0bb0cdde8f8`, workspace
-`2e5caefd-dd65-45d2-b747-ee874e8e5fc9`.
-
 NStack starts an optional dedicated HTTP ingress in the same Bun process as the
 ordinary listener, sharing Hono, database, identity, ACLs and SSE hub. For this
 Docker Desktop deployment, a native macOS TCP forwarder connects the exact host
@@ -243,6 +240,8 @@ DB/ACL/SSE/storage acceptance.
 For live brokered reads after activation, in an authorized manager session:
 
 ```bash
+# Set NSTACK_SMOKE_ORIGIN, NSTACK_SMOKE_WORKSPACE and NSTACK_SMOKE_TASK
+# to the explicitly authorized installation and read target.
 bun scripts/fips-live-smoke.ts
 ```
 

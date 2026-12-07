@@ -4,7 +4,7 @@ import {clone,relay} from './signing-policy-candidates';
 const root=`${process.env.HOME}/code/wm/tower/.runtime/grasp-synthetic`;
 const upstream=`${process.env.HOME}/code/ngit-poc/ngit/target/debug`;
 const source=root+'/source';
-const nostr='nostr://npub1llwrq3rtah3rg3r2dyfyht55ek7aa0ey7z47ujju407pzfp38shqa7zcvr/'+encodeURIComponent(relay)+'/synthetic';
+const nostr='nostr://npub1rwzv24nmzfjypx2a8m264ws9vht3uxp5vpypnluuzl67n4waq78suk0wul/'+encodeURIComponent(relay)+'/synthetic';
 const inherited={...process.env};
 for(const key of Object.keys(inherited)) if (/^(GIT_|NGIT_)/.test(key)) delete inherited[key];
 const env={...inherited, PATH:upstream+':'+process.env.PATH, NGIT_POC_PRIVATE_SERVICE:'1',

@@ -373,7 +373,7 @@ describe('selector contract and step logic', () => {
   });
 
   test('revocation judge (M2): every protected id counts, public paths do not, denials are required', () => {
-    const ws = '2e5caefd-dd65-45d2-b747-ee874e8e5fc9';
+    const ws = '10000000-0000-4000-8000-000000000001';
     const rec = '11111111-2222-4333-8444-555555555555';
     const obj = 'a'.repeat(64);
     const revokedAt = '2026-01-01T00:00:01.000Z';

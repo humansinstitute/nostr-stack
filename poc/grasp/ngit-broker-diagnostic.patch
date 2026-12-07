@@ -17,8 +17,8 @@ index 0000000..60e492f
 +        )?,
 +        bridge: std::env::var("NGIT_POC_BROKER_BRIDGE")?.into(),
 +    });
-+    let relay = "ws://npub109684nue495hq240u3dqzyf2kltk23u3mqkk9l44ga6szed4jcysramf74.fips:41007/";
-+    let clone = "http://npub109684nue495hq240u3dqzyf2kltk23u3mqkk9l44ga6szed4jcysramf74.fips:41007/npub1llwrq3rtah3rg3r2dyfyht55ek7aa0ey7z47ujju407pzfp38shqa7zcvr/synthetic.git";
++    let relay = "ws://npub1fu64hh9hes90w2808n8tjc2ajp5yhddjef0ctx4s7zmsgp6cwx4qgy4eg9.fips:41007/";
++    let clone = "http://npub1fu64hh9hes90w2808n8tjc2ajp5yhddjef0ctx4s7zmsgp6cwx4qgy4eg9.fips:41007/npub1rwzv24nmzfjypx2a8m264ws9vht3uxp5vpypnluuzl67n4waq78suk0wul/synthetic.git";
 +    signer
 +        .sign_event_builder(
 +            EventBuilder::new(Kind::Custom(27235), "")

@@ -52,5 +52,6 @@
   "ngit_diagnostic_toolchain": "rustc 1.98.0 (88d9e12ae 2026-08-18)",
   "ngit_native_binary_sha256": "bb786aebc7fcadb241783ad2941934ca00603deb98b501459b04ebcd0f592478",
   "git_remote_nostr_native_binary_sha256": "75879c4e653295f1eb4a69cb2d478e03cf07d3172e0018a41f8f2feb2cab2fc1",
-  "ngit_native_build_revision": "c2a7a35e1b8752ae23a6a8c0577d295138b4e346"
+  "ngit_native_build_revision": "c2a7a35e1b8752ae23a6a8c0577d295138b4e346",
+  "fixture_note": "Tracked patches and signing examples use synthetic documentation bindings. Recorded revisions and binary hashes describe the original PoC build; they do not attest a rebuild of these sanitized patches. Existing installation bindings and original patches belong in private operator records."
 }

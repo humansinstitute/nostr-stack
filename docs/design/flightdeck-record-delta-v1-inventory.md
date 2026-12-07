@@ -49,3 +49,12 @@ New index: `idx_fd_message_thread_effective_timeline`, `(workspace_id,channel_id
 `flightdeck-branches-benchmark.json` records the exact captured service range query and EXPLAIN ANALYZE/BUFFERS. At 12,000 equal-timestamp messages and 50 nested branches, a 20-row page decodes exactly 20 message payloads / 56,469 total driver bytes. The range query uses the new index and examines 20 source rows, with no full-history sort. Total service median/p95 is 3.150/6.131 ms across 30 warm samples, including lineage/anchor round trips. Index size is 1,179,648 bytes on that fixture. The regression also tests inherited ancestor truncation, a deleted fork anchor, invalid anchors outside the effective prefix, following-page continuity and one-row branch-point validation.
 
 Remaining branch limits: round trips scale with lineage depth (hard cap 100), and legacy message endpoints bound row count rather than serialized bytes; individually large message bodies/metadata can still create large pages. Existing chronological cursor and lineage concatenation semantics are retained, including their assumption that normal child messages follow inherited messages in time. Backdated imported child rows can retain the existing scroll anomaly; this patch does not redefine cursor order or fork semantics.
+
+## Fixture provenance
+
+The checked-in record and branch benchmark plans come from the disposable
+`tests/flightdeck-record-delta.test.ts` database and the two
+`src/scripts/benchmark-flightdeck-*.ts` generators. Message, board and comment
+workloads are generated with SQL; plan UUIDs identify disposable test rows. They
+are not production account or customer exports. The canonical JSON fixture uses
+example rows and documentation transport identities; it is not a live connection.

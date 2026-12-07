@@ -53,8 +53,8 @@ test('disabled drafts normalize and persist exact arrays and conjunctive assignm
       const normalized = validateSigningPolicyDraft(draft);
       expect(normalized.enabled).toBe(false);
       expect(normalized.assignments).toEqual({
-        profileIds: ['fd-npub1s46587g3k2axql224qz-2e5caefddd47ee874e8e5fc9-npub1hd37razr2rfxsw6dns5'],
-        workspaceIds: ['2e5caefd-dd65-45d2-b747-ee874e8e5fc9'],
+        profileIds: ['synthetic-profile'],
+        workspaceIds: ['10000000-0000-4000-8000-000000000001'],
       });
       normalized.nostrKindRules.forEach((rule: any, i: number) => expect(rule.exactTags).toEqual(draft.nostrKindRules[i].exactTags));
       registry.create(normalized, 'unsigned-fixture');
