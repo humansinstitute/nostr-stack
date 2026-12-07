@@ -16,7 +16,7 @@ function csvValues(value: string | undefined): string[] {
 function requiredNpubEnv(name: string): string {
   const value = String(process.env[name] || '').trim();
   if (!value.startsWith('npub1')) {
-    throw new Error(`${name} must be set to the administrator npub`);
+    throw new Error(`${name} must be set to the administrator's public npub (npub1...); see .env.example`);
   }
   return value;
 }

@@ -1,5 +1,6 @@
 [test]
 timeout = 10000
+preload = ["./tests/helpers/test-identities.ts"]
 
 [test.env]
 DB_HOST = "localhost"
