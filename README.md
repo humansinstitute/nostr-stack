@@ -30,6 +30,12 @@ administrator identity. Setup generates credentials and uses bundled SeaweedFS;
 you do not need to write an env file. See the [setup guide](docs/nstack-setup.md)
 for resource requirements, signing options, recovery and existing installations.
 
+To sign in you need a Nostr signer for the administrator identity: a NIP-07
+browser extension such as nos2x or Alby, or an nsec entered only in that browser
+tab. The browser console at `/ui` is enough to try NStack. Flight Deck/Ambulando
+is a separate client application and is not required. Contributors can also
+[run the API from source](docs/nstack-setup.md#run-the-api-from-source).
+
 ## What NStack provides
 
 Fresh installations create the shared backend without installing Ambulando or its

@@ -413,7 +413,7 @@ cd /path/to/wingman-tower
 
 The deploy script validates and reuses a clean local Bun runtime image before
 building NStack. Normal rebuilds therefore do not depend on Docker Hub metadata
-being available. If the cache is missing, the script pulls `oven/bun:1.2.23`
+being available. If the cache is missing, the script pulls `oven/bun:1.4.4`
 with a bounded timeout and stops before replacing the running NStack container
 if that pull fails.
 
@@ -424,7 +424,7 @@ Refresh the cached runtime intentionally after changing the pinned Bun version:
 ```
 
 `TOWER_BUN_UPSTREAM_IMAGE` can point at a registry mirror. The validated local
-cache name defaults to `wingman-tower-bun-base:1.2.23` and can be changed with
+cache name defaults to `wingman-tower-bun-base:1.4.4` and can be changed with
 `TOWER_BUN_CACHE_IMAGE`. Do not use a previously built NStack application image
 as `TOWER_BUN_IMAGE`; the validator rejects images containing `/app` source or
 dependencies to prevent recursive image layering.

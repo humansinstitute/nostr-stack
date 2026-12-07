@@ -111,6 +111,32 @@ HTTPS/FIPS route is required for QR generation; local HTTP alone is not publishe
 Optional graph/relay/Blossom/private Git modules now have typed configuration, isolated lifecycle and probes. Published images provision from a fixed digest catalogue. Private Git still requires the reviewed image distribution; a missing image is shown honestly and never replaced by unpatched upstream. All-service remote/device acceptance and owner mobile release remain explicit gates. Local
 startup or configuration alone does not establish remote transport readiness.
 
+## Run the API from source
+
+`bun run nstack:setup` is the supported path. Contributors can also run the API
+directly against their own Postgres and S3-compatible storage (the `DB_*` and
+`STORAGE_S3_*` settings):
+
+```sh
+cp .env.example .env   # then set ADMIN_NPUB to your own administrator npub
+bun run db:init
+bun run dev            # or: bun run start
+```
+
+- `ADMIN_NPUB` is the person who administers this NStack. The template leaves it
+  empty, so startup fails until you set your own npub.
+- `FLIGHT_DECK_PG_APP_NPUB` names an installed Flight Deck/Ambulando app schema
+  namespace. It is an app identity, not a person, and stays empty for generic
+  NStack.
+- Bun loads `.env` itself. Values need no shell quoting and are never executed.
+  Variables already set in your shell take precedence over `.env`.
+- `dev` and `start` listen on `COWORKER_BE_PORT` (default 3100). They ignore
+  `PORT` from `.env`; running `bun src/index.ts` directly uses `PORT`.
+- Startup prints the console URL from `SUPERBASED_DIRECT_HTTPS_URL`. Without it,
+  startup prints the `/ui` path and the listening port.
+- `bun run nstack:smoke` also needs the relay and Blossom sidecars (see
+  [NStack services](nstack-services.md)). Without them, check `GET /health`.
+
 ## Controller security boundary
 
 Only the controller container mounts the Docker socket. It exposes no network API
