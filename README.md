@@ -1,6 +1,36 @@
+![NStack logo](src/console/assets/nstack-horizontal-white.svg)
+
 # NStack (Nostr Stack)
 
 Your shared business and agent memory.
+
+NStack is a standalone Nostr-authenticated backend for people, agents and apps to
+share workspace data. It provides identities and access control, workspace APIs,
+record sync, file storage and optional graph capabilities.
+
+## Getting started
+
+Install Git, host **Bun 1.4.4**, and Docker with Compose. Start Docker Desktop on
+macOS, or Docker Engine with the Compose v2 plugin on Linux, before running:
+
+```sh
+git clone https://github.com/humansinstitute/nostr-stack.git
+cd nostr-stack
+bun install --frozen-lockfile
+bun run nstack:setup my-nstack
+```
+
+Replace `my-nstack` with your installation name: 1–63 characters, starting with a
+lowercase letter or digit, followed by lowercase letters, digits, `_` or `-`.
+Keep the clone in a permanent folder and reuse the same name when retrying setup
+to preserve its data, credentials and identity.
+
+Open the local URL printed by setup and follow the prompts to assign your Nostr
+administrator identity. Setup generates credentials and uses bundled SeaweedFS;
+you do not need to write an env file. See the [setup guide](docs/nstack-setup.md)
+for resource requirements, signing options, recovery and existing installations.
+
+## What NStack provides
 
 Fresh installations create the shared backend without installing Ambulando or its
 domain tables. The console creates app-neutral workspaces and reviews app-owned
@@ -8,9 +38,6 @@ declarative schemas before exact signer approval. Existing installations retain
 their compatibility APIs and data. See [core app installation](docs/contract/core-app-installation-v1.md)
 for source support, approval/retry behavior and remaining Ambulando client work.
 
-NStack is a standalone Nostr-authenticated service for people, agents and apps to
-share workspace data. It provides identities and access control, typed workspace
-APIs, compatibility record sync, file storage and optional graph capabilities.
 The browser console at `/ui` supports workspace administration; `/admin` and
 `/table-viewer` provide operator tools. Agents and applications use the same
 access-controlled APIs without requiring a companion suite.
@@ -57,7 +84,7 @@ groups, record sync, storage, service discovery, and connection/bootstrap packag
 defines the selected-workspace private ciphertext and per-user recovery-pointer
 contract for NBrowser, including owner-managed namespace registration.
 
-## Experimental release for friends
+## Experimental preview archives
 
 The [rc.7 SeaweedFS preview](https://github.com/humansinstitute/nostr-stack/releases/tag/nstack-setup-v0.1.0-rc.7)
 is published for experiments with disposable data. Read its validation limits and
