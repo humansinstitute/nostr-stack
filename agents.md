@@ -132,7 +132,10 @@ When any of those change:
 curl http://127.0.0.1:3100/health
 ```
 
-- `set -a; . ./.env.example; set +a; bun test`
+- `bun --env-file=.env.example test` (Bun loads the file itself; nothing is
+  shell-executed). `.env.example` leaves `ADMIN_NPUB` and `FLIGHT_DECK_PG_APP_NPUB`
+  empty: the `bun test` preload fills only unset ones with run-local identities.
+  Runtime startup and non-test processes still require explicit values.
 
 For local authenticated integration tests, use the shared identity in `../tmp/nsec.md`.
 
