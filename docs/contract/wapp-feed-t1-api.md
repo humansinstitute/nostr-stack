@@ -1,4 +1,4 @@
-# WApp feed v1 — implemented Tower source profile
+# WApp feed v1 — implemented NStack source profile
 
 Tower feed reader **source build 1**, exposed as OpenAPI `x-wapp-feed-reader-source-build`, accompanies Tower package version 0.1.0. This is the actual T1 wire profile for the canonical [proposed v1, revision 1](wapp-feed-v1-proposed.md). T1 source implementation does not activate the suite or claim WApp transport support. The proposal remains the review baseline for other packages. This additive profile selects the Tower routes and reader-state decisions; it does not change WApp list/feed fields. OpenAPI and `src/types.ts` define the machine-readable contract.
 

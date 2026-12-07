@@ -1,4 +1,4 @@
-# Blossom links for Tower storage
+# Blossom links for NStack storage
 
 All completed Tower objects, regardless of MIME type, can expose an additive
 `blossom_url` and `blossom_auth` through existing storage metadata, completion

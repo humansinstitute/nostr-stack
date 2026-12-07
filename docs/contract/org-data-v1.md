@@ -145,7 +145,7 @@ Even a delegated agent manager cannot add missing schema/publication/install (or
 other org-data) authority to itself. The server rejects self-targeted elevation
 with `self_permission_escalation`; harmless self-revocation remains allowed.
 An existing authorised manager must grant any additional agent authority.
-No raw Pete key, Tier2 bypass, identity-type exception or direct DB mutation is
+No raw operator key, Tier2 bypass, identity-type exception or direct DB mutation is
 needed. A session still needs a broker capability scoped to the exact typed API.
 
 ## Agent usage

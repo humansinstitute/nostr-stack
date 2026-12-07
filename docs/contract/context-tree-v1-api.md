@@ -1,4 +1,4 @@
-# Context Tree v1 — Tower source contract (WP1)
+# Context Tree v1 — NStack source contract (WP1)
 
 A scope contains any number of named component trees. Parentless rows are top
 level. There is no tree record, component body, business status or special

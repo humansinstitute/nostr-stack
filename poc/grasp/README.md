@@ -100,7 +100,7 @@ and live services. Run it alongside the existing native destination-spy test,
 which checks alternative relay/Git targets are rejected before dialing. A fresh
 browser context should independently record all attempted destinations while
 simulating a failed private relay, then verify normal list-to-code access.
-These are same-host controls, not a distinct FIPS peer or Pete's WMapp test.
+These are same-host controls, not a distinct FIPS peer or the operator's WMapp test.
 
 ```sh
 bun poc/grasp/unavailable-gate.ts tmp/docs/handoffs/run/config.json
@@ -178,4 +178,4 @@ and container inspection results ignored. Require independent review before
 claiming the gate passes. Stop only the disposable client afterwards; retain
 its protected identity, synthetic clone and evidence for review. Failures and
 earlier attempts remain recorded. This gate does not authorize real import or
-claim Pete's device acceptance or a native ngit collaboration workflow.
+claim the operator's device acceptance or a native ngit collaboration workflow.

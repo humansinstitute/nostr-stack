@@ -25,7 +25,9 @@
     "nstack:host": "bun scripts/nstack-host.ts",
     "nstack:recovery": "bun scripts/nstack-recovery.ts",
     "nstack:rm": "bun scripts/nstack-remove.ts",
-    "nstack:migrate-storage": "bun run src/scripts/migrate-storage.ts"
+    "nstack:migrate-storage": "bun run src/scripts/migrate-storage.ts",
+    "docs:check": "bun scripts/check-doc-links.ts",
+    "test:public": "bun test ./tests/deployment-security.test.ts ./tests/nstack-setup-finish.test.ts ./tests/nstack-launcher-start.test.ts ./tests/public-source-gate.test.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "3.1162.0",
