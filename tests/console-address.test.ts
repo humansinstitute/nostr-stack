@@ -1,6 +1,13 @@
 import { describe, expect, test } from 'bun:test';
 import { consoleAddressLine } from '../src/console-address';
 
+function withCredentials(href: string, username: string, password: string) {
+  const url = new URL(href);
+  url.username = username;
+  url.password = password;
+  return url.href;
+}
+
 describe('startup console address', () => {
   test('uses the configured public origin', () => {
     expect(consoleAddressLine('http://127.0.0.1:3100', 3100)).toBe('[nstack] console: http://127.0.0.1:3100/ui');
@@ -8,7 +15,7 @@ describe('startup console address', () => {
   });
 
   test('never prints credentials, paths or a bind-all host', () => {
-    const line = consoleAddressLine('https://operator:hunter2@tower.example.com/base?token=abc', 3100);
+    const line = consoleAddressLine(withCredentials('https://tower.example.com/base?token=abc', 'operator', 'hunter2'), 3100);
     expect(line).toBe('[nstack] console: https://tower.example.com/ui');
     for (const value of ['', '   ', 'not a url', 'ftp://tower.example.com', 'http://0.0.0.0:3100', 'http://[::]:3100', 'https://[::]']) {
       const fallback = consoleAddressLine(value, 4123);

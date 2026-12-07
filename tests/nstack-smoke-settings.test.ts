@@ -12,6 +12,13 @@ const valid = {
   NSTACK_SMOKE_NSEC: nsec,
 };
 
+function withCredentials(href: string, username: string, password: string) {
+  const url = new URL(href);
+  url.username = username;
+  url.password = password;
+  return url.href;
+}
+
 function problems(env: Record<string, string>) {
   const result = readSmokeSettings(env);
   if (result.ok) throw new Error('expected problems');
@@ -51,7 +58,7 @@ describe('nstack:smoke settings', () => {
     const found = problems({
       NSTACK_SMOKE_TOWER_ORIGIN: 'not a url secret-a',
       NSTACK_SMOKE_RELAY_ORIGIN: 'http://127.0.0.1:7777',
-      NSTACK_SMOKE_BLOSSOM_ORIGIN: 'http://user:secret-b@127.0.0.1:3002',
+      NSTACK_SMOKE_BLOSSOM_ORIGIN: withCredentials('http://127.0.0.1:3002', 'user', 'secret-b'),
       NSTACK_SMOKE_EXPECTED_BLOSSOM_ENDPOINT: 'https://blossom.example.com/path?secret-c',
       NSTACK_SMOKE_NSEC: 'nsec1secretd',
     });
@@ -76,7 +83,7 @@ describe('nstack:smoke settings', () => {
       expect(absent.stderr).toContain('GET <origin>/health');
       expect(absent.stderr).not.toContain('TypeError');
 
-      const malformed = await runSmoke({ ...valid, NSTACK_SMOKE_TOWER_ORIGIN: `http://127.0.0.1:${server.port}`, NSTACK_SMOKE_RELAY_ORIGIN: 'ws://user:secret-relay@127.0.0.1:7777' });
+      const malformed = await runSmoke({ ...valid, NSTACK_SMOKE_TOWER_ORIGIN: `http://127.0.0.1:${server.port}`, NSTACK_SMOKE_RELAY_ORIGIN: withCredentials('ws://127.0.0.1:7777', 'user', 'secret-relay') });
       expect(malformed.code).toBe(1);
       expect(malformed.stderr).toContain('NSTACK_SMOKE_RELAY_ORIGIN must be a root ws: or wss: origin');
       expect(malformed.stderr + malformed.stdout).not.toContain('secret-relay');
