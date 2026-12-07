@@ -3,8 +3,8 @@
   "version": "0.2.0",
   "private": true,
   "scripts": {
-    "dev": "sh -c 'set -a; [ -f .env ] && . ./.env; set +a; export PORT=\"${COWORKER_BE_PORT:-3100}\"; bun run --watch src/index.ts'",
-    "start": "sh -c 'set -a; [ -f .env ] && . ./.env; set +a; export PORT=\"${COWORKER_BE_PORT:-3100}\"; bun run src/index.ts'",
+    "dev": "bun scripts/tower-run.ts --watch",
+    "start": "bun scripts/tower-run.ts",
     "test": "bun test",
     "privacy:check": "sh scripts/check-public-source.sh",
     "backup": "bash scripts/tower-backup.sh backup",
