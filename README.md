@@ -1,4 +1,4 @@
-![NStack logo](src/console/assets/nstack-horizontal-white.svg)
+![NStack logo](docs/assets/nstack-readme.svg)
 
 # NStack (Nostr Stack)
 
