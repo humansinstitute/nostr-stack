@@ -104,7 +104,7 @@ async function verifyAuthority(sql: Sql, workspaceId: string, family: GenericFam
   const problem = spec.problem(definition);
   if (problem) throw new GenericFamilyUnavailableError(problem);
   try {
-    await verifyBinding(sql as never, { workspace: workspaceId, app: record.app_npub, actor: '' }, null, record.logical_table);
+    await verifyBinding(sql as never, { workspace: workspaceId, app: record.app_npub, actor: '' }, { manifest: latest!.manifest }, record.logical_table);
   } catch {
     throw new GenericFamilyUnavailableError('binding_guard');
   }
@@ -119,7 +119,7 @@ async function verifyAuthority(sql: Sql, workspaceId: string, family: GenericFam
     if (problem || files.columns.resource_type.enum?.join(',') !== 'file') throw new GenericFamilyUnavailableError('file_partition_schema');
     const [b] = await sql<{ schema_name:string;physical_table:string;state:string;key_scope:string;profile:string }[]>`SELECT schema_name,physical_table,state,key_scope,profile FROM nstack_app.bindings WHERE workspace_id=${workspaceId} AND app_npub=${record.app_npub} AND logical_table='file_resource_view_states'`;
     if (!b || b.state !== 'active' || b.key_scope !== 'actor' || b.profile !== 'MR') throw new GenericFamilyUnavailableError('file_partition_binding');
-    try { await verifyBinding(sql as never,{workspace:workspaceId,app:record.app_npub,actor:''},null,'file_resource_view_states'); }
+    try { await verifyBinding(sql as never,{workspace:workspaceId,app:record.app_npub,actor:''},{ manifest: latest!.manifest },'file_resource_view_states'); }
     catch { throw new GenericFamilyUnavailableError('file_partition_guard'); }
     authority.fileAuthority = { ...authority, logicalTable:'file_resource_view_states', schema:b.schema_name,table:b.physical_table,
       qualified:(ident(b.schema_name),ident(b.physical_table),`${b.schema_name}.${b.physical_table}`),definition:files };
