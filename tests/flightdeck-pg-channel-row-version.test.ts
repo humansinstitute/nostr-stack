@@ -140,7 +140,7 @@ describe('channel row_version and conditional PATCH', () => {
 
     const stale = await requestJson(f.path, 'PATCH', ownerSecret, { expected_row_version: 1, metadata: { a: 2 } });
     expect(stale.res.status).toBe(409);
-    expect(stale.json.error).toMatchObject({ code: 'channel_version_conflict', expected_row_version: 1, current_row_version: 2 });
+    expect(stale.json).toMatchObject({ code: 'channel_version_conflict', status: 409, expected_row_version: 1, current_row_version: 2 });
     const after = await requestJson(f.path, 'GET', ownerSecret);
     expect(after.json.channel.metadata.a).toBe(1); // unchanged
     expect(after.json.channel.row_version).toBe(2); // a rejected write does not bump
@@ -182,8 +182,8 @@ describe('channel row_version and conditional PATCH', () => {
     expect(statuses.filter((s) => s === 200)).toHaveLength(1);
     expect(statuses.filter((s) => s === 409)).toHaveLength(9);
     for (const loser of results.filter((r) => r.res.status === 409)) {
-      expect(loser.json.error.code).toBe('channel_version_conflict');
-      expect(loser.json.error.current_row_version).toBe(2);
+      expect(loser.json.code).toBe('channel_version_conflict');
+      expect(loser.json.current_row_version).toBe(2);
     }
     const winner = results.find((r) => r.res.status === 200)!;
     const final = (await requestJson(f.path, 'GET', ownerSecret)).json.channel;

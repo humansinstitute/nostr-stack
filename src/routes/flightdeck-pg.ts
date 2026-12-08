@@ -5518,15 +5518,10 @@ flightDeckPgRouter.patch('/workspaces/:workspaceId/channels/:channelId', async (
     if (outcome.kind === 'missing') return jsonError(c, 404, 'channel_not_found', 'Flight Deck PG channel not found', identity);
     if (outcome.kind === 'invalid') return validationError(c, identity, outcome.errors);
     if (outcome.kind === 'conflict') {
-      return c.json({
-        identity,
-        error: {
-          code: 'channel_version_conflict',
-          message: 'Channel changed since expected_row_version was read',
-          expected_row_version: expectedRowVersion,
-          current_row_version: outcome.currentVersion,
-        },
-      }, 409);
+      return jsonError(c, 409, 'channel_version_conflict', 'Channel changed since expected_row_version was read', identity, {
+        expected_row_version: expectedRowVersion,
+        current_row_version: outcome.currentVersion,
+      });
     }
     return c.json({
       identity,

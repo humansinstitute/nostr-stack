@@ -5593,7 +5593,7 @@ export function buildOpenApiDocument(origin: string) {
             '401': { description: 'Invalid NIP-98 auth', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
             '403': { description: 'Permission denied', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
             '404': { description: 'Channel not found', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
-            '409': { description: 'channel_version_conflict (expected_row_version is stale; error carries expected_row_version and current_row_version) or duplicate_channel', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
+            '409': { description: 'channel_version_conflict (expected_row_version is stale; body carries code, expected_row_version and current_row_version) or duplicate_channel', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
           },
         },
       },
