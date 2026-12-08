@@ -398,6 +398,7 @@ import {
   snapshotFlightDeckPgDailyNoteVersion,
   unassignFlightDeckPgTask,
   updateFlightDeckPgChannel,
+  lockFlightDeckPgChannelForUpdate,
   updateFlightDeckPgScope,
   updateFlightDeckPgWorkspaceProfile,
   updateFlightDeckPgPersonalAgentSettings,
@@ -481,6 +482,9 @@ import type {
   UpdateWorkspaceAppRowInput,
   WorkspaceAppRowVisibility,
 } from '../types';
+
+/** Advertised on channel GET/PATCH so clients can refuse unconditional fallbacks against older servers. */
+const CHANNEL_CONCURRENCY_CAPABILITY = { conditional_patch: 'expected_row_version' } as const;
 
 export const flightDeckPgRouter = new Hono();
 registerOrgDataRoutes(flightDeckPgRouter);
@@ -5419,6 +5423,7 @@ flightDeckPgRouter.get('/workspaces/:workspaceId/channels/:channelId', async (c)
   return c.json({
     identity,
     channel: serializeFlightDeckPgChannel(channel),
+    concurrency: CHANNEL_CONCURRENCY_CAPABILITY,
   });
 });
 
@@ -5451,6 +5456,15 @@ flightDeckPgRouter.patch('/workspaces/:workspaceId/channels/:channelId', async (
       patch.metadata = body.metadata as Record<string, unknown>;
     }
   }
+  let expectedRowVersion: number | undefined;
+  if (Object.prototype.hasOwnProperty.call(body, 'expected_row_version')) {
+    const v = body.expected_row_version;
+    if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < 1) {
+      fields.push({ path: 'expected_row_version', code: 'invalid', message: 'expected_row_version must be a positive integer' });
+    } else {
+      expectedRowVersion = v;
+    }
+  }
   if (fields.length) return validationError(c, identity, fields);
 
   const decision = await authorizeFlightDeckPgOperation({
@@ -5462,28 +5476,35 @@ flightDeckPgRouter.patch('/workspaces/:workspaceId/channels/:channelId', async (
   });
   if (!decision.allowed) return authorizationError(c, decision, identity, 'channel.manage');
 
-  const existingChannel = await resolveFlightDeckPgChannel(context.workspace.id, channelId);
-  if (!existingChannel) return jsonError(c, 404, 'channel_not_found', 'Flight Deck PG channel not found', identity);
-  if (patch.metadata) {
-    const mergedMetadata = { ...existingChannel.metadata, ...patch.metadata };
-    if (!Object.prototype.hasOwnProperty.call(patch.metadata, 'agent_chat')
-      && (Object.prototype.hasOwnProperty.call(patch.metadata, 'basePrompt') || Object.prototype.hasOwnProperty.call(patch.metadata, 'contextPrompt'))) {
-      delete mergedMetadata.agent_chat;
-    }
-    const normalized = validateFlightDeckPgChannelMetadata(mergedMetadata, 'metadata', true);
-    if (normalized.errors.length) return validationError(c, identity, normalized.errors);
-    patch.metadata = normalized.metadata;
-  }
-
   try {
-    const payload = await getDb().begin(async (tx) => {
+    // Read, merge, validate and write under one row lock so concurrent PATCHes
+    // serialize; expected_row_version additionally makes the UPDATE conditional.
+    const outcome = await getDb().begin(async (tx) => {
       const sql = asDbClient(tx);
+      const existingChannel = await lockFlightDeckPgChannelForUpdate(context.workspace.id, channelId, sql);
+      if (!existingChannel) return { kind: 'missing' as const };
+      const currentVersion = Number(existingChannel.row_version ?? 1);
+      if (expectedRowVersion !== undefined && expectedRowVersion !== currentVersion) {
+        return { kind: 'conflict' as const, currentVersion };
+      }
+      const effectivePatch = { ...patch };
+      if (patch.metadata) {
+        const mergedMetadata = { ...existingChannel.metadata, ...patch.metadata };
+        if (!Object.prototype.hasOwnProperty.call(patch.metadata, 'agent_chat')
+          && (Object.prototype.hasOwnProperty.call(patch.metadata, 'basePrompt') || Object.prototype.hasOwnProperty.call(patch.metadata, 'contextPrompt'))) {
+          delete mergedMetadata.agent_chat;
+        }
+        const normalized = validateFlightDeckPgChannelMetadata(mergedMetadata, 'metadata', true);
+        if (normalized.errors.length) return { kind: 'invalid' as const, errors: normalized.errors };
+        effectivePatch.metadata = normalized.metadata;
+      }
       const channel = await updateFlightDeckPgChannel({
         workspaceId: context.workspace.id,
         channelId,
-        patch,
+        patch: effectivePatch,
+        expectedRowVersion: expectedRowVersion === undefined ? undefined : currentVersion,
       }, sql);
-      if (!channel) return null;
+      if (!channel) return { kind: 'conflict' as const, currentVersion };
       const auditId = await writeFlightDeckPgAudit({
         workspaceId: context.workspace.id,
         actorId: context.actor.id,
@@ -5492,14 +5513,27 @@ flightDeckPgRouter.patch('/workspaces/:workspaceId/channels/:channelId', async (
         resourceId: channel.id,
         metadata: { fields: Object.keys(patch) },
       }, sql);
-      return { channel, auditId };
+      return { kind: 'updated' as const, channel, auditId };
     });
-    if (!payload) return jsonError(c, 404, 'channel_not_found', 'Flight Deck PG channel not found', identity);
+    if (outcome.kind === 'missing') return jsonError(c, 404, 'channel_not_found', 'Flight Deck PG channel not found', identity);
+    if (outcome.kind === 'invalid') return validationError(c, identity, outcome.errors);
+    if (outcome.kind === 'conflict') {
+      return c.json({
+        identity,
+        error: {
+          code: 'channel_version_conflict',
+          message: 'Channel changed since expected_row_version was read',
+          expected_row_version: expectedRowVersion,
+          current_row_version: outcome.currentVersion,
+        },
+      }, 409);
+    }
     return c.json({
       identity,
-      channel: serializeFlightDeckPgChannel(payload.channel),
+      channel: serializeFlightDeckPgChannel(outcome.channel),
+      concurrency: CHANNEL_CONCURRENCY_CAPABILITY,
       audit: {
-        event_id: payload.auditId,
+        event_id: outcome.auditId,
         operation: 'channel.update',
         actor_npub: auth.userNpub,
       },

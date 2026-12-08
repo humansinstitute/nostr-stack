@@ -4415,6 +4415,24 @@ async function ensureLegacyRuntimeSchema(sql: DbClient) {
     ON flightdeck_pg_channels(workspace_id, dm_pair_key)
     WHERE kind = 'dm' AND archived_at IS NULL AND dm_pair_key IS NOT NULL
   `);
+  // Channels carry a genuine monotonic row_version. A trigger (not call-site
+  // code) bumps it on every UPDATE so metadata/rename PATCH, archive, move,
+  // identity rotation and migration repairs can never leave a stale version.
+  // Plain inserts start at 1; clients may use it for conditional PATCH.
+  await sql.unsafe(`
+    ALTER TABLE flightdeck_pg_channels ADD COLUMN IF NOT EXISTS row_version BIGINT NOT NULL DEFAULT 1;
+
+    CREATE OR REPLACE FUNCTION flightdeck_pg_channels_bump_row_version() RETURNS trigger AS $fn$
+    BEGIN
+      NEW.row_version := OLD.row_version + 1;
+      RETURN NEW;
+    END;
+    $fn$ LANGUAGE plpgsql;
+
+    CREATE OR REPLACE TRIGGER flightdeck_pg_channels_row_version
+    BEFORE UPDATE ON flightdeck_pg_channels
+    FOR EACH ROW EXECUTE FUNCTION flightdeck_pg_channels_bump_row_version()
+  `);
   const [grandfatheredDms] = await sql<{ count: string }[]>`
     SELECT COUNT(*)::text AS count
     FROM flightdeck_pg_channels

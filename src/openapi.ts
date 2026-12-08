@@ -5562,7 +5562,7 @@ export function buildOpenApiDocument(origin: string) {
         patch: {
           tags: ['Flight Deck PG'],
           summary: 'Update channel metadata',
-          description: 'Updates mutable channel fields including metadata. Authorizes channel.manage on the channel. Metadata is merged with existing keys; metadata.agent_chat must contain enabled, context_prompt, and activation=mention_then_continue, and enabled is normalized to true under the universal Agent Direct Chat policy. A metadata update migrates legacy basePrompt/contextPrompt into the canonical agent_chat location.',
+          description: 'Updates mutable channel fields including metadata. Authorizes channel.manage on the channel. Metadata is merged with existing keys; metadata.agent_chat must contain enabled, context_prompt, and activation=mention_then_continue, and enabled is normalized to true under the universal Agent Direct Chat policy. A metadata update migrates legacy basePrompt/contextPrompt into the canonical agent_chat location. Channel row_version is a monotonic counter bumped by every channel write. PATCHes serialize on a row lock and the metadata merge happens under that lock; an optional expected_row_version makes the write conditional (stale value returns 409 channel_version_conflict with current_row_version). Servers that support this return `concurrency.conditional_patch = "expected_row_version"` on channel GET/PATCH; older servers omit it and ignore expected_row_version, so clients doing automatic repair must require that marker before writing.',
           parameters: [
             { name: 'workspaceId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
             { name: 'channelId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
@@ -5576,6 +5576,7 @@ export function buildOpenApiDocument(origin: string) {
                   properties: {
                     name: { type: 'string' },
                     description: { type: ['string', 'null'] },
+                    expected_row_version: { type: 'integer', minimum: 1, description: 'Apply only if the channel row_version still equals this value' },
                     metadata: {
                       type: 'object',
                       additionalProperties: true,
@@ -5592,6 +5593,7 @@ export function buildOpenApiDocument(origin: string) {
             '401': { description: 'Invalid NIP-98 auth', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
             '403': { description: 'Permission denied', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
             '404': { description: 'Channel not found', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
+            '409': { description: 'channel_version_conflict (expected_row_version is stale; error carries expected_row_version and current_row_version) or duplicate_channel', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
           },
         },
       },

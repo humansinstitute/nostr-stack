@@ -407,6 +407,8 @@ export type FlightDeckPgChannelRow = {
   created_at: Date;
   updated_at: Date;
   archived_at: Date | null;
+  /** Monotonic; bumped by a DB trigger on every UPDATE. BIGINT may arrive as a string. */
+  row_version?: number | string | null;
 };
 
 export type FlightDeckPgPermissionGrantRow = {
@@ -667,7 +669,7 @@ export function serializeFlightDeckPgChannel(channel: FlightDeckPgChannelRow) {
     kind: channel.kind,
     position: channel.position === null ? null : Number(channel.position),
     participant_npubs: channel.participant_npubs ?? null,
-    row_version: 1,
+    row_version: Number(channel.row_version ?? 1),
     created_at: channel.created_at,
     updated_at: channel.updated_at,
   };
@@ -3240,6 +3242,8 @@ export async function updateFlightDeckPgChannel(
       description?: string | null;
       metadata?: Record<string, unknown>;
     };
+    /** When set, the UPDATE only applies if row_version still equals this value. */
+    expectedRowVersion?: number;
   },
   sql: DbClient = getDb(),
 ): Promise<FlightDeckPgChannelRow | null> {
@@ -3258,7 +3262,22 @@ export async function updateFlightDeckPgChannel(
     WHERE workspace_id = ${input.workspaceId}
       AND id = ${input.channelId}
       AND archived_at IS NULL
+      AND (${input.expectedRowVersion === undefined} OR row_version = ${input.expectedRowVersion ?? 0})
     RETURNING *
+  `;
+  return channel ?? null;
+}
+
+/** Row-lock the live channel so a caller can read, merge and conditionally write atomically. */
+export async function lockFlightDeckPgChannelForUpdate(
+  workspaceId: string,
+  channelId: string,
+  sql: DbClient,
+): Promise<FlightDeckPgChannelRow | null> {
+  const [channel] = await sql<FlightDeckPgChannelRow[]>`
+    SELECT * FROM flightdeck_pg_channels
+    WHERE workspace_id = ${workspaceId} AND id = ${channelId} AND archived_at IS NULL
+    FOR UPDATE
   `;
   return channel ?? null;
 }
