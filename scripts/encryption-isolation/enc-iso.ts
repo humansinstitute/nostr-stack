@@ -264,9 +264,11 @@ const LABEL = (runId: string) => ['--label', `${RUN_LABEL}=${runId}`];
 
 async function dockerRunOwned(runId: string, name: string, args: string[]) {
   if (!isOwnedName(runId, name) || isLiveName(name)) throw new Error(`refusing to create non-owned container ${name}`);
+  const names = runNames(runId);
+  const memory = name === names.broker || name === names.forwarder ? '128m' : name === names.relay ? '256m' : '768m';
   const limits = [
-    ...(args.includes('--memory') ? [] : ['--memory', '768m', '--memory-swap', '768m']),
-    ...(args.includes('--cpus') ? [] : ['--cpus', name === runNames(runId).autopilot ? '2' : '1']),
+    ...(args.includes('--memory') ? [] : ['--memory', memory, '--memory-swap', memory]),
+    ...(args.includes('--cpus') ? [] : ['--cpus', name === names.autopilot ? '2' : '1']),
     ...(args.includes('--pids-limit') ? [] : ['--pids-limit', '256']),
   ];
   const id = await must(['docker', 'run', '-d', '--name', name, '--restart', 'no', ...LABEL(runId),
