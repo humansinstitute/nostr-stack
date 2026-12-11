@@ -80,8 +80,8 @@ async function readiness(run: RunFiles, milestone: Milestone) {
   const manifest = loadManifest(run);
   const runProblems = guardRun({ config: run.config, manifest, canonicalWebRoot: canonicalWebRoot(TOWER_ROOT) });
   const observed = await observeGated(manifest);
-  const egressProblem = milestone === 'milestone2' ? latestEgressProbeProblem(run.evidence, true, await autopilotStartedAt(run)) : null;
-  const gateProblems = milestoneGateProblems(milestone, manifest, observed, { modelRun: Boolean(run.config.model), egressProblem });
+  const egressProblem = milestone === 'milestone2' ? latestEgressProbeProblem(run.evidence, Boolean(run.config.model), await autopilotStartedAt(run)) : null;
+  const gateProblems = milestoneGateProblems(milestone, manifest, observed, { modelRun: Boolean(run.config.model), deterministic: e1ReasonerOf(run.config) === E1_DETERMINISTIC_REASONER, egressProblem });
   const apiGate = manifest?.components.api;
   if (apiGate) {
     const loaded = loadedSourceProblem(await towerProcessStartMs(run), await newestSourceMtime(apiGate.repo, apiGate.paths ?? []));
@@ -658,6 +658,11 @@ async function milestone2(runId: string, flags: Map<string, string>) {
   // H67: the recorded executor reasoning mode (absent = Pi + pinned model, unchanged).
   const reasoner = e1ReasonerOf(run.config);
   const deterministic = reasoner === E1_DETERMINISTIC_REASONER;
+  // In a model-free deterministic run there is no model service or forwarding
+  // route. The network probe checks that boundary independently of these counts.
+  const modelGateStatus = () => deterministic && !run.config.model
+    ? Promise.resolve({ connections: 0 })
+    : encIsoJson(['model-hold', runId, 'status']);
   let modelConnectionsAtStart: number | null = null;
   await spawnEncIso(['snapshot', runId, 'workflow2-pre']);
 
@@ -729,7 +734,7 @@ async function milestone2(runId: string, flags: Map<string, string>) {
         // H68 (design rev7): the gated AP source must enforce exactly the harness hold bound (the H52 per-file hashes bind image <-> source).
         const boundInSource = Bun.spawnSync(['git', '-C', run.config.sources.autopilot, 'grep', '-F', '-q', E1_DET_HOLD_BOUND_LITERAL, run.config.sources.autopilotRevision, '--', 'src/agent-chat/workspace-e1-deterministic-runner.ts']).exitCode === 0;
         if (!boundInSource) findings.push(`gated AP source lacks ${E1_DET_HOLD_BOUND_LITERAL} (deterministic hold bound must match the harness)`);
-        modelConnectionsAtStart = Number((await encIsoJson(['model-hold', runId, 'status'])).connections);
+        modelConnectionsAtStart = Number((await modelGateStatus()).connections);
         if (!Number.isInteger(modelConnectionsAtStart)) findings.push('model gate connection count unavailable (needed for the no-model counter-proof)');
         evidenceRows.executor = { executor_mode: `${E1_DETERMINISTIC_REASONER} (no model)`, notQualified: [...DETERMINISTIC_NOT_QUALIFIED], notApplicable: { ...DETERMINISTIC_NOT_APPLICABLE }, modelConnectionsAtStart };
         const agents = await apGet(ref(), '/api/agent-chat/agents');
@@ -818,7 +823,7 @@ async function milestone2(runId: string, flags: Map<string, string>) {
       await sendThreadReply(A, `Remember this code word: ${canaries.botFact}`);
       await expectRendered(A, canaries.botFact, A.npub);
       threadReady = true;
-      const gateBefore = deterministic ? Number((await encIsoJson(['model-hold', runId, 'status'])).connections) : null;
+      const gateBefore = deterministic ? Number((await modelGateStatus()).connections) : null;
       const asked = await askBot(A, 'M2.2');
       if (asked.expected.count < 2) throw new Error('thread T must hold the fact reply and the question');
       await release();
@@ -842,7 +847,7 @@ async function milestone2(runId: string, flags: Map<string, string>) {
       ];
       if (deterministic) {
         // H67 counter-proof: the model server stays present, but every AP->model connection passes the hold gate; none may occur in this turn.
-        const gateAfter = Number((await encIsoJson(['model-hold', runId, 'status'])).connections);
+        const gateAfter = Number((await modelGateStatus()).connections);
         if (!Number.isInteger(gateBefore) || gateAfter !== gateBefore) findings.push(`model gate connections ${gateBefore} -> ${gateAfter} during the deterministic turn (expected none)`);
         evidenceRows.m22model = { gateBefore, gateAfter };
       }
@@ -910,7 +915,7 @@ async function milestone2(runId: string, flags: Map<string, string>) {
       if (!rootThread) throw new Error('thread T is not resolved');
       const t0 = await towerClock(ref());
       const apBefore = await apSnapshot(ref(), workspaceId);
-      const gateBefore = await encIsoJson(['model-hold', runId, 'status']);
+      const gateBefore = await modelGateStatus();
       await A.context.setOffline(true);
       await sendThreadMention(A, bot, BOT_QUESTION);
       await rotateKey(A2);
@@ -935,7 +940,7 @@ async function milestone2(runId: string, flags: Map<string, string>) {
       const rowRecordId = row ? await row.getAttribute('data-record-id') : null;
       const rowAuthor = row ? await row.getAttribute('data-author-npub') : null;
       const apHeld = await apSnapshot(ref(), workspaceId);
-      const gateHeld = await encIsoJson(['model-hold', runId, 'status']);
+      const gateHeld = await modelGateStatus();
       const findings = [
         ...withheldContentProblems({ revisions, instructions: before, thread: rootThread, generationAfter, epochAfter }),
         ...withheldNoticeProblems({
@@ -973,7 +978,7 @@ async function milestone2(runId: string, flags: Map<string, string>) {
     // the release (tmpfs cleared). Design enc12-f4d rev7 (driver + c872 AP part + 7e8). The Pi F.4 body below is unchanged.
     const deterministicF4 = async () => {
       if (!threadReady) throw new Error('thread not prepared');
-      const gateBefore = Number((await encIsoJson(['model-hold', runId, 'status'])).connections);
+      const gateBefore = Number((await modelGateStatus()).connections);
       let margin: { expiresInMs: number; holdBoundMs: number; restartMarginMs: number } | null = null;
       const asked = await askBot(A, 'F.4', { beforeRelease: async (instruction) => {
         // MUST-FIX 2: the admitted instruction (signed I[23] expires_seconds) must outlive the hold bound + restart margin; checked BEFORE the hold.
@@ -995,7 +1000,7 @@ async function milestone2(runId: string, flags: Map<string, string>) {
         claim, markers: parseHoldMarkers(windowText(asked.logsBefore, logsAtHold)), instructionUuid: asked.instruction.instruction_uuid,
         hold: await apReasonerHold(ref(), 'status'),
         toolAuditsForE: windowAudits(asked.logsBefore, logsAtHold).tool.filter((a) => a.execution_id === claim?.execution_id).length,
-        botRevisions: (await botReplies(asked.t0)).length, gateBefore, gateNow: Number((await encIsoJson(['model-hold', runId, 'status'])).connections),
+        botRevisions: (await botReplies(asked.t0)).length, gateBefore, gateNow: Number((await modelGateStatus()).connections),
       });
       if (pre.length) throw new Error(`before the restart: ${pre.join('; ')}`);
       const startedBefore = (await apInspect(ref())).startedAt;
@@ -1011,7 +1016,7 @@ async function milestone2(runId: string, flags: Map<string, string>) {
         ...judgeResumeAfterRestart({
           held: claim!, done, markersAfter: parseHoldMarkers(windowText(logsAtHold, logsAfter)), holdAfter, toolAuditsAfter: windowAudits(logsAtHold, logsAfter).tool,
           expectedDigest: asked.expected.digest, botRevisions: (await botReplies(asked.t0)).length,
-          gateBefore, gateAfter: Number((await encIsoJson(['model-hold', runId, 'status'])).connections),
+          gateBefore, gateAfter: Number((await modelGateStatus()).connections),
         }),
         ...judgeEmissions(emissions),
       ];
@@ -1062,7 +1067,7 @@ async function milestone2(runId: string, flags: Map<string, string>) {
 
     await session.step('F.5', async () => {
       if (!threadReady) throw new Error('thread not prepared');
-      const gateBefore = await encIsoJson(['model-hold', runId, 'status']);
+      const gateBefore = await modelGateStatus();
       const asked = await askBot(A, 'F.5', { beforeRelease: async () => {
         await removeMember(A, bot);
         await backToWorkspace(A);
@@ -1072,7 +1077,7 @@ async function milestone2(runId: string, flags: Map<string, string>) {
       await waitUntil(async () => (await apSnapshot(ref(), workspaceId)).outcomes.some((o) => o.instruction_uuid === asked.instruction.instruction_uuid), 120_000, 'an outcome for the revoked instruction')
         .catch(() => { /* not listed for a removed bot is also acceptable; judged below */ });
       const after = await apSnapshot(ref(), workspaceId);
-      const gateAfter = await encIsoJson(['model-hold', runId, 'status']);
+      const gateAfter = await modelGateStatus();
       const findings: string[] = [];
       if (after.claims.some((c) => c.instruction_uuid === asked.instruction.instruction_uuid)) findings.push('the revoked instruction was claimed');
       if (Number(gateAfter.connections) !== Number(gateBefore.connections)) findings.push('a model connection was made after revocation');

@@ -274,7 +274,7 @@ export type RunConfig = {
    * deterministic runner (real capability, gateway, Tower read/decrypt, audit, broker; no model). Recorded only by
    * `replace-autopilot activate --reasoner` after a valid start.
    */
-  e1Reasoner?: 'deterministic-thread-fact-v1';
+  e1Reasoner?: 'deterministic-thread-fact-v1' | 'scripted-cli-v1';
   createdAt: string;
   names: ReturnType<typeof runNames>;
   ports: Record<PortRole, number>;
@@ -551,9 +551,15 @@ export function e1ExecutorEnv(config: Pick<RunConfig, 'topology' | 'model' | 'e1
     if (config.e1Reasoner !== undefined) throw new Error('an E1 reasoner requires the restricted E1 executor');
     return [];
   }
-  if (config.topology !== 'egress-v1' || !config.model) throw new Error('--e1-executor requires an egress-v1 run with --with-model');
+  if (config.topology !== 'egress-v1') throw new Error('--e1-executor requires an egress-v1 run');
+  const reasoner = e1ReasonerOf(config);
   // H67: the deterministic reasoner is mode-exclusive with the Pi tool policy (the AP refuses the combination).
-  if (e1ReasonerOf(config) === E1_DETERMINISTIC_REASONER) return ['-e', 'WINGMAN_E1_RESTRICTED_EXECUTOR_HOST=1', '-e', `${E1_REASONER_ENV}=${E1_DETERMINISTIC_REASONER}`];
+  if (reasoner === E1_DETERMINISTIC_REASONER) return ['-e', 'WINGMAN_E1_RESTRICTED_EXECUTOR_HOST=1', '-e', `${E1_REASONER_ENV}=${E1_DETERMINISTIC_REASONER}`];
+  if (reasoner === E1_SCRIPTED_CLI_REASONER) {
+    if (config.model) throw new Error('scripted CLI requires a model-free run');
+    return ['-e', 'WINGMAN_E1_RESTRICTED_EXECUTOR_HOST=1', '-e', 'WINGMAN_E1_EXECUTOR_TOOL_PROFILE=cli-v1'];
+  }
+  if (!config.model) throw new Error('the Pi E1 executor requires --with-model');
   // H64: the isolated executor requires a tool call on the first model request of each turn (temperature 0); see AP restricted-pi-runtime.
   return ['-e', 'WINGMAN_E1_RESTRICTED_EXECUTOR_HOST=1', '-e', `ENC_ISO_PI_TOOL_POLICY=${E1_PI_TOOL_POLICY}`];
 }
@@ -561,7 +567,8 @@ export function e1ExecutorEnv(config: Pick<RunConfig, 'topology' | 'model' | 'e1
 // ---------- H67: executor reasoning mode ----------
 export const E1_REASONER_ENV = 'ENC_ISO_E1_REASONER';
 export const E1_DETERMINISTIC_REASONER = 'deterministic-thread-fact-v1';
-export type E1ReasonerMode = 'pi' | typeof E1_DETERMINISTIC_REASONER;
+export const E1_SCRIPTED_CLI_REASONER = 'scripted-cli-v1';
+export type E1ReasonerMode = 'pi' | typeof E1_DETERMINISTIC_REASONER | typeof E1_SCRIPTED_CLI_REASONER;
 /** Honest labelling: what a deterministic-mode milestone-2 run does NOT qualify. */
 export const DETERMINISTIC_NOT_QUALIFIED = ['LLM tool choice and reasoning', 'Pi/ACP turn evidence', 'required-output (tool_choice required) gate', 'local inference / TEE', 'Codex'] as const;
 /**
@@ -591,18 +598,23 @@ export function holdMarginCheck(expiresSeconds: number, nowSeconds: number): { o
   return expiresInMs > need ? { ok: true, expiresInMs, reason: '' } : { ok: false, expiresInMs, reason: `instruction expires in ${expiresInMs} ms, need > ${need} ms (hold bound + restart margin)` };
 }
 
-/** The recorded mode; any value other than the one deterministic reasoner is refused. */
+/** Resolve the recorded mode, refusing unknown values. */
 export function e1ReasonerOf(config: Pick<RunConfig, 'e1Reasoner'>): E1ReasonerMode {
   const value = (config as { e1Reasoner?: unknown }).e1Reasoner;
   if (value === undefined) return 'pi';
-  if (value !== E1_DETERMINISTIC_REASONER) throw new Error(`unknown recorded E1 reasoner ${JSON.stringify(value)}`);
-  return E1_DETERMINISTIC_REASONER;
+  if (value !== E1_DETERMINISTIC_REASONER && value !== E1_SCRIPTED_CLI_REASONER) throw new Error(`unknown recorded E1 reasoner ${JSON.stringify(value)}`);
+  return value;
 }
 
 /** H67 M2.0: the running AP env must match the recorded mode exactly (deterministic: one exact reasoner entry and no Pi tool policy; Pi: no reasoner entry). */
 export function reasonerEnvProblem(env: readonly string[], mode: E1ReasonerMode): string | null {
   const reasoner = env.filter((entry) => entry.startsWith(`${E1_REASONER_ENV}=`));
   if (mode === 'pi') return reasoner.length ? `${E1_REASONER_ENV} is set but the run is in Pi mode` : null;
+  if (mode === E1_SCRIPTED_CLI_REASONER) {
+    return reasoner.length || !env.includes('WINGMAN_E1_EXECUTOR_TOOL_PROFILE=cli-v1') || env.some((entry) => entry.startsWith('ENC_ISO_PI_TOOL_POLICY='))
+      ? 'scripted CLI requires the exclusive cli-v1 tool profile'
+      : null;
+  }
   if (reasoner.length !== 1) return `${E1_REASONER_ENV} must be set exactly once (found ${reasoner.length})`;
   if (reasoner[0] !== `${E1_REASONER_ENV}=${E1_DETERMINISTIC_REASONER}`) return `${E1_REASONER_ENV} has an unexpected value`;
   if (env.some((entry) => entry.startsWith('ENC_ISO_PI_TOOL_POLICY='))) return 'ENC_ISO_PI_TOOL_POLICY is set in deterministic mode (mode-exclusive)';
@@ -610,7 +622,7 @@ export function reasonerEnvProblem(env: readonly string[], mode: E1ReasonerMode)
 }
 
 /**
- * H67 activation contract (inside `replace-autopilot activate`, root-quiesced): `--reasoner pi|deterministic-thread-fact-v1` sets the mode of the
+ * H67 activation contract (inside `replace-autopilot activate`, root-quiesced): `--reasoner` sets the mode of the
  * replacement container; absent keeps the recorded mode. `--recover` always restores the recorded image WITH the recorded mode (no --reasoner),
  * so a failed activation rolls back exactly; a successful switch is rolled back by activating the backed-up image with the previous mode.
  */
@@ -619,9 +631,9 @@ export function nextE1Reasoner(input: { recorded: RunConfig['e1Reasoner']; flag:
   if (input.flag === undefined) return input.recorded;
   if (input.recover) throw new Error('--recover restores the recorded image with the recorded reasoner; --reasoner is refused with --recover');
   if (input.flag === 'pi') return undefined;
-  if (input.flag !== E1_DETERMINISTIC_REASONER) throw new Error(`--reasoner must be pi or ${E1_DETERMINISTIC_REASONER}`);
+  if (input.flag !== E1_DETERMINISTIC_REASONER && input.flag !== E1_SCRIPTED_CLI_REASONER) throw new Error(`--reasoner must be pi, ${E1_DETERMINISTIC_REASONER} or ${E1_SCRIPTED_CLI_REASONER}`);
   if (!input.e1Executor) throw new Error('--reasoner deterministic requires a restricted E1 executor run');
-  return E1_DETERMINISTIC_REASONER;
+  return input.flag;
 }
 
 /** H64: the isolated executor tool policy every e1Executor AP must run with (see AP restricted-pi-launcher.ts). */
@@ -715,6 +727,9 @@ export function autopilotContainerArgs(input: {
   // Fixed endpoint facts for the runtime-owned Pi provider seam; the key is a read-only file, not env.
   const modelEnv = config.model ? ['-e', `ENC_ISO_MODEL_BASE_URL=http://127.0.0.1:${config.ports.model}/v1`, '-e', `ENC_ISO_MODEL_ID=${LOCAL_MODEL.id}`,
     '-e', 'ENC_ISO_MODEL_KEY_FILE=/run/secrets/enc-iso-model.key', '-v', `${input.modelKeyPath}:/run/secrets/enc-iso-model.key:ro`] : [];
+  if (e1ReasonerOf(config) === E1_SCRIPTED_CLI_REASONER) {
+    modelEnv.push('-e', `ENC_ISO_MODEL_BASE_URL=http://127.0.0.1:${config.ports.model}/v1`, '-e', 'ENC_ISO_MODEL_ID=probe');
+  }
   return [
     '--network', n.internalNetwork, ...hardened, '-v', `${n.autopilotData}:/app/data`,
     '-e', 'WINGMAN_ISOLATED_TEST_RUNTIME=1', '-e', `WAPP_TOWER_URL=${config.urls.tower}`,

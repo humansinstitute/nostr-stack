@@ -15,12 +15,18 @@ export type EgressAudit = { allowed: number; blocked: Record<string, number> };
 export type SocketOpen = { at: string; url: string; allowed: boolean };
 
 /** Loopback IPv4 with an explicit port is the only accepted allowlist form (no names, so no DNS/alias widening). */
-export function egressAllowlist(origins: readonly string[]): ReadonlySet<string> {
+export function egressAllowlist(origins: readonly string[], hostedOrigins: readonly string[] = []): ReadonlySet<string> {
   const set = new Set<string>();
   for (const value of origins) {
     const url = new URL(value);
     if (!['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol)) throw new Error(`egress allowlist: unsupported scheme in ${url.protocol}//${url.host}`);
     if (url.hostname !== '127.0.0.1' || !url.port || url.username || url.password) throw new Error(`egress allowlist: ${url.protocol}//${url.host} is not an explicit-port 127.0.0.1 origin`);
+    set.add(httpOrigin(url));
+  }
+  for (const value of hostedOrigins) {
+    const url = new URL(value);
+    if (url.protocol !== 'https:' || url.origin !== value || !/^[a-z0-9.-]+$/.test(url.hostname) ||
+        !url.hostname.endsWith('.runwingman.com')) throw new Error('Expected an exact hosted pilot HTTPS origin');
     set.add(httpOrigin(url));
   }
   return set;
@@ -29,7 +35,7 @@ export function egressAllowlist(origins: readonly string[]): ReadonlySet<string>
 /** ws:/wss: compare as http:/https: of the same host and port. */
 function httpOrigin(url: URL): string {
   const scheme = url.protocol === 'ws:' ? 'http:' : url.protocol === 'wss:' ? 'https:' : url.protocol;
-  return `${scheme}//${url.hostname}:${url.port}`;
+  return `${scheme}//${url.host}`;
 }
 
 /** The counted label for a blocked target: scheme and host:port only. */
@@ -56,7 +62,7 @@ export function isEgressAllowed(target: string, allow: ReadonlySet<string>): boo
   let url: URL;
   try { url = new URL(target); } catch { return false; }
   if (!['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol)) return false;
-  if (url.username || url.password || !url.port) return false;
+  if (url.username || url.password) return false;
   return allow.has(httpOrigin(url));
 }
 
@@ -64,8 +70,8 @@ export function isEgressAllowed(target: string, allow: ReadonlySet<string>): boo
  * Installs the boundary on a context. Must run before the first navigation of any page in the context
  * (openProfile/openClients call it straight after launch, while the only page is about:blank).
  */
-export async function installEgressBoundary(context: BrowserContext, origins: readonly string[], audit: EgressAudit = { allowed: 0, blocked: {} }, socketOpens?: SocketOpen[]): Promise<EgressAudit> {
-  const allow = egressAllowlist(origins);
+export async function installEgressBoundary(context: BrowserContext, origins: readonly string[], audit: EgressAudit = { allowed: 0, blocked: {} }, socketOpens?: SocketOpen[], hostedOrigins?: readonly string[]): Promise<EgressAudit> {
+  const allow = egressAllowlist(origins, hostedOrigins);
   const block = (target: string) => { const label = egressLabel(target); audit.blocked[label] = (audit.blocked[label] ?? 0) + 1; };
   await context.route(() => true, async (route) => {
     const target = route.request().url();
@@ -111,9 +117,12 @@ export async function startDenyProxy(audit: EgressAudit): Promise<DenyProxy> {
 }
 
 /** Launch options for a context behind the deny proxy: only the exact allowed origins bypass it. */
-export function egressLaunchOptions(origins: readonly string[], proxy: DenyProxy) {
+export function egressLaunchOptions(origins: readonly string[], proxy: DenyProxy, hostedOrigins?: readonly string[]) {
   // Chrome applies the LAST matching bypass rule: put <-loopback> (proxy every loopback target) first, then the exact
   // allowed host:port entries, so only those go direct. Supplying it ourselves stops Playwright appending it last.
-  const bypass = ['<-loopback>', ...[...egressAllowlist(origins)].map((origin) => new URL(origin).host)].join(',');
+  const bypass = ['<-loopback>', ...[...egressAllowlist(origins, hostedOrigins)].map((origin) => {
+    const url = new URL(origin);
+    return url.port ? url.host : `https://${url.hostname}:443`;
+  })].join(',');
   return { proxy: { server: proxy.url, bypass }, args: ['--force-webrtc-ip-handling-policy=disable_non_proxied_udp'] };
 }

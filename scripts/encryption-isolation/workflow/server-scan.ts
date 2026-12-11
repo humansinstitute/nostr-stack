@@ -155,6 +155,7 @@ export async function scanServerSide(options: ScanOptions): Promise<ScanReport> 
   for (const entry of logs) {
     const source = `logs:${entry.name}`;
     if (entry.m2Only && milestone === 1) { mark(source, false, 'not_applicable', 'bot not part of milestone 1'); continue; }
+    if (entry.name === n.model && !config.model) { mark(source, false, 'not_applicable', 'no model container configured'); continue; }
     const id = await containerId(entry.name);
     if (!id) { mark(source, true, 'failed', 'container not running or not owned'); continue; }
     const result = await exec(['docker', 'logs', id]);
@@ -163,7 +164,7 @@ export async function scanServerSide(options: ScanOptions): Promise<ScanReport> 
   }
 
   // ---- Model filesystem: no persistent writable path may hold prompts or caches ----
-  if (milestone === 1) mark('model:filesystem', false, 'not_applicable', 'bot not part of milestone 1');
+  if (milestone === 1 || !config.model) mark('model:filesystem', false, 'not_applicable', 'no model filesystem in this scan');
   else {
     const id = await containerId(n.model);
     const verdict = id ? await modelFilesystemReadOnly(id) : 'model container not running or not owned';

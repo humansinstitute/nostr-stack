@@ -141,7 +141,7 @@ export async function expectSignedInAs(profile: Profile, npub: string, timeout =
  * An overlay that reappears after its single close fails. Done when Accept invite passes Playwright's actionability
  * checks (visible, enabled, receives the click: not covered) via a trial click, which performs no action.
  */
-export async function revealInviteLanding(profile: Profile, timeout = 60_000) {
+export async function revealInviteLanding(profile: Profile, timeout = 60_000, workspaceId?: string) {
   const deadline = Date.now() + timeout;
   const left = () => Math.max(1, deadline - Date.now());
   const onboarding = profile.page.locator(`${UI.newUserOnboarding.selector}:visible`);
@@ -149,6 +149,10 @@ export async function revealInviteLanding(profile: Profile, timeout = 60_000) {
   const accept = $(profile, 'acceptInvite').first();
   const done = { onboarding: false, connect: false };
   for (;;) {
+    if (workspaceId && await $(profile, 'accessGate').filter({ visible: true }).count()) {
+      await passAccessGate(profile, 0, workspaceId);
+      continue;
+    }
     if (await onboarding.count()) {
       if (done.onboarding) throw new Error('new-user onboarding reopened over the invite landing after its Connect-existing escape');
       done.onboarding = true;
@@ -304,7 +308,8 @@ export async function confirmPendingAccess(holder: Profile, recipientNpub: strin
   const card = $(holder, 'accessCard').first();
   const shown = await card.getAttribute('data-workspace-id');
   if (shown !== workspaceId) throw new Error(`encryption card shows workspace ${shown ?? 'none'}, expected ${workspaceId}`);
-  const row = card.locator(`${UI.pendingItem.selector}[data-recipient-npub="${recipientNpub}"]`);
+  const row = card.locator(`${UI.pendingItem.selector}[data-recipient-npub="${recipientNpub}"]`)
+    .filter({ has: holder.page.locator(`${UI.confirmAccess.selector}:visible`) });
   const rows = await row.count();
   if (rows !== 1) throw new Error(`pending access: expected exactly one row for ${recipientNpub.slice(0, 16)}…, found ${rows}`);
   const before = await visibleAccessError(card);
@@ -599,6 +604,8 @@ export async function syncAndAwaitState(profile: Profile): Promise<string> {
 
 /** Members list (admins): Manage Workspace -> Groups & Members -> members sub-tab. */
 export async function openMembers(profile: Profile) {
+  await passAccessGate(profile);
+  await closeOpenThread(profile);
   if (!(await $(profile, 'membersTab').isVisible())) {
     if (!(await $(profile, 'groupsMembersTab').isVisible())) await openManageWorkspace(profile);
     await $(profile, 'groupsMembersTab').click();

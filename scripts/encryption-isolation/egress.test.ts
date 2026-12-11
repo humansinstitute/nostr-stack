@@ -95,6 +95,17 @@ function withConnectUserinfo(authority: string): string {
 }
 
 describe('egress allowlist (pure)', () => {
+  test('hosted pilot HTTPS is explicit and exact', () => {
+    const pilot = 'https://pilot.test.runwingman.com';
+    expect(() => egressAllowlist([pilot])).toThrow();
+    const allowed = egressAllowlist([], [pilot]);
+    expect(isEgressAllowed(`${pilot}/health`, allowed)).toBe(true);
+    expect(isEgressAllowed('https://other.test.runwingman.com/health', allowed)).toBe(false);
+    expect(isEgressAllowed('http://pilot.test.runwingman.com/health', allowed)).toBe(false);
+    expect(() => egressAllowlist([], [`${pilot}/health`])).toThrow();
+    expect(egressLaunchOptions([], { url: 'http://127.0.0.1:1', close: async () => {} }, [pilot]).proxy.bypass)
+      .toBe('<-loopback>,https://pilot.test.runwingman.com:443');
+  });
   test('credential fixtures really carry userinfo', () => {
     for (const u of [withCredentials('http://127.0.0.1:47920/'), withCredentials('http://127.0.0.1:1')]) expect([new URL(u).username, new URL(u).password]).toEqual(['user', 'pass']);
   });

@@ -48,11 +48,46 @@ bun scripts/encryption-isolation/enc-iso.ts down <run>        # stop run process
 ```
 
 - `up <run> --only data,tower,autopilot,web` starts individual parts. Pass `data` first; it runs preflight and the pre-snapshot.
+- The data phase applies the typed compatibility fixture to the new run-owned Postgres database before current migrations run. E1 uses the typed Flight Deck app. A normal empty NStack installation still starts in core mode.
+- Container logs rotate at two 10 MiB files. Owned containers have memory, swap, CPU and PID limits. The restricted executor has its own 16 MiB tmpfs and a 4 GiB memory limit.
+- Use `init <run> --deterministic-e1` to start the restricted deterministic executor without a local model, model weight or model network. Legacy model-backed runs still use `--with-model --e1-executor`.
 - `--autopilot <repo>` and `--web <repo>` on `init` select other checkouts. Revisions are recorded in `run.json`.
 - `egress-probe <run>` proves the enforced boundary, and `restart-autopilot <run>` restarts the Autopilot behind it (see below).
 - After a Tower code change, run `stop <run> --only tower` then `up <run> --only tower`. Migrations re-run against the run database. `--only webA,webB` restarts the web servers. Use `down` for the whole stack.
 - The first Autopilot image build takes several minutes. Later builds reuse the Docker cache.
 - `openClients(run)` from `web-contexts.ts` gives end-to-end tests two signed-in-capable pages.
+
+## Hosted pilot
+
+Register two independent Autopilot managed web apps. Each app runs a copy of
+`scripts/encryption-isolation/hosted-pilot.ts` from its own directory via a
+`start` package script. Keep each operational `pilot.json` alongside it in
+private, ignored handoff storage. The scripts use the assigned `PORT`.
+
+- The `backend` manifest specifies `upstream`, the isolated loopback NStack
+  URL, `origin`, its assigned HTTPS origin, `webOrigin`, the web app's
+  assigned HTTPS origin, and `signerPubkeys`, the approved pilot actors'
+  64-character hex public keys. The gateway preserves the exact public NIP-98
+  URL and limits traffic to the pilot API. It admits device transports after
+  NStack accepts root-signed registration. NStack verifies signatures, resource
+  permissions and revocation on every request. The pilot uses authorized
+  pulls and its ingress excludes query-token streams.
+- The `web` manifest specifies `dist`, the exact static E1-enabled build
+  directory. Build for the isolated app identity and the pilot HTTPS backend.
+  Keep exactly one hosted build once qualification finishes.
+
+Verify both HTTPS origins, CORS and signed access using generated identities
+before delivering a known-recipient invitation privately. Confirm the exact
+recipient proof from the holder UI before granting retained epochs. Preserve
+the synthetic holder's sealed browser custody until pending human grants are
+complete. Stop and unregister the two pilot apps before taking down the run.
+
+For CLI qualification, the owned Autopilot replacement accepts
+`--reasoner scripted-cli-v1` on a model-free restricted run. It uses the
+existing `cli-v1` profile and a loopback-only scripted OpenAI-compatible
+fixture at the run's allocated model port inside the Autopilot network
+namespace. Qualify the actual bound CLI against the real backend and use
+separate evidence for any provider-backed smoke.
 
 ## Isolation guarantees and how they are enforced
 

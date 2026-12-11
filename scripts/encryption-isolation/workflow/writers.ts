@@ -15,7 +15,7 @@ import { $, openManageWorkspace, waitUntil } from './ui';
 import type { Profile } from './browser';
 
 export type ReservedWriterGroup = 'People' | 'Agents';
-export type WriterPermission = 'channel.write' | 'task.update' | 'doc.write';
+export type WriterPermission = 'channel.write' | 'task.create' | 'task.update' | 'doc.write';
 
 const NPUB = /^npub1[02-9ac-hj-np-z]{58}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;

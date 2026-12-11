@@ -4,7 +4,7 @@
 // env files or the live Autopilot checkout data. Runtime state lives in the ignored
 // tmp/encryption-isolation/<run>/ directory.
 //
-//   bun scripts/encryption-isolation/enc-iso.ts init <run> [--autopilot <repo>] [--web <repo>] [--with-model [--e1-executor]] [--web-define VITE_X=1]
+//   bun scripts/encryption-isolation/enc-iso.ts init <run> [--autopilot <repo>] [--web <repo>] [--with-model [--e1-executor] | --deterministic-e1] [--web-define VITE_X=1]
 //   bun scripts/encryption-isolation/enc-iso.ts preflight <run>
 //   bun scripts/encryption-isolation/enc-iso.ts up <run> [--only data,tower,autopilot,web]
 //   bun scripts/encryption-isolation/enc-iso.ts status <run>
@@ -23,7 +23,7 @@ import {
   parseDockerPs, parseLabels, parseLsofPorts, relayEnv, runNames, seaweedEnv, storageInitEnv, towerEnv, validateRunId,
   egressPlan, formatForwardRule, LOCAL_MODEL, modelRunArgs, assessModelSmoke, classifyRequiredAdversarial, canonicalWebRoot, parseWebDefines, webEnvText, e1ExecutorEnv,
   MODEL_HOLD_PORT, modelHoldRunArgs, parseHoldLog,
-  autopilotContainerArgs, autopilotOverlayFiles, autopilotOverlayDockerfile, nextE1Reasoner, e1ReasonerOf, overlayFileAttrs, parseOverlayFileAttrs, OVERLAY_STAT_FORMAT, type OverlayFileAttrs, assertReplacementImage, replacementIpCheck,
+  autopilotContainerArgs, autopilotOverlayFiles, autopilotOverlayDockerfile, nextE1Reasoner, e1ReasonerOf, E1_DETERMINISTIC_REASONER, overlayFileAttrs, parseOverlayFileAttrs, OVERLAY_STAT_FORMAT, type OverlayFileAttrs, assertReplacementImage, replacementIpCheck,
   assertExpectedOverlayFiles, replaceAutopilotMode, autopilotBaseTag,
   type AutopilotImageFacts,
   type LiveSnapshot, type ProcessRecord, type RunConfig, type RunResources, type RunSecrets,
@@ -127,6 +127,7 @@ async function init(runId: string, args: Map<string, string>) {
   const p = paths(runId);
   if (existsSync(p.dir)) throw new Error(`${p.dir} already exists; choose a new run id`);
   if (args.has('e1-executor') && !args.has('with-model')) throw new Error('--e1-executor requires --with-model');
+  if (args.has('deterministic-e1') && args.has('with-model')) throw new Error('--deterministic-e1 does not use --with-model');
   const autopilot = resolve(args.get('autopilot') ?? DEFAULT_AUTOPILOT);
   const web = resolve(args.get('web') ?? DEFAULT_WEB);
   const listeners = parseLsofPorts((await run(['lsof', '-nP', '-iTCP', '-sTCP:LISTEN'])).out);
@@ -156,9 +157,10 @@ async function init(runId: string, args: Map<string, string>) {
     mkdirSync(join(p.privateDir, 'model'), { recursive: true, mode: 0o700 });
     writeFileSync(modelKeyPath(runId), `${nodeRandomBytes(32).toString('hex')}\n`, { mode: 0o644 });
   }
-  if (args.has('e1-executor')) {
+  if (args.has('e1-executor') || args.has('deterministic-e1')) {
     config.e1Executor = true;
-    e1ExecutorEnv(config); // validates egress-v1 + model before anything is recorded as usable
+    if (args.has('deterministic-e1')) config.e1Reasoner = E1_DETERMINISTIC_REASONER;
+    e1ExecutorEnv(config);
     saveConfig(runId, config);
   }
   writeEnvFiles(runId, config, secrets);
@@ -262,7 +264,13 @@ const LABEL = (runId: string) => ['--label', `${RUN_LABEL}=${runId}`];
 
 async function dockerRunOwned(runId: string, name: string, args: string[]) {
   if (!isOwnedName(runId, name) || isLiveName(name)) throw new Error(`refusing to create non-owned container ${name}`);
-  const id = await must(['docker', 'run', '-d', '--name', name, '--restart', 'no', ...LABEL(runId), ...args]);
+  const limits = [
+    ...(args.includes('--memory') ? [] : ['--memory', '768m', '--memory-swap', '768m']),
+    ...(args.includes('--cpus') ? [] : ['--cpus', name === runNames(runId).autopilot ? '2' : '1']),
+    ...(args.includes('--pids-limit') ? [] : ['--pids-limit', '256']),
+  ];
+  const id = await must(['docker', 'run', '-d', '--name', name, '--restart', 'no', ...LABEL(runId),
+    '--log-driver', 'json-file', '--log-opt', 'max-size=10m', '--log-opt', 'max-file=2', ...limits, ...args]);
   if (!/^[0-9a-f]{64}$/.test(id)) throw new Error(`unexpected container id for ${name}`);
   updateState(runId, (state) => { state.containers[name] = id; });
 }
@@ -283,6 +291,15 @@ async function upData(runId: string, config: RunConfig) {
     '--env-file', join(p.envDir, 'postgres.env'), POSTGRES_IMAGE,
   ]);
   await waitFor('postgres', async () => (await run(['docker', 'exec', n.postgres, 'pg_isready', '-U', n.database, '-d', n.database])).code === 0);
+  // E1 qualifies the typed compatibility application. The normal empty-install
+  // migration path now selects core and deliberately leaves that app disabled.
+  const bootstrap = Bun.spawn(['docker', 'exec', '-i', n.postgres, 'psql', '-X', '-q', '-1', '-v', 'ON_ERROR_STOP=1',
+    '-U', n.database, '-d', n.database], {
+    stdin: Bun.file(join(TOWER_ROOT, 'src/schema/001_init.sql')),
+    stdout: Bun.file(join(p.logs, 'compatibility-bootstrap.log')),
+    stderr: 'inherit',
+  });
+  if (await bootstrap.exited !== 0) throw new Error('typed compatibility fixture bootstrap failed');
   await dockerRunOwned(runId, n.s3, [
     '--network', n.network, '-p', `127.0.0.1:${config.ports.s3}:8333`, '--user', '1000:1000',
     '--read-only', '--tmpfs', '/tmp:size=64m,mode=1777', '-v', '/data',
@@ -1166,6 +1183,7 @@ async function replaceAutopilotActivate(runId: string, image: string, quiesced: 
   const targetReasoner = nextE1Reasoner({ recorded: config.e1Reasoner, flag: reasonerFlag, recover, e1Executor: Boolean(config.e1Executor) });
   const activationConfig: ReplaceConfig = { ...config };
   if (targetReasoner) activationConfig.e1Reasoner = targetReasoner; else delete activationConfig.e1Reasoner;
+  e1ExecutorEnv(activationConfig);
   const current = await autopilotImageFacts(runId, config, recorded);
   const target = mode === 'replace' ? await autopilotImageFacts(runId, config, image) : current;
   if (mode === 'replace') assertReplacementImage(current, target, target.revision);

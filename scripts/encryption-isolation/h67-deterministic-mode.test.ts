@@ -22,10 +22,13 @@ describe('H67 executor env per recorded mode', () => {
     expect(e1ExecutorEnv({ ...base, e1Reasoner: DET })).toEqual(['-e', 'WINGMAN_E1_RESTRICTED_EXECUTOR_HOST=1', '-e', `ENC_ISO_E1_REASONER=${DET}`]);
     expect(e1ExecutorEnv({ ...base, e1Reasoner: DET }).join(' ')).not.toContain('ENC_ISO_PI_TOOL_POLICY');
   });
-  test('refuses a reasoner without the restricted executor, an unknown value, or a non-model/non-egress run', () => {
+  test('refuses a reasoner without the restricted executor, an unknown value, or a Pi run without a model', () => {
     expect(err(() => e1ExecutorEnv({ ...base, e1Executor: false, e1Reasoner: DET }))).toMatch(/requires the restricted E1 executor/);
     expect(err(() => e1ExecutorEnv({ ...base, e1Reasoner: 'llm-v2' as any }))).toMatch(/unknown recorded E1 reasoner/);
-    expect(err(() => e1ExecutorEnv({ ...base, model: undefined, e1Reasoner: DET }))).toMatch(/--with-model/);
+    expect(err(() => e1ExecutorEnv({ ...base, model: undefined }))).toMatch(/--with-model/);
+    expect(e1ExecutorEnv({ ...base, model: undefined, e1Reasoner: DET })).toEqual(['-e', 'WINGMAN_E1_RESTRICTED_EXECUTOR_HOST=1', '-e', `ENC_ISO_E1_REASONER=${DET}`]);
+    expect(e1ExecutorEnv({ ...base, model: undefined, e1Reasoner: 'scripted-cli-v1' })).toContain('WINGMAN_E1_EXECUTOR_TOOL_PROFILE=cli-v1');
+    expect(err(() => e1ExecutorEnv({ ...base, e1Reasoner: 'scripted-cli-v1' }))).toMatch(/model-free/);
     expect(e1ReasonerOf({})).toBe('pi');
   });
   test('container args differ between modes by exactly the one env pair (same boundary, mounts, tmpfs, limits, model env kept present)', () => {
@@ -66,7 +69,7 @@ describe('H67 activation contract (nextE1Reasoner, inside replace-autopilot acti
   test('refuses --reasoner with --recover (exact rollback), unknown values, deterministic without the executor, and a bad recorded value', () => {
     expect(err(() => nextE1Reasoner({ recorded: undefined, flag: DET, recover: true, e1Executor: true }))).toMatch(/refused with --recover/);
     expect(err(() => nextE1Reasoner({ recorded: DET, flag: 'pi', recover: true, e1Executor: true }))).toMatch(/refused with --recover/);
-    expect(err(() => nextE1Reasoner({ recorded: undefined, flag: 'llm', recover: false, e1Executor: true }))).toMatch(/must be pi or/);
+    expect(err(() => nextE1Reasoner({ recorded: undefined, flag: 'llm', recover: false, e1Executor: true }))).toMatch(/must be pi,/);
     expect(err(() => nextE1Reasoner({ recorded: undefined, flag: DET, recover: false, e1Executor: false }))).toMatch(/restricted E1 executor/);
     expect(err(() => nextE1Reasoner({ recorded: 'x' as any, flag: undefined, recover: false, e1Executor: true }))).toMatch(/unknown recorded/);
   });
@@ -104,7 +107,7 @@ describe('H67 static wiring', () => {
     const pi = m20.slice(m20.indexOf("evidenceRows.executor = { executor_mode: 'pi + pinned local model' };"));
     expect(m20.indexOf('reasonerEnvProblem(inspect.env, reasoner)')).toBeLessThan(m20.indexOf('if (deterministic) {'));
     for (const forbidden of ['toolPolicyEnvProblem', 'latestModelSmokePassedAfter', 'apHasExecutable', 'ENC_ISO_MODEL_BASE_URL']) expect(det, forbidden).not.toContain(forbidden);
-    for (const required of ["'noexec', 'nosuid', 'nodev', 'mode=0700'", 'inspect.memory === inspect.memorySwap', "'model-hold', runId, 'status'", 'DETERMINISTIC_NOT_QUALIFIED']) expect(det, required).toContain(required);
+    for (const required of ["'noexec', 'nosuid', 'nodev', 'mode=0700'", 'inspect.memory === inspect.memorySwap', 'modelGateStatus()', 'DETERMINISTIC_NOT_QUALIFIED']) expect(det, required).toContain(required);
     for (const kept of ['toolPolicyEnvProblem(inspect.env)', "'ENC_ISO_MODEL_BASE_URL', 'ENC_ISO_MODEL_ID', 'ENC_ISO_MODEL_KEY_FILE'", '/deterministic/i.test(e)', 'latestModelSmokePassedAfter(run.evidence, inspect.startedAt)', 'apHasExecutable(']) expect(pi, kept).toContain(kept);
   });
   test('M2.2 judges unchanged; deterministic adds only the model-gate counter-proof', () => {
@@ -117,10 +120,10 @@ describe('H67 static wiring', () => {
       expect(strip(m22)).toBe(strip(baseM22));
     }
   });
-  test('F.6a/F.6b bodies are byte-identical to the base; F.4 runs in both modes (H68); exit code allows only the listed untested steps', () => {
+  test('F.6a/F.6b preserve the base checks; F.4 runs in both modes (H68); exit code allows only the listed untested steps', () => {
     const f6aEnd = (s: string) => (s.includes('// H68: deterministic F.4') ? '// H68: deterministic F.4' : s.includes("if (deterministic) session.notApplicable('F.4'") ? "if (deterministic) session.notApplicable('F.4'" : "await session.step('F.4'");
     if (baseRun) for (const [a, b] of [["await session.step('F.6b'", "await session.step('F.6a'"], ["await session.step('F.6a'", 'F6A_END']] as const) {
-      expect(slice(src, a, b === 'F6A_END' ? f6aEnd(src) : b)).toBe(slice(baseRun, a, b === 'F6A_END' ? f6aEnd(baseRun) : b));
+      expect(slice(src, a, b === 'F6A_END' ? f6aEnd(src) : b).replaceAll('modelGateStatus()', "encIsoJson(['model-hold', runId, 'status'])")).toBe(slice(baseRun, a, b === 'F6A_END' ? f6aEnd(baseRun) : b));
     }
     expect(src).toContain("if (deterministic) await session.step('F.4', deterministicF4);\n    else await session.step('F.4', async () => {");
     expect(src).toContain("const allowedUntested = (row: { id: string; status: string }) => deterministic && row.status === 'untested' && Object.hasOwn(DETERMINISTIC_NOT_APPLICABLE, row.id);");

@@ -166,9 +166,10 @@ export function guardRun({ config, manifest, canonicalWebRoot, realpath = realpa
   return problems;
 }
 
-export function milestoneGateProblems(milestone: Milestone, manifest: GateManifest | null, observed: Partial<Record<Component, Fingerprint>>, extra: { modelRun: boolean; egressProblem: string | null }): string[] {
+export function milestoneGateProblems(milestone: Milestone, manifest: GateManifest | null, observed: Partial<Record<Component, Fingerprint>>, extra: { modelRun: boolean; deterministic?: boolean; egressProblem: string | null }): string[] {
   const problems: string[] = [];
   for (const component of MILESTONE_GATES[milestone]) {
+    if (component === 'model' && extra.deterministic && !extra.modelRun) continue;
     const gate = manifest?.components[component];
     if (!gate) { problems.push(`${component}: no gate`); continue; }
     const fp = observed[component];
@@ -176,7 +177,7 @@ export function milestoneGateProblems(milestone: Milestone, manifest: GateManife
     for (const issue of compareFingerprint(gate, fp)) problems.push(`${component}: ${issue}`);
   }
   if (milestone === 'milestone2') {
-    if (!extra.modelRun) problems.push('model: run was not initialised with --with-model');
+    if (!extra.modelRun && !extra.deterministic) problems.push('model: run was not initialised with --with-model');
     if (extra.egressProblem) problems.push(`egress: ${extra.egressProblem}`);
   }
   return problems;

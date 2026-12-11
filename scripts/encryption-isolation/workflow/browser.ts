@@ -45,19 +45,22 @@ export async function openProfile(input: {
   name: string; origin: string; identity: Identity; profileDir: string; towerOrigin: string; headed?: boolean;
   /** Further exact run-owned origins the browser may reach (e.g. the isolated relay); everything else is denied. */
   extraAllowed?: readonly string[];
+  /** Exact pilot ingress explicitly verified by the runtime owner. */
+  hostedOrigins?: readonly string[];
 }): Promise<Profile> {
   mkdirSync(input.profileDir, { recursive: true });
   // Egress boundary before any navigation: deny proxy at launch, then the route layer while only about:blank exists.
   const egress: EgressAudit = { allowed: 0, blocked: {} };
-  const allowed = [input.origin, input.towerOrigin, ...(input.extraAllowed ?? [])];
+  const allowed = [input.origin, input.towerOrigin, ...(input.extraAllowed ?? [])]
+    .filter((origin) => !input.hostedOrigins?.includes(origin));
   const proxy = await startDenyProxy(egress);
   const context = await chromium.launchPersistentContext(input.profileDir, {
     channel: process.env.ENC_ISO_BROWSER_CHANNEL || 'chrome', headless: !input.headed, viewport: { width: 1280, height: 860 },
-    ...egressLaunchOptions(allowed, proxy),
+    ...egressLaunchOptions(allowed, proxy, input.hostedOrigins),
   }).catch(async (error) => { await proxy.close(); throw error; });
   context.on('close', () => void proxy.close());
   const socketOpens: SocketOpen[] = [];
-  await installEgressBoundary(context, allowed, egress, socketOpens);
+  await installEgressBoundary(context, allowed, egress, socketOpens, input.hostedOrigins);
   let current = input.identity;
   const profile: Profile = {
     name: input.name, origin: input.origin, npub: current.npub, context, page: null as unknown as Page, requests: [], responses: [], frames: [], socketOpens, stateBodies: [], signerCalls: [], egress,
