@@ -5382,3 +5382,12 @@ END
 $fn$ LANGUAGE plpgsql;
 DROP TRIGGER IF EXISTS guard_versioned_app_rows ON workspace_app_rows;
 CREATE TRIGGER guard_versioned_app_rows BEFORE INSERT OR UPDATE OR DELETE ON workspace_app_rows FOR EACH ROW EXECUTE FUNCTION guard_versioned_app_rows();
+CREATE TABLE IF NOT EXISTS account_private_records (
+  owner_npub text NOT NULL,
+  namespace text NOT NULL,
+  key text COLLATE "C" NOT NULL,
+  ciphertext text NOT NULL CHECK (length(ciphertext) BETWEEN 132 AND 87472),
+  revision bigint NOT NULL DEFAULT 1 CHECK (revision > 0),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (owner_npub, namespace, key)
+);

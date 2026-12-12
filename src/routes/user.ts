@@ -1,3 +1,4 @@
+import { privateRecordsRouter } from './private-records';
 import { Hono } from 'hono';
 import type { Context } from 'hono';
 import { jsonAgentChatError } from '../agent-chat-errors';
@@ -22,6 +23,7 @@ import { listWorkspacesForMember } from '../services/workspaces';
 import type { RegisterWorkspaceKeyInput, RotateWorkspaceKeyInput } from '../types';
 
 export const userRouter = new Hono();
+userRouter.route('/private', privateRecordsRouter);
 
 function workspaceKeyResponse(key: {
   user_npub: string;
