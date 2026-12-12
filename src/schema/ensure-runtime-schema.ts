@@ -4542,6 +4542,7 @@ async function ensureLegacyRuntimeSchema(sql: DbClient) {
   await sql.unsafe(workspaceExportV1Sql);
   await sql.unsafe(hostingLifecycleV1Sql);
   await sql.unsafe(hostingAgentHoldsV1Sql);
+  await sql.unsafe(readFileSync(new URL('./private-records.sql', import.meta.url), 'utf8'));
   await sql.unsafe(hostedIdentityBackupV1Sql);
   await sql.unsafe(hostingLightningReceiverV1Sql);
   await sql.unsafe(hostingRecoveryV1Sql);

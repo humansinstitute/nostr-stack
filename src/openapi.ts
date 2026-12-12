@@ -1,3 +1,4 @@
+import { privateRecordPaths } from './private-records-openapi';
 import { appDataPaths } from './app-data/openapi';
 import { appResourcesPaths } from './app-resources-openapi';
 import { appResourceStoragePaths } from './app-resource-storage-openapi';
@@ -4694,6 +4695,7 @@ export function buildOpenApiDocument(origin: string) {
       ...hostingAccountPaths,
       ...onboardingPaths,
       ...agentHoldsPaths,
+      ...privateRecordPaths,
       ...identityBackupPaths,
       '/{sha256}': {
         get: { security: [{}, { nip98: [] }, { blossom: [] }], tags: ['Storage'], summary: 'Retrieve verified Blossom blob (BUD-01)', description: 'Root SHA-256 path accepts optional extension. Public objects are anonymous; private objects require BUD-11 get or NIP-98 authorization with existing storage ACLs. Range and If-Range are supported. No listing, upload or delete Blossom endpoints.', parameters: [{ name: 'sha256', in: 'path', required: true, schema: { type: 'string', pattern: '^[0-9a-f]{64}(\\.[a-zA-Z0-9]+)?$' } }, { name: 'Range', in: 'header', schema: { type: 'string' } }], responses: { '200': { description: 'Exact verified blob bytes' }, '206': { description: 'Single byte range' }, '401': { description: 'Missing or invalid authorization; anonymous negatives do not reveal private existence' }, '404': { description: 'Unavailable to authenticated caller' }, '416': { description: 'Unsatisfiable or unsupported range' } } },

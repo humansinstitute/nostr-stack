@@ -4144,3 +4144,14 @@ export interface InstanceConnectionStatus {
   https: { state: 'configured' | 'unavailable'; message: string };
   remote_reachability: 'not_verified';
 }
+
+export interface PrivateRecordWrite {
+  expected_revision: string;
+  ciphertext: string;
+}
+export interface PrivateRecordItem {
+  key: string;
+  revision: string;
+  ciphertext: string;
+  updated_at: Date;
+}
