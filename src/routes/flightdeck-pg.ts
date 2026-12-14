@@ -11367,6 +11367,9 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/channels/:channelId/audio-note
   }
   const threadId = target?.threadId ?? requestedThread?.id ?? null;
 
+  if (!await isResolvedAuthCurrent(auth)) {
+    return jsonError(c, 403, 'permission_denied', 'Audio note authorization changed', identity);
+  }
   try {
     const payload = await getDb().begin(async (tx) => {
       const sql = asDbClient(tx);
@@ -11440,6 +11443,9 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/channels/:channelId/audio-note
     const sqlCode = (error as { code?: string }).code;
     if (sqlCode === '23505') {
       return jsonError(c, 409, 'audio_note_storage_object_conflict', 'Storage object is already attached to an active Flight Deck PG audio note', identity);
+    }
+    if (error instanceof Error && error.message === 'storage_integrity_unavailable') {
+      return jsonError(c, 503, 'storage_integrity_unavailable', 'Audio integrity could not be verified', identity);
     }
     const message = error instanceof Error ? error.message : 'Flight Deck PG audio note could not be created';
     return jsonError(c, 400, 'validation_error', message, identity);
@@ -11515,6 +11521,10 @@ flightDeckPgRouter.get('/workspaces/:workspaceId/audio-notes/:audioNoteId/media'
         storageObject: serializeFlightDeckPgStorageObjectMetadata(readable.storageObject),
       }),
     });
+  }
+
+  if (readable.storageObject.core_resource_bound || readable.storageObject.pg_transfer_channel_id) {
+    return transferResponse(() => streamChannelTransfer(readable.storageObject, context.workspace.id, audioNote.channel_id, c.req.raw.headers));
   }
 
   const content = await getStorageObjectContent(audioNote.storage_object_id);

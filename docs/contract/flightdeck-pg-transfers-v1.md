@@ -35,3 +35,21 @@ Multipart File object and version endpoints stream binary bytes, with a SHA-256
 ETag and version ID. Legacy File object responses retain their existing JSON format.
 Use the version endpoint for historical versions. Expect 206 for a valid range,
 416 for an invalid range and 304 for a matching If-None-Match.
+
+## Audio notes
+
+Upload with a lowercase audio MIME type such as `audio/mp4` without parameters.
+Once completed, the uploader posts to
+`/api/v4/flightdeck-pg/workspaces/{workspaceId}/channels/{channelId}/audio-notes`
+with `storage_object_id`, matching `mime_type` and exact `size_bytes`. Omit
+`media_encryption`. The server compares the declared type and verified length
+with the persisted note. It does not decode the audio. Publication requires
+`audio_note.write` or `channel.write`. Keep existing thread, recording metadata,
+transcript fields and duplicate recovery. A second publication returns 409.
+
+For a multipart note, GET the returned `audio_note.media.route` or B/{objectId}
+with NIP-98 and current `audio_note.read` or `channel.read` authority. Both
+stream binary data. A matching SHA-256 ETag in If-None-Match returns 304.
+If-Range with a stale ETag returns the full stream. Sign each seek request.
+Legacy notes, including legacy encrypted media, retain the base64 JSON response
+on the note media route. E1 workspaces do not support this multipart flow.

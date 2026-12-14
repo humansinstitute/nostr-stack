@@ -874,7 +874,7 @@ describe('Flight Deck PG API routes', () => {
     expect((await sql`SELECT id FROM flightdeck_pg_storage_links WHERE workspace_id=${workspaceId} AND deleted_at IS NULL`).length).toBe(2);
   });
 
-  test('verified channel transfers require publication and current ACL for chat, Files and versions', async () => {
+  test('verified channel transfers require publication and current ACL for chat, Files, versions and audio notes', async () => {
     const { workspaceId, ownerId } = await seedWorkspace('npub1transferapi');
     const [scope] = await sql`INSERT INTO flightdeck_pg_scopes(workspace_id,name,kind) VALUES(${workspaceId},'Lineage','project') RETURNING id`;
     const makeChannel = async (name: string) => {
@@ -928,9 +928,9 @@ describe('Flight Deck PG API routes', () => {
     const adapter = channelAdapter({ workspaceId, channelId, actorNpub: OWNER_NPUB, appNpub: APP_NPUB }, async () => true);
     const bytes = Buffer.from('0123456789');
     const digest = sha256Hex(bytes);
-    const verified = async () => {
+    const verified = async (contentType = 'video/mp4') => {
       const id = randomUUID();
-      await adapter.publish(sql, { id, name: 'clip.mp4', path: 'test/' + id, contentType: 'video/mp4',
+      await adapter.publish(sql, { id, name: 'clip.mp4', path: 'test/' + id, contentType,
         size: bytes.length, sha256: digest, etag: digest });
       await writeAuthorizedStorageBytes((await getStorageObject(id))!, bytes);
       return id;
@@ -956,6 +956,58 @@ describe('Flight Deck PG API routes', () => {
       expect((await read(path, 'bytes=10-')).res.status).toBe(416);
       expect((await read(path, 'bytes=-3', groupMemberSecret)).res.status).toBe(404);
     }
+    const audioId = await verified('audio/mp4');
+    const note = { storage_object_id: audioId, mime_type: 'audio/mp4', size_bytes: bytes.length,
+      transcript_status: 'pending', metadata: { recording_id: randomUUID() } };
+    const publish = (changes = {}, target = channel) =>
+      requestJson(target + '/audio-notes', 'POST', ownerSecret, { ...note, ...changes });
+    for (const changes of [{ size_bytes: 9 }, { mime_type: 'audio/aac' }, { media_encryption: { algorithm: 'test' } },
+      { storage_object_id: await verified(), mime_type: 'video/mp4' }]) {
+      expect((await publish(changes)).res.status).toBe(400);
+    }
+    expect((await publish({}, root + '/channels/' + otherChannelId)).res.status).toBe(400);
+    await sql`UPDATE v4_storage_objects SET created_by_npub=${MEMBER_NPUB} WHERE id=${audioId}`;
+    expect((await publish()).res.status).toBe(400);
+    await sql`UPDATE v4_storage_objects SET created_by_npub=${OWNER_NPUB} WHERE id=${audioId}`;
+    expect((await read(objects + '/' + audioId)).res.status).toBe(404);
+    const legacy = await createCompletedDocStorageObject({ workspaceId, fileName: 'legacy.m4a',
+      content: bytes.toString(), contentType: 'application/octet-stream' });
+    const encrypted = await publish({ storage_object_id: legacy.id, media_encryption: { algorithm: 'xchacha20poly1305' } });
+    expect(encrypted.res.status).toBe(201);
+    const legacyRead = await requestJson(encrypted.json.audio_note.media.route, 'GET', ownerSecret);
+    expect(legacyRead.json.media.base64_data).toBe(bytes.toString('base64'));
+    const damaged = await verified('audio/mp4');
+    await writeAuthorizedStorageBytes((await getStorageObject(damaged))!, Buffer.from('1123456789'));
+    expect((await publish({ storage_object_id: damaged })).res.status).toBe(503);
+    expect(await sql`SELECT id FROM flightdeck_pg_audio_notes WHERE storage_object_id=${damaged}`).toHaveLength(0);
+    await sql`UPDATE flightdeck_pg_permission_grants SET permission='audio_note.read'
+      WHERE resource_channel_id=${channelId} AND permission='channel.write'`;
+    expect((await publish()).res.status).toBe(403);
+    await sql`UPDATE flightdeck_pg_permission_grants SET permission='channel.write'
+      WHERE resource_channel_id=${channelId} AND permission='audio_note.read'`;
+    const published = await publish();
+    expect(published.res.status).toBe(201);
+    expect(published.json.audio_note.transcript_status).toBe('pending');
+    expect(published.json.audio_note.metadata).toEqual(note.metadata);
+    expect((await publish()).res.status).toBe(409);
+    const media = published.json.audio_note.media.route;
+    for (const path of [media, objects + '/' + audioId, '/api/v4/storage/' + audioId + '/content']) {
+      const partial = await read(path);
+      expect(partial.res.status).toBe(206);
+      expect(partial.res.headers.get('content-range')).toBe('bytes 2-4/10');
+      expect(partial.res.headers.get('content-type')).toBe('audio/mp4');
+      expect(Buffer.from(partial.bytes).toString()).toBe('234');
+      expect((await read(path, 'bytes=10-')).res.status).toBe(416);
+      expect((await requestRaw(path, 'GET', ownerSecret, { 'If-None-Match': '"' + digest + '"' })).res.status).toBe(304);
+      expect((await requestRaw(path, 'GET', ownerSecret, { Range: 'bytes=-3', 'If-Range': '"old"' })).res.status).toBe(200);
+    }
+    await sql`UPDATE flightdeck_pg_audio_notes SET deleted_at=now() WHERE storage_object_id=${audioId}`;
+    expect((await read(objects + '/' + audioId)).res.status).toBe(404);
+    expect((await read(media)).res.status).toBe(404);
+    await sql`UPDATE flightdeck_pg_audio_notes SET deleted_at=NULL WHERE storage_object_id=${audioId}`;
+    await writeAuthorizedStorageBytes((await getStorageObject(audioId))!, Buffer.from('1123456789'));
+    expect((await read(media)).res.status).toBe(503);
+    await writeAuthorizedStorageBytes((await getStorageObject(audioId))!, bytes);
     const created = await requestJson(channel + '/files', 'POST', ownerSecret, { storage_object_id: await verified() });
     expect(created.res.status).toBe(201);
     const file = root + '/files/' + created.json.file.id;
@@ -974,6 +1026,8 @@ describe('Flight Deck PG API routes', () => {
       expect((await requestRaw(path, 'GET', ownerSecret, { 'If-None-Match': `"${digest}"` })).res.status).toBe(304);
     }
     await sql`DELETE FROM flightdeck_pg_permission_grants WHERE workspace_id=${workspaceId} AND resource_channel_id=${channelId}`;
+    expect((await read(media)).res.status).toBe(403);
+    expect((await read(objects + '/' + audioId)).res.status).toBe(404);
     expect((await read(objects + '/' + id)).res.status).toBe(404);
   });
 

@@ -178,7 +178,7 @@ export async function createFlightDeckPgStorageLink(
 
   if (storageObject.core_resource_bound || storageObject.pg_transfer_channel_id) {
     const [actor] = await sql`SELECT npub FROM flightdeck_pg_actors WHERE id=${input.createdByActorId ?? null}`;
-    if (!actor || !['file', 'message'].includes(input.entityType) ||
+    if (!actor || !['file', 'message', 'audio_note'].includes(input.entityType) ||
         !matchesChannelTransfer(storageObject, input.workspaceId, channel.id, actor.npub) ||
         await isE1EncryptedWorkspace(input.workspaceId, sql)) {
       throw new Error('storage object is not attachable in this channel');
@@ -188,6 +188,10 @@ export async function createFlightDeckPgStorageLink(
       actorNpub: actor.npub, entityType: input.entityType,
     }, sql);
     if (!access.allowed) throw new Error('storage attachment permission denied');
+    if (input.entityType === 'audio_note' && !await matchesAudioTransfer(sql, storageObject,
+        input.workspaceId, channel.id, input.entityId, input.createdByActorId)) {
+      throw new Error('Audio note must match the verified audio object and uploader');
+    }
     if (!await transferIntegrityMatches(storageObject)) throw new Error('storage_integrity_unavailable');
   }
 
@@ -230,6 +234,23 @@ async function transferIntegrityMatches(row: V4StorageObject) {
   const opaque = (etag: string) => etag.replace(/^"(.+)"$/, '$1');
   return !!stat?.etag && stat.size === Number(row.size_bytes) &&
     opaque(stat.etag) === opaque(row.sha256_verified_etag ?? '');
+}
+
+// Check the persisted note, never client link metadata. Recheck it on every media path.
+async function matchesAudioTransfer(sql: DbClient, row: V4StorageObject, workspaceId: string,
+  channelId: string, noteId?: string | null, actorId?: string | null) {
+  if (!noteId || !actorId || !/^audio\/[a-z0-9.+-]+$/.test(row.content_type) ||
+      Number(row.size_bytes) < 1) return false;
+  const [note] = await sql`SELECT a.npub FROM flightdeck_pg_audio_notes n
+    JOIN flightdeck_pg_actors a ON a.id=n.created_by_actor_id
+    JOIN flightdeck_pg_channels c ON c.id=n.channel_id AND c.workspace_id=n.workspace_id
+      AND c.scope_id=n.scope_id AND c.archived_at IS NULL
+    WHERE n.id=${noteId} AND n.workspace_id=${workspaceId} AND n.channel_id=${channelId}
+      AND n.storage_object_id=${row.id} AND n.deleted_at IS NULL
+      AND n.created_by_actor_id=${actorId}
+      AND n.mime_type=${row.content_type} AND n.size_bytes=${row.size_bytes}
+      AND n.media_encryption='{}'::jsonb`;
+  return !!note && matchesChannelTransfer(row, workspaceId, channelId, note.npub);
 }
 
 function matchesChannelTransfer(row: V4StorageObject, workspaceId: string, channelId: string, actor: string) {
@@ -391,6 +412,11 @@ export async function resolveReadableFlightDeckPgStorageObject(
     return { ok: false, reason: 'storage-object-workspace-mismatch', link };
   }
 
+  if (link.entity_type === 'audio_note' && (storageObject.core_resource_bound || storageObject.pg_transfer_channel_id) &&
+      (!await matchesAudioTransfer(sql, storageObject, workspace.id, link.channel_id, link.entity_id, link.created_by_actor_id) ||
+       await isE1EncryptedWorkspace(workspace.id, sql))) {
+    return { ok: false, reason: 'storage-object-workspace-mismatch', link };
+  }
   return { ok: true, access, link, storageObject };
 }
 

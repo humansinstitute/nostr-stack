@@ -65,7 +65,7 @@ export async function readChannelTransfer(channel: Channel, storageObjectId: str
     JOIN flightdeck_pg_channels c ON c.workspace_id=l.workspace_id AND c.id=l.channel_id AND c.archived_at IS NULL
     WHERE l.workspace_id=${channel.workspaceId} AND l.channel_id=${channel.channelId}
       AND l.storage_object_id=${storageObjectId} AND l.deleted_at IS NULL AND (
-        (l.entity_type='message' AND EXISTS (SELECT 1 FROM flightdeck_pg_messages m
+        l.entity_type='audio_note' OR (l.entity_type='message' AND EXISTS (SELECT 1 FROM flightdeck_pg_messages m
           WHERE m.workspace_id=l.workspace_id AND m.channel_id=l.channel_id AND m.id=l.entity_id AND m.deleted_at IS NULL))
         OR (l.entity_type='file' AND EXISTS (SELECT 1 FROM flightdeck_pg_files f
           WHERE f.workspace_id=l.workspace_id AND f.channel_id=l.channel_id AND f.id=l.entity_id AND f.deleted_at IS NULL))
@@ -73,6 +73,6 @@ export async function readChannelTransfer(channel: Channel, storageObjectId: str
   if (!link) return fail('unavailable', 404);
   const result = await resolveReadableFlightDeckPgStorageObject({ ...channel, storageObjectId });
   if (!result.ok || result.link.id !== link.id || result.link.channel_id !== channel.channelId ||
-      !['message', 'file'].includes(result.link.entity_type)) return fail('unavailable', 404);
+      !['message', 'file', 'audio_note'].includes(result.link.entity_type)) return fail('unavailable', 404);
   return streamChannelTransfer(result.storageObject, channel.workspaceId, channel.channelId, request);
 }
