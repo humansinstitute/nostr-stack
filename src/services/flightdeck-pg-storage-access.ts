@@ -1,3 +1,4 @@
+import { isE1EncryptedWorkspace } from './workspace-e1-presence';
 import { getDb } from '../db';
 import type {
   FlightDeckPgPermission,
@@ -7,7 +8,7 @@ import type {
 } from '../types';
 import { authorizeFlightDeckPgOperation, type FlightDeckPgAuthorizationDecision, resolveFlightDeckPgWorkspace } from './flightdeck-pg-authorization';
 import { resolveFlightDeckPgChannel } from './flightdeck-pg-api';
-import { canAccessStorageObject, getStorageObject } from './storage';
+import { canAccessStorageObject, getStorageObject, statStorageBytes } from './storage';
 
 type DbClient = ReturnType<typeof getDb>;
 type DbJsonValue = Parameters<DbClient['json']>[0];
@@ -175,6 +176,21 @@ export async function createFlightDeckPgStorageLink(
     throw new Error('storage object does not belong to this Flight Deck PG workspace owner');
   }
 
+  if (storageObject.core_resource_bound || storageObject.pg_transfer_channel_id) {
+    const [actor] = await sql`SELECT npub FROM flightdeck_pg_actors WHERE id=${input.createdByActorId ?? null}`;
+    if (!actor || !['file', 'message'].includes(input.entityType) ||
+        !matchesChannelTransfer(storageObject, input.workspaceId, channel.id, actor.npub) ||
+        await isE1EncryptedWorkspace(input.workspaceId, sql)) {
+      throw new Error('storage object is not attachable in this channel');
+    }
+    const access = await authorizeFlightDeckPgStorageAttach({
+      workspaceId: input.workspaceId, channelId: channel.id, appNpub: workspace.app_npub,
+      actorNpub: actor.npub, entityType: input.entityType,
+    }, sql);
+    if (!access.allowed) throw new Error('storage attachment permission denied');
+    if (!await transferIntegrityMatches(storageObject)) throw new Error('storage_integrity_unavailable');
+  }
+
   const [link] = await sql<FlightDeckPgStorageLink[]>`
     INSERT INTO flightdeck_pg_storage_links (
       workspace_id,
@@ -208,10 +224,25 @@ export type FlightDeckPgMessageAttachmentSyncResult = {
   tombstoned: number;
 };
 
+// Bun's S3 stat may omit the quotes returned by the multipart SDK.
+async function transferIntegrityMatches(row: V4StorageObject) {
+  const stat = await statStorageBytes(row);
+  const opaque = (etag: string) => etag.replace(/^"(.+)"$/, '$1');
+  return !!stat?.etag && stat.size === Number(row.size_bytes) &&
+    opaque(stat.etag) === opaque(row.sha256_verified_etag ?? '');
+}
+
+function matchesChannelTransfer(row: V4StorageObject, workspaceId: string, channelId: string, actor: string) {
+  return !!(row.core_resource_bound && row.pg_transfer_channel_id === channelId.toLowerCase() &&
+    row.pg_workspace_id === workspaceId && row.created_by_npub === actor && !row.is_public &&
+    row.completed_at && row.sha256_hex && row.sha256_verified_etag);
+}
+
 export async function validateFlightDeckPgMessageAttachmentObjects(
   input: {
     actorNpub: string;
     workspaceId: string;
+    channelId?: string;
     storageObjectIds: string[];
     messageId?: string;
   },
@@ -223,7 +254,11 @@ export async function validateFlightDeckPgMessageAttachmentObjects(
   }
 
   for (const storageObjectId of input.storageObjectIds) {
-    const storageObject = await canAccessStorageObject(storageObjectId, input.actorNpub);
+    const row = await getStorageObject(storageObjectId);
+    const storageObject = row?.core_resource_bound
+      ? input.channelId && matchesChannelTransfer(row, input.workspaceId, input.channelId, input.actorNpub)
+        && !await isE1EncryptedWorkspace(input.workspaceId, sql) ? row : null
+      : await canAccessStorageObject(storageObjectId, input.actorNpub);
     if (!storageObject) return { ok: false, storageObjectId, reason: 'not-found-or-not-attachable' };
     if (storageObject.owner_npub !== workspace.workspace_owner_npub) {
       return { ok: false, storageObjectId, reason: 'workspace-mismatch' };

@@ -2377,7 +2377,8 @@ export interface NstackServiceDiscoveryV1 {
 }
 
 export interface V4StorageObject {
-  /** Generic app-record binding; readable only through its current resource ACL. */
+  pg_transfer_channel_id?: string | null;
+  /** Resource-bound objects bypass legacy access and require their current resource ACL. */
   core_resource_bound?: boolean;
   registered_app_npub?: string | null;
   pg_workspace_id?: string | null;

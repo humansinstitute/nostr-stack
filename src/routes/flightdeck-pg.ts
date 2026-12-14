@@ -486,6 +486,9 @@ import type {
 /** Advertised on channel GET/PATCH so clients can refuse unconditional fallbacks against older servers. */
 const CHANNEL_CONCURRENCY_CAPABILITY = { conditional_patch: 'expected_row_version' } as const;
 
+import { multipart, multipartCapability } from '../app-data/multipart';
+import { channelAdapter, readChannelTransfer, streamChannelTransfer } from '../services/flightdeck-pg-transfers';
+
 export const flightDeckPgRouter = new Hono();
 registerOrgDataRoutes(flightDeckPgRouter);
 registerFeedReaderRoutes(flightDeckPgRouter);
@@ -6877,6 +6880,7 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/channels/:channelId/messages',
   if (!channel) return jsonError(c, 404, 'channel_not_found', 'Flight Deck PG channel not found', identity);
 
   const attachmentValidation = await validateFlightDeckPgMessageAttachmentObjects({
+    channelId: channel.id,
     actorNpub: auth.userNpub,
     workspaceId: context.workspace.id,
     storageObjectIds: parsedAttachments.storageObjectIds,
@@ -7075,6 +7079,7 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/channels/:channelId/messages',
       return { replayed: false as const, message, thread, auditId: messageAuditId, threadAuditId, outbox: messageOutbox, threadOutbox, threadOperation, viewStateOutbox, attachmentLinks };
     });
   } catch (error) {
+    if (error instanceof Error && error.message === 'storage_integrity_unavailable') return c.json({ code: error.message }, 503);
     const messageText = error instanceof Error ? error.message : 'Failed to create message';
     if (messageText.includes('already attached')) {
       return jsonError(c, 409, 'message_attachment_conflict', messageText, identity);
@@ -7397,6 +7402,7 @@ flightDeckPgRouter.patch('/workspaces/:workspaceId/messages/:messageId', async (
   })) return c.json({ identity, ...ORIGIN_INVALID }, 403);
 
   const attachmentValidation = await validateFlightDeckPgMessageAttachmentObjects({
+    channelId: message.channel_id,
     actorNpub: auth.userNpub,
     workspaceId: context.workspace.id,
     storageObjectIds: parsedAttachments.storageObjectIds,
@@ -7515,7 +7521,11 @@ flightDeckPgRouter.patch('/workspaces/:workspaceId/messages/:messageId', async (
       },
     }, sql);
     return { message: updated, auditId, outbox, attachmentLinks };
+  }).catch(error => {
+    if (error instanceof Error && error.message === 'storage_integrity_unavailable') return c.json({ code: error.message }, 503);
+    throw error;
   });
+  if (payload instanceof Response) return payload;
   if (!payload) return jsonError(c, 409, 'stale_row_version', 'Message row_version is stale', identity);
   await evaluateFlightDeckPgNotificationOutboxEvent(payload.outbox.id).catch(() => undefined);
 
@@ -7558,6 +7568,7 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/messages/:messageId/attachment
   }
 
   const attachmentValidation = await validateFlightDeckPgMessageAttachmentObjects({
+    channelId: message.channel_id,
     actorNpub: auth.userNpub,
     workspaceId: context.workspace.id,
     storageObjectIds: parsedAttachments.storageObjectIds,
@@ -7613,6 +7624,7 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/messages/:messageId/attachment
       audit: { event_id: payload.auditId, operation: 'message.attachments.repair', actor_npub: auth.userNpub },
     });
   } catch (error) {
+    if (error instanceof Error && error.message === 'storage_integrity_unavailable') return c.json({ code: error.message }, 503);
     const messageText = error instanceof Error ? error.message : 'Failed to repair message attachments';
     if (messageText.includes('already attached')) {
       return jsonError(c, 409, 'message_attachment_conflict', messageText, identity);
@@ -10084,6 +10096,7 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/channels/:channelId/files', as
     if (sqlCode === '23505') {
       return jsonError(c, 409, 'file_storage_object_conflict', 'Storage object is already attached to an active Flight Deck PG file', identity);
     }
+    if (error instanceof Error && error.message === 'storage_integrity_unavailable') return c.json({ code: error.message }, 503);
     const message = error instanceof Error ? error.message : 'Flight Deck PG file could not be created';
     return jsonError(c, 400, 'validation_error', message, identity);
   }
@@ -10566,6 +10579,7 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/files/:fileId/versions', async
       outbox: payload.outbox,
     }, 201);
   } catch (error) {
+    if (error instanceof Error && error.message === 'storage_integrity_unavailable') return c.json({ code: error.message }, 503);
     if (error instanceof Error && error.message === 'managed_content_fenced') return jsonError(c,409,'managed_content_fenced','This content is managed by a registered application',identity);
     const sqlCode = (error as { code?: string }).code;
     if (sqlCode === '23505') {
@@ -11128,6 +11142,9 @@ flightDeckPgRouter.get('/workspaces/:workspaceId/files/:fileId/versions/:version
   // Through a receipt only the receipted version's (immutable) bytes are served.
   const receiptRefusal = await receiptReadGuard(c, identity, 'file', file.id, { versionId: resolved.version.id });
   if (receiptRefusal) return receiptRefusal;
+  if (resolved.object.pg_transfer_channel_id) {
+    return transferResponse(() => streamChannelTransfer(resolved.object, context.workspace.id, file.channel_id, c.req.raw.headers, resolved.version.id));
+  }
   const content = await getStorageObjectContent(resolved.object.id);
   const digest = String(resolved.object.sha256_hex || '').toLowerCase();
   if (!content || !htmlArtifactDigestMatches(content.bytes, digest)) {
@@ -11185,6 +11202,9 @@ flightDeckPgRouter.get('/workspaces/:workspaceId/files/:fileId/object', async (c
     });
   }
 
+  if (readable.storageObject.pg_transfer_channel_id) {
+    return transferResponse(() => streamChannelTransfer(readable.storageObject, context.workspace.id, file.channel_id, c.req.raw.headers, file.current_version_id ?? undefined));
+  }
   const content = await getStorageObjectContent(file.storage_object_id);
   if (!content) return jsonError(c, 404, 'file_object_content_missing', 'Flight Deck PG file content is missing', identity);
 
@@ -15632,3 +15652,46 @@ flightDeckPgRouter.on(['GET', 'PUT', 'DELETE'], '/workspaces/:workspaceId/messag
     throw error;
   }
 });
+
+async function transferResponse(run: () => Promise<Response>) {
+  try {
+    return await run();
+  } catch (error) {
+    if (error instanceof AppDbError) return Response.json({ code: error.code }, { status: error.status });
+    return Response.json({ code: 'transfer_unavailable' }, { status: 503 });
+  }
+}
+
+const channelObjects = '/workspaces/:workspaceId/channels/:channelId/objects';
+function transferHandler(action: Parameters<typeof multipart>[3] | 'capabilities' | 'read') {
+  return (c: Context) => transferResponse(async () => {
+    const auth = await requireNip98AuthResolved(c);
+    if (auth instanceof Response) return auth;
+    const result = await requireFlightDeckPgContext(c, auth.userNpub);
+    if ('response' in result) return result.response;
+    const { workspace } = result.context;
+    const channelId = (c.req.param('channelId') || '').toLowerCase();
+    const id = c.req.param('objectId');
+    if (!isUuid(channelId) || (id && !isUuid(id))) return c.json({ code: 'unavailable' }, 404);
+    const channel = { workspaceId: workspace.id, channelId, actorNpub: auth.userNpub, appNpub: workspace.app_npub };
+    if (action === 'read') return readChannelTransfer(channel, id!, c.req.raw.headers);
+    const adapter = channelAdapter(channel, () => isResolvedAuthCurrent(auth));
+    if (action === 'capabilities') {
+      await adapter.authorize(getDb());
+      return c.json({ features: [await multipartCapability(workspace.id)] });
+    }
+    if (await isE1EncryptedWorkspace(workspace.id)) return c.json({ code: 'encrypted_workspace_unsupported' }, 409);
+    const input = c.req.method === 'POST' ? await readJsonBody(c) : undefined;
+    const response = await multipart({ workspace: workspace.id, app: '@pg', actor: auth.userNpub },
+      'channels', channelId, action, id, input, adapter);
+    return Response.json(response);
+  });
+}
+
+flightDeckPgRouter.get(channelObjects + '/capabilities', transferHandler('capabilities'));
+flightDeckPgRouter.post(channelObjects + '/multipart', transferHandler('create'));
+flightDeckPgRouter.get(channelObjects + '/multipart/:objectId', transferHandler('status'));
+flightDeckPgRouter.post(channelObjects + '/multipart/:objectId/parts', transferHandler('sign'));
+flightDeckPgRouter.post(channelObjects + '/multipart/:objectId/complete', transferHandler('complete'));
+flightDeckPgRouter.delete(channelObjects + '/multipart/:objectId', transferHandler('abort'));
+flightDeckPgRouter.get(channelObjects + '/:objectId', transferHandler('read'));

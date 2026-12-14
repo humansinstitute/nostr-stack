@@ -4930,6 +4930,8 @@ CREATE TABLE IF NOT EXISTS flightdeck_pg_member_removal_previews (
  expires_at TIMESTAMPTZ NOT NULL DEFAULT NOW()+INTERVAL '10 minutes'
 );
 ALTER TABLE v4_storage_objects ADD COLUMN IF NOT EXISTS pg_workspace_id UUID REFERENCES flightdeck_pg_workspaces(id);
+ALTER TABLE v4_storage_objects ADD COLUMN IF NOT EXISTS core_resource_bound boolean NOT NULL DEFAULT false;
+ALTER TABLE v4_storage_objects ADD COLUMN IF NOT EXISTS pg_transfer_channel_id uuid;
 CREATE OR REPLACE FUNCTION flightdeck_pg_member_retirement_guard() RETURNS TRIGGER
 LANGUAGE plpgsql AS $$ BEGIN
  IF EXISTS(SELECT 1 FROM flightdeck_pg_workspace_member_removals WHERE workspace_id=NEW.workspace_id AND actor_id=NEW.actor_id)

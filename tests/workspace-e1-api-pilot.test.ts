@@ -600,6 +600,15 @@ describe('ENC-03 isolated NStack API pilot (real HTTP + throwaway DB)', () => {
     const scopeId = created.json.initial_scope_id as string;
     const channelId = created.json.initial_channel_id as string;
 
+    const objects = `/api/v4/flightdeck-pg/workspaces/${wsId}/channels/${channelId}/objects`;
+    const transfers = await apiReq(objects + '/capabilities', 'GET', alice.secret);
+    expect(transfers.json.features[0].ready).toBe(false);
+    const plaintext = await apiReq(objects + '/multipart', 'POST', alice.secret, {
+      client_mutation_id: randomUUID(), file_name: 'clip.mp4', content_type: 'video/mp4', size_bytes: 10, sha256_hex: null,
+    });
+    expect(plaintext.status).toBe(409);
+    expect(plaintext.json.code).toBe('unsupported_crypto_capability');
+
     // Descriptor and workspace list expose encrypted e1 summary + capability token
     const encDesc = await apiReq(`/api/v4/flightdeck-pg/workspaces/${wsId}/descriptor`, 'GET', alice.secret);
     expect(encDesc.status).toBe(200);

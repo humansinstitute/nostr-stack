@@ -1,3 +1,6 @@
+import { readChannelTransfer } from '../services/flightdeck-pg-transfers';
+import { resolveFlightDeckPgWorkspace } from '../services/flightdeck-pg-authorization';
+import { AppDbError } from '../services/app-db';
 import { inlineContentDisposition } from '../content-disposition';
 import { createHash } from 'crypto';
 import { Hono, type Context } from 'hono';
@@ -30,6 +33,7 @@ export const storageRouter = new Hono();
 storageRouter.use('/:objectId/*', async (c,next) => {
   if(!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(c.req.param('objectId')!))return c.json({code:'unavailable'},404);
   const row=await getStorageObject(c.req.param('objectId')!);
+  if (row?.pg_transfer_channel_id && c.req.method === 'GET' && c.req.path.endsWith('/content')) return next();
   if ((row as (import('../types').V4StorageObject & {core_resource_bound?:boolean}) | null)?.core_resource_bound) return c.json({code:'unavailable'},404);
   await next();
 });
@@ -328,6 +332,18 @@ storageRouter.get('/:objectId/content', async (c) => {
   if (auth instanceof Response) return auth;
   const authNpub = auth.userNpub;
 
+  if (obj?.pg_transfer_channel_id && obj.pg_workspace_id) {
+    const workspace = await resolveFlightDeckPgWorkspace(obj.pg_workspace_id);
+    if (!workspace) return c.json({ code: 'unavailable' }, 404);
+    try {
+      return await readChannelTransfer({
+        actorNpub: authNpub, workspaceId: workspace.id, appNpub: workspace.app_npub, channelId: obj.pg_transfer_channel_id,
+      }, objectId, c.req.raw.headers);
+    } catch (error) {
+      if (error instanceof AppDbError) return Response.json({ code: error.code }, { status: error.status });
+      return c.json({ code: 'transfer_unavailable' }, 503);
+    }
+  }
   const row = await resolveReadablePrivateStorageObject(objectId, authNpub);
   if (!row) return c.json({ error: 'storage object not found or not readable by this npub' }, 404);
   if (!row.completed_at) return c.json({ error: 'storage object upload not completed' }, 409);

@@ -5,6 +5,7 @@ import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import postgres from 'postgres';
 import { finalizeEvent, getPublicKey, nip19 } from 'nostr-tools';
+import { channelAdapter } from '../src/services/flightdeck-pg-transfers';
 import { config } from '../src/config';
 import { closeDb, setDb } from '../src/db';
 import { createApp } from '../src/server';
@@ -14,6 +15,8 @@ import {
   enableInMemoryStorageForTest,
   resetInMemoryStorageForTest,
   writeStorageObject,
+  writeAuthorizedStorageBytes,
+  getStorageObject,
 } from '../src/services/storage';
 import type { FlightDeckPgContractFixture } from '../src/types';
 import { FLIGHTDECK_PG_IDENTITY_ROTATION_KIND, FLIGHTDECK_PG_IDENTITY_ROTATION_PROTOCOL, rotationProofContent } from '../src/services/flightdeck-pg-identity-rotation';
@@ -869,6 +872,109 @@ describe('Flight Deck PG API routes', () => {
     expect((await sql`SELECT id FROM flightdeck_pg_messages WHERE workspace_id=${workspaceId}`).length).toBe(2);
     expect((await sql`SELECT id FROM flightdeck_pg_threads WHERE workspace_id=${workspaceId}`).length).toBe(2);
     expect((await sql`SELECT id FROM flightdeck_pg_storage_links WHERE workspace_id=${workspaceId} AND deleted_at IS NULL`).length).toBe(2);
+  });
+
+  test('verified channel transfers require publication and current ACL for chat, Files and versions', async () => {
+    const { workspaceId, ownerId } = await seedWorkspace('npub1transferapi');
+    const [scope] = await sql`INSERT INTO flightdeck_pg_scopes(workspace_id,name,kind) VALUES(${workspaceId},'Lineage','project') RETURNING id`;
+    const makeChannel = async (name: string) => {
+      const [channel] = await sql`INSERT INTO flightdeck_pg_channels(workspace_id,scope_id,name) VALUES(${workspaceId},${scope!.id},${name}) RETURNING id`;
+      for (const permission of ['channel.read', 'channel.write', 'file.read', 'file.write']) {
+        await sql`INSERT INTO flightdeck_pg_permission_grants(workspace_id,principal_type,principal_actor_id,resource_type,resource_channel_id,permission)
+          VALUES(${workspaceId},'actor',${ownerId},'channel',${channel!.id},${permission})`;
+      }
+      return channel!.id as string;
+    };
+    const channelId = await makeChannel('Lineage A');
+    const otherChannelId = await makeChannel('Lineage B');
+    const root = `/api/v4/flightdeck-pg/workspaces/${workspaceId}`;
+    const channel = root + '/channels/' + channelId;
+    const objects = channel + '/objects';
+    const caps = await requestJson(objects + '/capabilities', 'GET', ownerSecret);
+    expect(caps.json.features[0].id).toBe('app-resource-multipart.v1');
+    expect((await requestJson(objects + '/capabilities', 'GET', groupMemberSecret)).res.status).toBe(403);
+
+    if (caps.json.features[0].ready) {
+      const input = { client_mutation_id: randomUUID(), file_name: 'clip.mp4', content_type: 'video/mp4', size_bytes: 10, sha256_hex: null };
+      const create = () => requestJson(objects + '/multipart', 'POST', ownerSecret, input);
+      const session = (await create()).json;
+      expect(session.state).toBe('uploading');
+      expect((await create()).json.object_id).toBe(session.object_id);
+      const path = objects + '/multipart/' + session.object_id;
+      expect((await requestJson(path, 'GET', ownerSecret)).json.parts).toEqual([]);
+      expect((await requestJson(path + '/complete', 'POST', ownerSecret, { size_bytes: 10, sha256_hex: sha256Hex('0123456789') })).res.status).toBe(409);
+      expect((await requestJson(path, 'DELETE', ownerSecret)).json.state).toBe('aborted');
+      const createSized = (size_bytes: number) => requestJson(objects + '/multipart', 'POST', ownerSecret, {
+        ...input, client_mutation_id: randomUUID(), size_bytes,
+      });
+      expect((await createSized(caps.json.features[0].max_bytes + 1)).res.status).toBe(413);
+      const sessions = await Promise.all(Array.from({ length: 10 }, () => createSized(10)));
+      expect(new Set(sessions.map(s => s.json.object_id)).size).toBe(10);
+      const first = sessions[0]!.json.object_id;
+      const firstPath = objects + '/multipart/' + first;
+      expect((await requestJson(firstPath + '/parts', 'POST', ownerSecret, {
+        part_number: 1, size_bytes: 9, sha256_hex: sha256Hex('012345678'),
+      })).res.status).toBe(409);
+      await sql`UPDATE nstack_resource_uploads SET expires_at=now()-interval '1 minute' WHERE object_id=${first}`;
+      expect((await requestJson(firstPath, 'GET', ownerSecret)).res.status).toBe(410);
+      for (const session of sessions.slice(1)) {
+        expect((await requestJson(objects + '/multipart/' + session.json.object_id, 'DELETE', ownerSecret)).json.state).toBe('aborted');
+      }
+      const [reserved] = await sql`SELECT sum(reserved) AS bytes FROM nstack_resource_uploads WHERE workspace_id=${workspaceId}`;
+      expect(Number(reserved!.bytes)).toBe(10); // Only the expired session awaits the engine sweeper.
+    }
+
+    // Inject verified provider bytes at the engine boundary, using the real PG publication hook.
+    const adapter = channelAdapter({ workspaceId, channelId, actorNpub: OWNER_NPUB, appNpub: APP_NPUB }, async () => true);
+    const bytes = Buffer.from('0123456789');
+    const digest = sha256Hex(bytes);
+    const verified = async () => {
+      const id = randomUUID();
+      await adapter.publish(sql, { id, name: 'clip.mp4', path: 'test/' + id, contentType: 'video/mp4',
+        size: bytes.length, sha256: digest, etag: digest });
+      await writeAuthorizedStorageBytes((await getStorageObject(id))!, bytes);
+      return id;
+    };
+    const corrupt = await verified();
+    await writeAuthorizedStorageBytes((await getStorageObject(corrupt))!, Buffer.from('1123456789'));
+    expect((await requestJson(channel + '/files', 'POST', ownerSecret, { storage_object_id: corrupt })).res.status).toBe(503);
+    expect(await sql`SELECT id FROM flightdeck_pg_files WHERE storage_object_id=${corrupt}`).toHaveLength(0);
+    const id = await verified();
+    const read = (path: string, range = 'bytes=2-4', signer = ownerSecret) => requestRaw(path, 'GET', signer, { Range: range });
+    expect((await read(objects + '/' + id)).res.status).toBe(404);
+    const attach = { storage_object_id: id };
+    expect((await requestJson(root + '/channels/' + otherChannelId + '/files', 'POST', ownerSecret, attach)).res.status).toBe(400);
+    const body = 'Clip';
+    const sent = await requestJson(channel + '/messages', 'POST', ownerSecret, {
+      body, metadata: { attachments: [attach] }, message_signature: messageSignature({ body, secret: ownerSecret, workspaceId, channelId }),
+    });
+    expect(sent.res.status).toBe(201);
+    for (const path of [objects + '/' + id, '/api/v4/storage/' + id + '/content']) {
+      const partial = await read(path);
+      expect(partial.res.status).toBe(206);
+      expect(Buffer.from(partial.bytes).toString()).toBe('234');
+      expect((await read(path, 'bytes=10-')).res.status).toBe(416);
+      expect((await read(path, 'bytes=-3', groupMemberSecret)).res.status).toBe(404);
+    }
+    const created = await requestJson(channel + '/files', 'POST', ownerSecret, { storage_object_id: await verified() });
+    expect(created.res.status).toBe(201);
+    const file = root + '/files/' + created.json.file.id;
+    const base = created.json.file.current_version_id;
+    const version = await requestJson(file + '/versions', 'POST', ownerSecret, {
+      base_version_id: base, storage_object_id: await verified(),
+    });
+    expect(version.res.status).toBe(201);
+    for (const path of [file + '/object', file + '/versions/' + base + '/object']) {
+      const partial = await read(path, 'bytes=-3');
+      expect(Buffer.from(partial.bytes).toString()).toBe('789');
+      expect(partial.res.headers.get('etag')).toBe(`"${digest}"`);
+      expect(partial.res.headers.get('x-wingman-sha256')).toBe(digest);
+      expect(partial.res.headers.get('x-wingman-file-version-id')).toBe(path.includes('/versions/') ? base : version.json.version.id);
+      expect(partial.res.headers.get('content-disposition')).toStartWith('inline');
+      expect((await requestRaw(path, 'GET', ownerSecret, { 'If-None-Match': `"${digest}"` })).res.status).toBe(304);
+    }
+    await sql`DELETE FROM flightdeck_pg_permission_grants WHERE workspace_id=${workspaceId} AND resource_channel_id=${channelId}`;
+    expect((await read(objects + '/' + id)).res.status).toBe(404);
   });
 
   test('text attachment lineage files are unique per origin attachment and replay safely', async () => {

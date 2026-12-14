@@ -1,3 +1,4 @@
+import { pgTransferPaths } from "./flightdeck-pg-transfers-openapi";
 import { privateRecordPaths } from './private-records-openapi';
 import { appDataPaths } from './app-data/openapi';
 import { appResourcesPaths } from './app-resources-openapi';
@@ -4681,6 +4682,7 @@ export function buildOpenApiDocument(origin: string) {
       ...coreWorkspacePaths,
       ...appResourcesPaths,
       ...appResourceStoragePaths,
+      ...pgTransferPaths,
       ...coreMembershipsPaths,
       ...coreResourceTransactionPaths,
       ...appDbNativePaths,
