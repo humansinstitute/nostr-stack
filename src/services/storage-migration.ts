@@ -64,6 +64,19 @@ type S3Like = Pick<S3Client, 'send'>;
 
 // Fixed session-level advisory lock key for NStack storage migration runs.
 const MIGRATION_ADVISORY_LOCK_KEY = '783041928374615291';
+// New resource sessions share this lock only through the DB admission transaction.
+// Precopy owns the exclusive lock until the migration journal blocks further admission.
+export async function allowResourceUpload(sql: Sql) {
+  const [row] = await sql`SELECT pg_try_advisory_xact_lock_shared(${MIGRATION_ADVISORY_LOCK_KEY}::bigint) AS ok`;
+  return !!row.ok && !await getActiveMigrationRun(sql);
+}
+export async function requireDrainedResourceUploads(sql: Sql) {
+  if (!await tableExists(sql, 'nstack_resource_uploads')) return;
+  const [pending] = await sql`SELECT 1 FROM nstack_resource_uploads
+    WHERE state IN ('uploading','verifying') OR cleanup_at IS NOT NULL LIMIT 1`;
+  if (pending) throw new MigrationError(MIGRATION_EXIT.LOCK_OR_CONFLICT, 'resource_uploads_pending',
+    'Complete or cancel outstanding resource uploads and allow cleanup before migrating storage.');
+}
 const MULTIPART_THRESHOLD_BYTES = 32 * 1024 * 1024;
 const MULTIPART_PART_BYTES = 16 * 1024 * 1024;
 const ACTIVE_PHASES_SQL = ['committed', 'rolled_back', 'source_retired', 'aborted_restore'];
@@ -821,6 +834,7 @@ export async function runMigrationPreflight(
   options: { diskFreeBytes?: number; concurrency?: number } = {},
 ) {
   return transientAsResumable('preflight_transient_io', async () => {
+    await requireDrainedResourceUploads(ctx.sql);
     const sourceClient = getSourceClient(ctx);
     const sourceFeatures = await checkSourceBucketFeatures(sourceClient, ctx.source.bucket);
     const targetSentinel = await readTargetSentinel(getTargetClient(ctx), ctx.target.bucket, ctx.target.provider);
@@ -1125,6 +1139,7 @@ export async function runMigrationPrecopy(
   options: { concurrency?: number; maxMbps?: number; runId?: string } = {},
 ) {
   return withMigrationAdvisoryLock(ctx.sql, () => transientAsResumable('precopy_transient_io', async () => {
+    await requireDrainedResourceUploads(ctx.sql);
     const sourceClient = getSourceClient(ctx);
     const targetClient = getTargetClient(ctx);
     await checkSourceBucketFeatures(sourceClient, ctx.source.bucket);

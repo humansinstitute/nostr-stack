@@ -1,3 +1,4 @@
+import { multipartCapability } from '../app-data/multipart';
 import { inspectMemberAuthority } from '../app-data/member-authority';
 import { inspectPrivateObjectStorage } from '../app-data/resource-storage';
 import { inspectMemberPrivateChildCapability, inspectWorkspaceResourcePrincipal } from '../app-data/core-authority';
@@ -45,7 +46,11 @@ export async function coreCapabilities(workspace:string,actor:string) {
    {id:'app-object-publication.v1',version:1,ready:objects.publication&&hierarchy.ready&&editSessions&&!!engine.writer},
    {id:'workspace-authority.v1',version:1,ready:!!tables.authority},
   ];
-  return {contract:'nstack-core-capabilities-v1',workspace_id:workspace,ready:features.every(f=>f.ready),features,
+  const multipart=await multipartCapability(workspace);
+  const [sizeConstraint]=await sql`SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('public.nstack_app_resource_objects')
+   AND conname='resource_object_size_v2' AND convalidated`;
+  multipart.ready=!!(multipart.ready&&tables.objects&&tables.resources&&engine.writer&&objects.owner&&sizeConstraint);
+  return {contract:'nstack-core-capabilities-v1',workspace_id:workspace,ready:features.every(f=>f.ready),features:[...features,multipart],
    limits:{app_tables:100,resource_count:1000,resources_per_member:100,resources_per_workspace_owner:1000,resource_grants:256,atomic_rows:100,object_bytes:8388608},
    resource_inheritance:hierarchy.ready,private_content_encryption:false};
  });

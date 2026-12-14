@@ -387,7 +387,8 @@ export async function writeAuthorizedStorageBytes(row: V4StorageObject, bytes: U
 
 export async function getStorageObjectContent(objectId: string): Promise<{ row: V4StorageObject; bytes: Uint8Array; size: number } | null> {
   const row = await getStorageObject(objectId);
-  if (!row) return null;
+  // Large bound objects must never enter a legacy whole-buffer consumer.
+  if (!row || (row.core_resource_bound && Number(row.size_bytes) > 8388608)) return null;
 
   if (inMemoryStorageForTest) {
     const bytes = inMemoryStorageBytes.get(row.storage_path);
@@ -397,6 +398,7 @@ export async function getStorageObjectContent(objectId: string): Promise<{ row: 
 
   try {
     const stat = await storageBucket.stat(row.storage_path);
+    if (row.core_resource_bound && stat.size > 8388608) return null;
     const file = storageBucket.file(row.storage_path);
     const bytes = new Uint8Array(await file.arrayBuffer());
     return { row, bytes, size: stat.size };
@@ -624,6 +626,13 @@ export async function openVerifiedStorageStream(row: V4StorageObject, range: { s
   const headers: Record<string, string> = { 'If-Match': row.sha256_verified_etag! };
   if (range) headers.Range = `bytes=${range.start}-${range.end}`;
   const response = await fetch(url, { headers });
-  if (!response.ok || !response.body) { await response.body?.cancel(); return null; }
+  const expectedLength = range ? range.end - range.start + 1 : Number(row.size_bytes);
+  if (!response.body || response.status !== (range ? 206 : 200) ||
+      (row.core_resource_bound && response.headers.get('etag') !== row.sha256_verified_etag) ||
+      Number(response.headers.get('content-length')) !== expectedLength ||
+      (range && response.headers.get('content-range') !== `bytes ${range.start}-${range.end}/${row.size_bytes}`)) {
+    await response.body?.cancel();
+    return null;
+  }
   return response.body;
 }

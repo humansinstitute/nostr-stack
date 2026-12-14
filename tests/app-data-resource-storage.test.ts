@@ -83,6 +83,34 @@ describe.skipIf(!fixture)('app-record-bound private object transport', () => {
     if (oldProvisioner === undefined) delete process.env.NSTACK_APP_DATA_PROVISIONER_URL; else process.env.NSTACK_APP_DATA_PROVISIONER_URL = oldProvisioner;
     await closeDb(); await admin.unsafe(`DROP DATABASE IF EXISTS "${name}"`); await admin.end();
   });
+  test.skipIf(!process.env.MP_PORT)('private multipart completion and ACL on isolated SeaweedFS',async()=>{
+    const endpoint='127.0.0.1:'+Number(process.env.MP_PORT);
+    expect(config.storage.s3Endpoint).toBe('http://'+endpoint);
+    expect(config.storage.s3PublicEndpoint).toBe('https://'+endpoint);
+    expect(config.storage.s3Bucket).toBe('transfer-test');
+    resetInMemoryStorageForTest();
+    try{
+      const base=objects()+'/multipart',input=prepare();
+      const create=await json(base,'POST',input);
+      expect(create.status,JSON.stringify(create.body)).toBe(200);
+      const id=create.body.object_id,session=base+'/'+id;
+      expect((await json(base,'POST',input)).body.object_id).toBe(id);
+      expect((await json(objects(),'POST',input)).status).toBe(409);
+      expect((await json(session,'GET',undefined,'member')).status).toBe(404);
+      expect((await signed(path(objects(id)),'GET')).status).toBe(404);
+      const identity={size_bytes:bytes.length,sha256_hex:checksum(bytes)};
+      const part=await json(session+'/parts','POST',{...identity,part_number:1});
+      expect(part.status).toBe(200);
+      expect(new URL(part.body.url).host).toBe(endpoint);
+      expect((await fetch(part.body.url.replace('https://','http://'),{method:'PUT',headers:part.body.headers,body:bytes})).status).toBe(200);
+      expect((await json(session,'GET')).body.parts).toHaveLength(1);
+      expect((await json(session+'/complete','POST',identity)).body.state).toBe('completed');
+      expect((await json(session+'/complete','POST',identity)).body.state).toBe('completed');
+      expect((await signed(path(objects(id)),'GET',undefined,'member')).status).toBe(404);
+      expect(await (await signed(path(objects(id)),'GET')).text()).toBe(new TextDecoder().decode(bytes));
+      expect(await canAccessStorageObject(id,npub('owner'))).toBeNull();
+    }finally{enableInMemoryStorageForTest()}
+  });
   test('prepare reserves exact record/resource identity; retry and changed intent are distinct', async () => {
     const input = prepare();
     expect((await json(objects(), 'POST', input, 'member')).status).toBe(404);
@@ -186,6 +214,7 @@ describe.skipIf(!fixture)('app-record-bound private object transport', () => {
     const response=await signed('/api/v5/workspaces/'+workspace+'/capabilities','GET');
     expect(response.status).toBe(200);
     const body=await response.json() as any;
+    if(process.env.MP_PORT)expect(body.features.find((f:any)=>f.id==='app-resource-multipart.v1')).toMatchObject({ready:true,part_bytes:8388608});
     expect(body.features).toContainEqual({id:'app-owner-storage.v1',version:1,ready:true});
     expect(body.features).toContainEqual({id:'app-object-publication.v1',version:1,ready:true});
     // Existing completed resource objects survive a repeated additive install.

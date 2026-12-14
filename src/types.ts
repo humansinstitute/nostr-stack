@@ -2376,6 +2376,37 @@ export interface NstackServiceDiscoveryV1 {
   services: NstackServiceDescriptor[];
 }
 
+export interface ResourceMultipartCreate {
+  client_mutation_id: string;
+  file_name: string;
+  content_type: string;
+  size_bytes: number | null;
+  sha256_hex: string | null;
+}
+export interface ResourceMultipartIdentity {
+  size_bytes: number;
+  sha256_hex: string;
+}
+export interface ResourceMultipartPart extends ResourceMultipartIdentity {
+  part_number: number;
+}
+export interface ResourceMultipartSession {
+  object_id: string;
+  state: 'uploading' | 'verifying' | 'completed' | 'aborted' | 'expired' | 'failed';
+  part_bytes: number;
+  max_bytes: number;
+  size_bytes: number | null;
+  sha256_hex: string | null;
+  expires_at: string;
+  parts: ResourceMultipartPart[];
+  completed_at: string | null;
+}
+export interface ResourceMultipartAuthorization {
+  url: string;
+  headers: { 'x-amz-checksum-sha256': string };
+  expires_at: string;
+}
+
 export interface V4StorageObject {
   pg_transfer_channel_id?: string | null;
   /** Resource-bound objects bypass legacy access and require their current resource ACL. */

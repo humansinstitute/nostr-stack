@@ -99,6 +99,18 @@ console.log(`[nstack] service npub: ${identity.npub}`);
 // Optional dedicated ingress (native mesh or Docker seam); shares app/DB/SSE hub.
 startFipsIngress(app.fetch);
 
+if (process.env.NSTACK_MULTIPART_PROVIDER) {
+  const { sweepMultipart } = await import('./app-data/multipart');
+  let busy = false;
+  setInterval(async () => {
+    if (busy) return;
+    busy = true;
+    try { await sweepMultipart(); }
+    catch { console.error('[multipart] cleanup deferred'); }
+    finally { busy = false; }
+  }, 60_000).unref();
+}
+
 export default {
   port: config.port,
   fetch: app.fetch,

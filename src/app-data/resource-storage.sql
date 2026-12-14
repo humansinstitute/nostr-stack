@@ -32,3 +32,14 @@ CREATE TABLE IF NOT EXISTS nstack_app_object_publications (
  PRIMARY KEY(workspace_id,app_npub,logical_table,canonical_key,object_id),
  FOREIGN KEY(workspace_id,app_npub,resource_id) REFERENCES nstack_app_resources(workspace_id,app_npub,id)
 );
+
+-- Only verified multipart objects may exceed the original bound.
+ALTER TABLE nstack_app_resource_objects ADD COLUMN IF NOT EXISTS multipart boolean NOT NULL DEFAULT false;
+DO $$ BEGIN
+ IF NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid='nstack_app_resource_objects'::regclass AND conname='resource_object_size_v2') THEN
+  ALTER TABLE nstack_app_resource_objects DROP CONSTRAINT IF EXISTS nstack_app_resource_objects_expected_size_check;
+  ALTER TABLE nstack_app_resource_objects ALTER COLUMN expected_size TYPE bigint;
+  ALTER TABLE nstack_app_resource_objects ADD CONSTRAINT resource_object_size_v2
+   CHECK(expected_size BETWEEN 1 AND CASE WHEN multipart THEN 5368709120 ELSE 8388608 END);
+ END IF;
+END $$;

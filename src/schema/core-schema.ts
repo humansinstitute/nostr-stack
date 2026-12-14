@@ -44,6 +44,7 @@ export async function ensureCoreSchema(sql: Db = getDb()): Promise<void> {
     await tx.unsafe(readFileSync(new URL('../app-data/core-authority.sql', import.meta.url), 'utf8'));
     await tx.unsafe(readFileSync(new URL('../app-data/core-resource-transactions.sql', import.meta.url), 'utf8'));
     await tx.unsafe(readFileSync(new URL('../app-data/resource-storage.sql', import.meta.url), 'utf8'));
+    await tx.unsafe(readFileSync(new URL('./resource-uploads.sql', import.meta.url), 'utf8'));
     await tx.unsafe(readFileSync(new URL('./core-memberships.sql', import.meta.url), 'utf8'));
     await tx.unsafe(managedAppStorageSql);
     for (const path of ['./private-records.sql', './storage-migration-v1.sql', './namespace-permissions-v1.sql', './registered-app-storage-v1.sql']) {

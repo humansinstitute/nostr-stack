@@ -80,6 +80,9 @@ export async function ensureRuntimeSchema(sql: DbClient = getDb()) {
     return;
   }
   await ensureLegacyRuntimeSchema(sql);
+  await sql.unsafe(readFileSync(new URL('./resource-uploads.sql', import.meta.url), 'utf8'));
+  const [bindings] = await sql`SELECT to_regclass('public.nstack_app_resource_objects') AS present`;
+  if (bindings.present) await sql.unsafe(readFileSync(new URL('../app-data/resource-storage.sql', import.meta.url), 'utf8'));
 }
 
 // Compatibility only: existing installations retain their complete application

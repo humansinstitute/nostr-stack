@@ -1,3 +1,6 @@
+import { streamMultipart } from './multipart-read';
+import { head } from './multipart-provider';
+import { isE1EncryptedWorkspace } from '../services/workspace-e1-presence';
 import { normalizeWorkspaceContext } from './workspace-context';
 import { createHash, randomUUID } from 'node:crypto';
 import { getDb } from '../db';
@@ -10,7 +13,7 @@ const uuid=(value:unknown):value is string=>typeof value==='string'&&/^[a-f0-9]{
 const hash=(bytes:Uint8Array)=>createHash('sha256').update(bytes).digest('hex');
 export const objectRecordKey=(record:any,key:string)=>record.table.key_scope==='actor'?{id:key,created_by_actor_id:record.row.created_by_actor_id}:{id:key};
 const metadata=(r:any)=>({object_id:r.object_id,resource_id:r.resource_id,logical_table:r.logical_table,row_key:r.row_key,
- size_bytes:r.expected_size,sha256_hex:r.expected_sha256,completed_at:r.completed_at??null});
+ size_bytes:Number(r.expected_size),sha256_hex:r.expected_sha256,completed_at:r.completed_at??null});
 export async function prepareResourceObject(ctx:Context,table:string,key:string,input:any) {
  normalizeWorkspaceContext(ctx);
  fields(input,['client_mutation_id','sha256_hex','size_bytes','file_name','content_type']);
@@ -27,6 +30,8 @@ export async function prepareResourceObject(ctx:Context,table:string,key:string,
   const canonical=objectRecordKey(record,key);
   const request=digest([table,key,input]);
   await sql`SELECT pg_advisory_xact_lock(hashtextextended(${ctx.workspace+':'+ctx.app+':'+record.actor.id+':'+input.client_mutation_id},27))`;
+  const [transfer]=await sql`SELECT 1 FROM nstack_resource_uploads WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND actor_id=${record.actor.id} AND mutation_id=${input.client_mutation_id}`;
+  if(transfer)fail('storage_mutation_reused',409);
   const [prior]=await sql`SELECT b.*,o.completed_at FROM nstack_app_resource_objects b JOIN v4_storage_objects o ON o.id=b.object_id
    WHERE b.workspace_id=${ctx.workspace} AND b.app_npub=${ctx.app} AND b.created_by_actor_id=${record.actor.id} AND b.mutation_id=${input.client_mutation_id}`;
   if(prior){if(prior.owner_actor_id!==owner||prior.resource_id!==(owner?null:record.row.container_id))fail('unavailable',404);if(prior.request_sha256!==request)fail('storage_mutation_reused',409);if(JSON.stringify(prior.canonical_key)!==JSON.stringify(canonical)) {
@@ -71,7 +76,8 @@ async function bound<T>(ctx:Context,table:string,key:string,id:string,write:bool
 /** Upload identity is immutable; a lost response can only resend the same bytes. */
 export async function uploadResourceObject(ctx:Context,table:string,key:string,id:string,bytes:Uint8Array) {
  return bound(ctx,table,key,id,true,async(sql,row,binding)=>{
-  if(bytes.byteLength!==binding.expected_size||hash(bytes)!==binding.expected_sha256)fail('storage_identity_mismatch',422);
+  if(binding.multipart)fail('multipart_required',409);
+  if(bytes.byteLength!==Number(binding.expected_size)||hash(bytes)!==binding.expected_sha256)fail('storage_identity_mismatch',422);
   if(row.completed_at)return {...metadata({...binding,completed_at:row.completed_at}),replayed:true};
   await writeAuthorizedStorageBytes(row,bytes);
   const [done]=await sql`UPDATE v4_storage_objects SET sha256_hex=${binding.expected_sha256},completed_at=now() WHERE id=${id} RETURNING completed_at`;
@@ -79,11 +85,15 @@ export async function uploadResourceObject(ctx:Context,table:string,key:string,i
  });
 }
 /** No presigned/public URL: each bounded download rechecks current row/resource ACL. */
-export async function readResourceObject(ctx:Context,table:string,key:string,id:string) {
+export async function readResourceObject(ctx:Context,table:string,key:string,id:string,range?:string) {
  return bound(ctx,table,key,id,false,async(_sql,row,binding)=>{
   if(!row.completed_at)fail('unavailable',404);
+  if(binding.multipart){
+   if(await isE1EncryptedWorkspace(ctx.workspace,_sql)||row.sha256_hex!==binding.expected_sha256||Number(row.size_bytes)!==Number(binding.expected_size))fail('unavailable',404);
+   return streamMultipart(row,range);
+  }
   const content=await getStorageObjectContent(id);
-  if(!content||content.bytes.length!==binding.expected_size||hash(content.bytes)!==binding.expected_sha256)fail('storage_integrity_unavailable',503);
+  if(!content||content.bytes.length!==Number(binding.expected_size)||hash(content.bytes)!==binding.expected_sha256)fail('storage_integrity_unavailable',503);
   return {bytes:content!.bytes,content_type:row.content_type};
  });
 }
@@ -94,13 +104,13 @@ export async function publishResourceObject(sql:ReturnType<typeof getDb>,ctx:Con
  const source=await authorizeCoreAppRecord(sql,ctx,op.source_table,op.source_key,true);
  await authorizeCoreAppRecord(sql,ctx,op.source_table,op.source_key,false);
  if(source.table.policy.mode!=='owner_only'||source.row.created_by_actor_id!==source.actor.id)fail('unavailable',404);
- const [binding]=await sql`SELECT b.*,o.completed_at,o.sha256_hex,o.size_bytes FROM nstack_app_resource_objects b
+ const [binding]=await sql`SELECT b.*,o.completed_at,o.sha256_hex,o.size_bytes,o.sha256_verified_etag,o.storage_path FROM nstack_app_resource_objects b
   JOIN v4_storage_objects o ON o.id=b.object_id
   WHERE b.workspace_id=${ctx.workspace} AND b.app_npub=${ctx.app} AND b.logical_table=${op.source_table} AND b.row_key=${op.source_key}
    AND b.canonical_key=${sql.json(objectRecordKey(source,op.source_key))}::jsonb AND b.object_id=${op.object_id}
    AND b.owner_actor_id=${source.actor.id} AND b.resource_id IS NULL AND o.core_resource_bound=true FOR UPDATE OF o`;
  if(!binding)fail('unavailable',404);
- if(!binding.completed_at||binding.sha256_hex!==binding.expected_sha256||Number(binding.size_bytes)!==binding.expected_size)fail('object_incomplete',409);
+ if(!binding.completed_at||binding.sha256_hex!==binding.expected_sha256||Number(binding.size_bytes)!==Number(binding.expected_size))fail('object_incomplete',409);
  const target=await authorizeCoreAppRecord(sql,ctx,op.table,op.key,true);
  await authorizeCoreAppRecord(sql,ctx,op.table,op.key,false);
  if(!target.row.container_id||target.table.policy.mode==='owner_only')fail('publication_requires_resource',409);
@@ -112,8 +122,14 @@ export async function publishResourceObject(sql:ReturnType<typeof getDb>,ctx:Con
   if(!prior)fail('unavailable',404);
  }else{
   // Verify provider bytes too: completion metadata alone cannot publish corruption.
+  if(binding.multipart){
+   if(await isE1EncryptedWorkspace(ctx.workspace,sql))fail('unavailable',404);
+   const current=await head(binding.storage_path);
+   if(!current?.ETag||current.ETag!==binding.sha256_verified_etag||current.ContentLength!==Number(binding.expected_size))fail('storage_integrity_unavailable',503);
+  }else{
   const content=await getStorageObjectContent(op.object_id);
-  if(!content||content.bytes.length!==binding.expected_size||hash(content.bytes)!==binding.expected_sha256)fail('storage_integrity_unavailable',503);
+  if(!content||content.bytes.length!==Number(binding.expected_size)||hash(content.bytes)!==binding.expected_sha256)fail('storage_integrity_unavailable',503);
+  }
   await sql`INSERT INTO nstack_app_object_publications(workspace_id,app_npub,logical_table,row_key,canonical_key,resource_id,object_id,published_by_actor_id)
    VALUES(${ctx.workspace},${ctx.app},${op.table},${op.key},${sql.json(canonical)},${target.row.container_id},${op.object_id},${source.actor.id})
    ON CONFLICT DO NOTHING`;
@@ -121,7 +137,7 @@ export async function publishResourceObject(sql:ReturnType<typeof getDb>,ctx:Con
    AND logical_table=${op.table} AND canonical_key=${sql.json(canonical)}::jsonb AND object_id=${op.object_id}`;
   if(current.resource_id!==target.row.container_id)fail('publication_binding_conflict',409);
  }
- return {kind:'object_publish',table:op.table,key:op.key,object_id:op.object_id,resource_id:target.row.container_id,sha256_hex:binding.expected_sha256,size_bytes:binding.expected_size};
+ return {kind:'object_publish',table:op.table,key:op.key,object_id:op.object_id,resource_id:target.row.container_id,sha256_hex:binding.expected_sha256,size_bytes:Number(binding.expected_size)};
 }
 
 /** Negotiate checked installed shapes; a table name alone is insufficient. */
