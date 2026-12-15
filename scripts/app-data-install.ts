@@ -35,6 +35,7 @@ try {
   await tx.unsafe(readFileSync(new URL('../src/app-data/revision-history.sql',import.meta.url),'utf8'));
   await tx.unsafe(readFileSync(new URL('../src/app-data/manage-policy.sql',import.meta.url),'utf8'));
   await tx.unsafe(readFileSync(new URL('../src/app-data/edit-sessions.sql',import.meta.url),'utf8'));
+  await tx.unsafe(readFileSync(new URL('../src/app-data/execution.sql',import.meta.url),'utf8'));
  });
  console.log('App Data schema installed; login credentials and runtime activation are separate operations.');
 } finally {await sql.end();}

@@ -27,7 +27,7 @@ export async function transaction<T>(ctx:Context,ddl:boolean,fn:(sql:Db,w:any,ac
   return fn(sql,w,actor);
  }) as unknown as Promise<T>;
 }
-async function permission(sql:Db,ctx:Context,w:any,verb:string,container?:string) {
+export async function permission(sql:Db,ctx:Context,w:any,verb:string,container?:string) {
  if(w.app_npub===null)return corePermission(sql,ctx,verb,container);
  if(manageAliases.includes(verb))return false; // No legacy resource.manage adapter.
  const decision=await authorizeFlightDeckPgOperation({actorNpub:ctx.actor,appNpub:w.app_npub,workspaceId:ctx.workspace,permission:verb as any,resource:container?{type:'channel',channelId:container}:{type:'workspace'}},sql);
@@ -146,7 +146,7 @@ async function registered(sql:Db,ctx:Context) {
 function verifyManifestIdentity(row:any) {
  if(row.manifest?.version!==row.version||digest(row.manifest)!==row.checksum) fail('manifest_identity_mismatch',409);
 }
-async function active(sql:Db,ctx:Context) {
+export async function active(sql:Db,ctx:Context) {
  const registration=await registered(sql,ctx);
  const [m]=await sql`SELECT manifest,version,checksum FROM nstack_app.manifests WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND approved ORDER BY version DESC LIMIT 1`;
  if(!m) fail('manifest_not_active',409);
@@ -269,7 +269,7 @@ async function location(sql:Db,r:any,name:string) {
  if(!b) fail('unavailable',404);
  return `${ident(b.schema_name)}.${ident(b.physical_table)}`;
 }
-async function readPhysical(sql:Db,r:any,name:string,key:string,owner?:string) {
+export async function readPhysical(sql:Db,r:any,name:string,key:string,owner?:string) {
  const q=await location(sql,r,name);
  // Actor-keyed tables address only the caller's own row for a plain id.
  const actorKeyed=r.manifest.tables[name]?.key_scope==='actor';

@@ -1,11 +1,12 @@
 // Run with Bun and PostgreSQL 16 binaries on PATH. Never accepts a DB URL.
-// Use the real service layer below HTTP authentication, without signing.
+// Exercise service checks and signed execution requests with disposable identities.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID as id, randomBytes } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { nip19 } from 'nostr-tools';
+import { createHash } from "node:crypto";
+import { nip19, generateSecretKey, getPublicKey, finalizeEvent } from 'nostr-tools';
 import first from '../tests/fixtures/ambulando-app-data.release.v5.2.json' with { type: 'json' };
 import second from '../tests/fixtures/ambulando-app-data.release.v5.3.json' with { type: 'json' };
 
@@ -64,6 +65,7 @@ async function fixture() {
     await sql.unsafe(`ALTER ROLE nstack_app_owner LOGIN PASSWORD '${password}'; ALTER ROLE nstack_app_runtime LOGIN PASSWORD '${password}'`);
     process.env.NSTACK_APP_DATA_PROVISIONER_URL = url.replace('//postgres:', '//nstack_app_owner:');
     process.env.NSTACK_APP_DATA_RUNTIME_URL = url.replace('//postgres:', '//nstack_app_runtime:');
+    (await tower('src/db.ts')).setDb(sql);
     await exercise(sql);
   } finally {
     await closeAppData();
@@ -72,9 +74,9 @@ async function fixture() {
 }
 
 async function exercise(sql) {
-  const actors = {};
+  const actors = {}, secrets = {};
   for (const label of ['owner', 'writer', 'approver', 'reader', 'service', 'app', 'routing', 'tower']) {
-    const key = nip19.npubEncode(randomBytes(32).toString('hex'));
+    const key = nip19.npubEncode(getPublicKey(secrets[label]=generateSecretKey()));
     [actors[label]] = await sql`INSERT INTO flightdeck_pg_actors(npub,kind) VALUES(${key},'human') RETURNING id,npub`;
   }
   const key = label => actors[label].npub;
@@ -182,7 +184,7 @@ async function exercise(sql) {
     const policy = approval => ({mode:'container',read,approval});
     return {app_slug:slug,version:1,verbs:{[read]:'channel.read',[write]:'channel.write'},tables:{
       editions:{profile:'IH',columns:{id:uuid,payload:{type:'json',max_bytes:4096,schema:{
-        type:'object',additionalProperties:false,required:[field],properties:{[field]:{type:'string'}}}}},
+        type:'object',additionalProperties:false,required:[field],properties:{[field]:{type:'string'},subject_id:{type:'string'},assigned_device_id:{type:'string'}}}}},
         indexes:[['id']],policy:{mode:'container',read,insert:write}},
       assignments:{profile:'MR',columns:{id:uuid,grantee_id:ref},indexes:[['grantee_id']],
         policy:policy({kind:'grant',decisions:'decisions'})},
@@ -220,6 +222,7 @@ async function exercise(sql) {
     const [{schema_name}] = await sql`SELECT schema_name FROM nstack_app.registrations WHERE workspace_id=${workspace} AND app_npub=${namespace}`;
     const runtime = postgres(process.env.NSTACK_APP_DATA_RUNTIME_URL,{max:1});
     try {
+      await assert.rejects(runtime`INSERT INTO nstack_app.execution_events DEFAULT VALUES`,{code:'42501'});
       for (const table of ['assignments','decisions']) {
         await assert.rejects(runtime`INSERT INTO ${runtime(schema_name)}.${runtime(table)} DEFAULT VALUES`,{code:'42501'});
       }
@@ -281,6 +284,7 @@ async function exercise(sql) {
     await assert.rejects(revoke('writer','editions',version),/unavailable/);
     assert.equal((await revoke('approver','decisions',decision,'0')).conflict,true);
     await assert.rejects(revoke('writer','decisions',decision),/unavailable/);
+    const checkGrantLoss = await checkExecution({sql,as,actors,secrets,channel,other,field,grant,insert,revoke});
     await revoke('approver','decisions',decision);
     const replay = await approve('approver');
     assert.equal(replay.replayed,true);
@@ -289,6 +293,7 @@ async function exercise(sql) {
     await assert.rejects(service.read(manager,'decisions',decision),/unavailable/);
     await assert.rejects(revoke('approver','assignments',grant),/unavailable/);
     await revoke('owner','assignments',grant);
+    await checkGrantLoss();
     await assert.rejects(insert('approver','decisions',id(),{...data,version_id:next,payload_sha256:digest({[field]:'B'})}),/unavailable/);
     const replacement = id();
     await insert('owner','assignments',replacement,grantee);
@@ -301,4 +306,127 @@ async function exercise(sql) {
     apps.push({...data,grant_id:replacement});
     console.log(slug,'scoped channel checks passed');
   }
+}
+
+async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,insert,revoke}) {
+  const {appDataRouter} = await tower('src/routes/app-data.ts');
+  const {executionDigest} = await tower('src/app-data/execution.ts');
+  const now = () => Math.floor(Date.now()/1000);
+  const hash = bytes => createHash('sha256').update(bytes).digest('hex');
+  const device = generateSecretKey(), wrong = generateSecretKey();
+  const channel_id = channel.id, subject_id = id();
+  function signed(role,intent,key,age=0) {
+    const content = executionDigest(as(role),actors.tower.npub,intent);
+    return {intent,proof:finalizeEvent({kind:27236,created_at:now()-age,tags:[],content},key)};
+  }
+  async function post(role,body,status=200,ctx=as(role),tamper=false) {
+    const url = 'https://fixture.invalid/'+ctx.workspace+'/apps/'+ctx.app+'/execution';
+    const raw = JSON.stringify(body);
+    const event = finalizeEvent({kind:27235,created_at:now(),content:'',
+      tags:[['u',url],['method','POST'],['payload',hash(raw)]]},secrets[role]);
+    const response = await appDataRouter.request(url,{method:'POST',body:raw+(tamper?' ':''),
+      headers:{authorization:'Nostr '+Buffer.from(JSON.stringify(event)).toString('base64'),'content-type':'application/json'}});
+    const result = await response.json();
+    if(status) assert.equal(response.status,status,body.intent.action+' '+JSON.stringify(result));
+    return {...result,status:response.status};
+  }
+  const enrollment = key => ({channel_id,action:'enroll',executor_id:actors.reader.id,
+    public_key:getPublicKey(key),verified_fingerprint:hash(Buffer.from(getPublicKey(key),'hex'))});
+  const enroll = signed('owner',enrollment(device),device);
+  await post('owner',enroll,401,as('owner'),true);
+  await post('reader',signed('reader',enrollment(device),device),404);
+  await post('owner',signed('owner',{...enrollment(device),executor_id:actors.owner.id},device),404);
+  await post('owner',signed('owner',enrollment(device),wrong),404);
+  await post('owner',signed('owner',{...enrollment(device),verified_fingerprint:'0'.repeat(64)},device),404);
+  const {id:binding_id} = await post('owner',enroll);
+  await post('owner',enroll,422);
+  const lookup = {intent:{channel_id,action:'binding',binding_id}};
+  assert.equal((await post('approver',lookup)).public_key,getPublicKey(device));
+  await post('approver',{intent:{...lookup.intent,channel_id:other.id}},404);
+  async function assign(binding_id,previous_id) {
+    const payload = {[field]:'Reviewed',assigned_device_id:binding_id,subject_id};
+    const version_id = id(), decision_id = id();
+    const data = {version_id,grant_id:grant,payload_sha256:digest(payload)};
+    await insert('writer','editions',version_id,{payload});
+    await insert('approver','decisions',decision_id,data);
+    const pin = {channel_id,subject_id,binding_id,family:'decisions',subject_field:'subject_id',decision_id,...data};
+    const intent = {...pin,action:'assign',previous_id};
+    await post('writer',{intent},404);
+    const assigned = await post('owner',{intent});
+    return {...pin,action:'claim',previous_id:assigned.id,occurrence_id:id()};
+  }
+  const claim = await assign(binding_id,null);
+  const worker = (intent,key=device,age=0) => signed('reader',intent,key,age);
+  const request = worker(claim);
+  await post('reader',{intent:claim},404);
+  await post('reader',worker(claim,wrong),404);
+  await post('writer',signed('writer',claim,device),404);
+  await post('reader',worker(claim,device,120),409);
+  await post('reader',request,404,{...as('reader'),workspace:id()});
+  await post('reader',request,409,{...as('reader'),app:actors.app.npub});
+  await post('reader',worker({...claim,channel_id:other.id}),409);
+  await post('reader',{...request,intent:{...claim,occurrence_id:id()}},404);
+  for(const field of ['version_id','decision_id','grant_id','binding_id','payload_sha256'])
+    await post('reader',worker({...claim,[field]:field==='payload_sha256'?'0'.repeat(64):id()}),404);
+  const race = await Promise.all([request,request].map(body=>post('reader',body,0)));
+  assert.deepEqual(race.map(x=>x.status).sort(),[200,409]);
+  const winner = race.find(x=>x.status===200);
+  assert.equal(Date.parse(winner.expires_at)-Date.parse(winner.recorded_at),120000);
+  const renew = {...claim,action:'renew',previous_id:winner.id};
+  await post('reader',worker(renew,wrong),404);
+  const renewed = await post('reader',worker(renew));
+  await post('reader',worker(renew),409);
+  const complete = {...renew,action:'complete',result_sha256:hash('result'),previous_id:renewed.id};
+  await post('reader',worker(complete,wrong),404);
+  const {execution} = await tower('src/app-data/execution.ts');
+  let published = false;
+  const publish = async () => { published = true; throw Error('rollback publication'); };
+  await assert.rejects(execution(as('reader'),worker({...complete,previous_id:winner.id}),publish),/execution_conflict/);
+  assert.equal(published,false);
+  await assert.rejects(execution(as('reader'),worker(complete),publish),/rollback publication/);
+  assert.equal(published,true);
+  await assert.rejects(execution(as('reader'),worker(complete),async tx=>{
+    // Verify a publication inside the same transaction sees the current fence.
+    const [event] = await tx`SELECT action FROM nstack_app.execution_events WHERE previous_id=${renewed.id}`;
+    assert.equal(event.action,'complete');
+    throw Error('rolled back together');
+  }),/rolled back together/);
+  const done = await post('reader',worker(complete));
+  await post('reader',worker(complete),409);
+  await post('reader',worker({...claim,previous_id:done.id}),422);
+  const another = {...claim,previous_id:done.id,occurrence_id:id()};
+  const lease = await post('reader',worker(another));
+  // Only the disposable cluster administrator can force the deadline into the past.
+  await sql`UPDATE nstack_app.execution_events SET expires_at=clock_timestamp()-interval '1 second' WHERE id=${lease.id}`;
+  const expired = {...another,action:'renew',previous_id:lease.id};
+  await post('reader',worker(expired),409);
+  await post('reader',worker({...expired,action:'complete',result_sha256:hash('result')}),409);
+  await post('reader',worker({...another,previous_id:lease.id}),409);
+  const second = (await post('owner',signed('owner',enrollment(wrong),wrong))).id;
+  const moved = await assign(second,lease.id);
+  await post('reader',worker(expired),409);
+  await post('reader',worker(moved),404);
+  const active = await post('reader',worker(moved,wrong));
+  const pending = worker({...moved,action:'renew',previous_id:active.id},wrong);
+  const [,concurrent] = await Promise.all([
+    post('owner',{intent:{action:'revoke',channel_id,binding_id:second}}),
+    post('reader',pending,0)]);
+  assert.ok([200,404].includes(concurrent.status));
+  await post('approver',{intent:{...lookup.intent,binding_id:second}},404);
+  const previous_id = concurrent.id??active.id;
+  await post('reader',worker({...moved,previous_id,action:'complete',result_sha256:hash('result')},wrong),404);
+  const beforeCancel = await assign(binding_id,previous_id);
+  const running = await post('reader',worker(beforeCancel));
+  const cancelled = await post('owner',{intent:{action:'cancel',channel_id,subject_id,previous_id:running.id}});
+  await post('reader',worker({...beforeCancel,action:'renew',previous_id:running.id}),409);
+  const final = await assign(binding_id,cancelled.id);
+  await revoke('approver','decisions',final.decision_id);
+  await post('reader',worker(final),404);
+  assert.equal((await post('reader',{intent:{channel_id,subject_id,action:'inspect'}})).head.id,final.previous_id);
+  const live = await assign(binding_id,final.previous_id);
+  const held = await post('reader',worker(live));
+  return async () => {
+    await post('reader',worker({...live,previous_id:held.id,action:'renew'}),404);
+    await post('reader',worker({...live,previous_id:held.id,action:'complete',result_sha256:hash('result')}),404);
+  };
 }

@@ -3,6 +3,7 @@ import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { requireNip98AuthResolved } from '../auth';
 import { AppDbError } from '../services/app-db';
+import { execution } from '../app-data/execution';
 import * as service from '../app-data/service';
 export const appDataRouter=new Hono();
 appDataRouter.use('*',bodyLimit({maxSize:1_000_000,onError:c=>c.json({code:'request_too_large'},413)}));
@@ -24,7 +25,8 @@ appDataRouter.all('/:workspaceId/apps/:appNpub/*',async c=>{
  try {
   const body=['GET','HEAD'].includes(method)?{}:await c.req.json();
   let result:any;
-  if(suffix==='installation'&&method==='POST')result=await service.install(ctx,body);
+  if(suffix==='execution'&&method==='POST'){c.header('Cache-Control','no-store');result=await execution(ctx,body);}
+  else if(suffix==='installation'&&method==='POST')result=await service.install(ctx,body);
   else if(suffix==='installation'&&method==='GET')result=await service.installationStatus(ctx);
   else if(suffix==='installation/preview'&&method==='POST')result=await service.previewInstallation(ctx,body);
   else if(suffix==='registration'&&method==='POST')result=await service.registration(ctx);
