@@ -4,7 +4,7 @@ import { isE1EncryptedWorkspace } from '../services/workspace-e1-presence';
 import { verifyRole, type Db } from './connections';
 import { lockAppContext, permission, type Context } from './service';
 import { normalizeWorkspaceContext } from './workspace-context';
-import { authenticate, transition, requireLiveFence, type ExecutionRequest, type ExecutionIntent } from './execution';
+import { receiptProof, transition, requireLiveFence, type ExecutionRequest, type ExecutionIntent } from './execution';
 import { digest, fields, fail } from './manifest';
 import { multipart } from './multipart';
 import { streamMultipart } from './multipart-read';
@@ -64,7 +64,6 @@ export async function executionStorage(ctx:Context,body:ExecutionStorageRequest,
      (action==='create'?d.object_id!==undefined:!uuid(d.object_id))) return fail('invalid_publication');
   const {object_id,size_bytes,...pins}=d;
   const request:ExecutionRequest=action==='complete'?{intent:d,proof:body.proof}:{intent:pins};
-  if(action==='complete'&&typeof body.proof?.id!=='string') return deny();
   const identity={size_bytes,sha256_hex:d.result_sha256};
   const input=action==='complete'?identity:body.input;
   if(action==='create') fields(input,['file_name','content_type','client_mutation_id']);
@@ -81,16 +80,14 @@ export async function executionStorage(ctx:Context,body:ExecutionStorageRequest,
          !await permission(sql,ctx,w,'channel.write',d.channel_id)) return deny();
       // A committed receipt can be replayed after the head moves. No new
       // publication can pass transition() with an already spent predecessor.
-      const [receipt]=action==='complete'?await sql`SELECT intent,
-        (SELECT intent->>'public_key' FROM nstack_app.execution_events WHERE id=e.binding_id AND action='enroll') AS key
+      const verified=action==='complete'?await receiptProof(sql,ctx,w.tower_service_npub,actor.id,request):null;
+      const [receipt]=verified?await sql`SELECT intent
         FROM nstack_app.execution_events e
         WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND channel_id=${d.channel_id}
         AND actor_id=${actor.id} AND previous_id=${d.previous_id} AND action='complete'
-        AND proof_id=${body.proof!.id}`:[];
+        AND proof_id=${verified.id}`:[];
       let deadline;
-      if(receipt && digest(receipt.intent)===digest(d)) {
-        authenticate(ctx,w.tower_service_npub,request,receipt.key);
-      } else {
+      if(!receipt || digest(receipt.intent)!==digest(d)) {
         deadline=await transition(sql,ctx,w,actor,request,undefined,true);
       }
       await sql`RESET ROLE`;

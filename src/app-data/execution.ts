@@ -1,22 +1,29 @@
-import { createHash } from 'node:crypto';
+import { nativeCanonicalJson } from '../services/app-db-native';
+import { createHash, ECDH, verify } from 'node:crypto';
 import { nip19, verifyEvent, type Event } from 'nostr-tools';
 import { active, permission, readPhysical, transaction, verifyBinding, type Context } from './service';
 import { digest, fail, fields } from './manifest';
 import type { Db } from './connections';
+
+const suite = 'p256-sha256-v2';
+export type P256Proof = {device_suite:typeof suite; created_at:number; nonce:string; sig:string};
+export type ExecutionProof = Event | P256Proof;
+type Enrollment = {action:'enroll'; executor_id:string; public_key:string; verified_fingerprint:string}
+  & ({device_suite?:never} | {device_suite:typeof suite});
 
 type Pin = {
   subject_id:string; subject_field:string; binding_id:string; family:string; decision_id:string;
   version_id:string; grant_id:string; payload_sha256:string; previous_id:string|null;
 };
 export type ExecutionIntent = {channel_id:string} & (
-  | {action:'enroll'; executor_id:string; public_key:string; verified_fingerprint:string}
+  | Enrollment
   | {action:'revoke'; binding_id:string}
   | {action:'binding'; binding_id:string}
   | {action:'inspect'; subject_id:string}
   | {action:'cancel'; subject_id:string; previous_id:string}
   | (Pin & ({action:'assign'} | {action:'claim'|'renew'; occurrence_id:string} | {action:'complete'; occurrence_id:string; result_sha256:string;object_id?:string;size_bytes?:number}))
 );
-export type ExecutionRequest = {intent:ExecutionIntent; proof?:Event};
+export type ExecutionRequest = {intent:ExecutionIntent; proof?:ExecutionProof};
 
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 const hex = /^[0-9a-f]{64}$/;
@@ -29,7 +36,13 @@ function validate(body:ExecutionRequest) {
   const d = body.intent;
   const keys = ['action','channel_id'];
   switch(d?.action) {
-    case 'enroll': keys.push('public_key','verified_fingerprint','executor_id'); break;
+    case 'enroll':
+      keys.push('public_key','verified_fingerprint','executor_id');
+      if('device_suite' in d) {
+        if(d.device_suite!==suite) return fail('invalid_execution');
+        keys.push('device_suite');
+      }
+      break;
     case 'binding': case 'revoke': keys.push('binding_id'); break;
     case 'inspect': keys.push('subject_id'); break;
     case 'cancel': keys.push('subject_id','previous_id'); break;
@@ -45,6 +58,11 @@ function validate(body:ExecutionRequest) {
   fields(d,keys);
   for(const key of keys) {
     const v = (d as any)[key];
+    if(key==='device_suite') continue;
+    if(key==='public_key' && 'device_suite' in d) {
+      if(typeof v!=='string'||!/^04[0-9a-f]{128}$/.test(v)) fail('invalid_execution');
+      continue;
+    }
     if(key==='previous_id' && d.action==='assign' && v===null) continue;
     if(key==='size_bytes' && Number.isSafeInteger(v) && v>8388608) continue;
     if(key==='size_bytes') fail('invalid_size');
@@ -60,14 +78,53 @@ export function executionDigest(ctx:Context,tower:string,intent:ExecutionIntent)
   return digest(['nstack.execution.v1',tower,ctx.workspace,ctx.app,ctx.actor,intent]);
 }
 
-export function authenticate(ctx:Context,tower:string,body:ExecutionRequest,key:string) {
-  // Never accept a cached nostr-tools verification result from a caller.
-  const proof = body.proof && JSON.parse(JSON.stringify(body.proof));
-  if(!proof || proof.pubkey!==key || proof.kind!==27236 ||
-     !Number.isSafeInteger(proof.created_at) || !Array.isArray(proof.tags) || proof.tags.length ||
-     proof.content!==executionDigest(ctx,tower,body.intent)) return deny();
-  try { if(verifyEvent(proof)) return; } catch {}
+const order = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n;
+// SubjectPublicKeyInfo header for id-ecPublicKey with named curve prime256v1.
+const spki = Buffer.from('3059301306072a8648ce3d020106082a8648ce3d030107034200','hex');
+
+export function authenticate(ctx:Context,tower:string,body:ExecutionRequest,binding:Enrollment) {
+  const key = binding.public_key;
+  const proof = body.proof;
+  if(!proof || typeof proof!=='object' || !Number.isSafeInteger(proof.created_at)) return deny();
+  try {
+    if('device_suite' in binding) {
+      if(binding.device_suite!==suite || !('device_suite' in proof) || proof.device_suite!==suite ||
+         Object.keys(proof).length!==4 || typeof proof.nonce!=='string' || !hex.test(proof.nonce) ||
+         typeof proof.sig!=='string' || !/^[0-9a-f]{128}$/.test(proof.sig) || !/^04[0-9a-f]{128}$/.test(key))
+        return deny();
+      const raw = Buffer.from(key,'hex');
+      if(!raw.equals(ECDH.convertKey(raw,'prime256v1') as Buffer) ||
+         createHash('sha256').update(raw).digest('hex')!==binding.verified_fingerprint) return deny();
+      const r = BigInt('0x'+proof.sig.slice(0,64)), s = BigInt('0x'+proof.sig.slice(64));
+      if(r<1n || r>=order || s<1n || s>order/2n) return deny();
+      const message = Buffer.from(nativeCanonicalJson(['nstack.execution.v2',suite,tower,ctx.workspace,
+        ctx.app,ctx.actor,binding.verified_fingerprint,proof.created_at,proof.nonce,body.intent]));
+      if(!verify('sha256',message,{key:Buffer.concat([spki,raw]),format:'der',type:'spki',
+        dsaEncoding:'ieee-p1363'},Buffer.from(proof.sig,'hex'))) return deny();
+      return {id:'p256-v2.'+createHash('sha256').update(message).digest('hex'),created_at:proof.created_at};
+    }
+    // Never accept a cached nostr-tools verification result from a caller.
+    const event = JSON.parse(JSON.stringify(proof));
+    fields(event,['id','pubkey','kind','created_at','tags','content','sig']);
+    if(hex.test(key) && event.pubkey===key && event.kind===27236 &&
+       Array.isArray(event.tags) && !event.tags.length &&
+       event.content===executionDigest(ctx,tower,body.intent) && verifyEvent(event))
+      return {id:event.id,created_at:event.created_at};
+  } catch { /* malformed key, event or signature */ }
   return deny();
+}
+
+// Historical verification may read a revoked enrollment. Only transition can
+// authorize a new publication, with a live binding and unspent predecessor.
+export async function receiptProof(sql:Db,ctx:Context,tower:string,actorId:string,body:ExecutionRequest) {
+  validate(body);
+  const d=body.intent;
+  if(d.action!=='complete') return deny();
+  const [binding]=await sql`SELECT intent FROM nstack_app.execution_events
+    WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND channel_id=${d.channel_id}
+    AND action='enroll' AND id=${d.binding_id}`;
+  if(binding?.intent.executor_id!==actorId) return deny();
+  return authenticate(ctx,tower,body,binding.intent);
 }
 
 async function checkDecision(sql:Db,ctx:Context,w:any,d:Pin & {channel_id:string}) {
@@ -114,6 +171,7 @@ export async function transition(sql:Db,ctx:Context,w:any,actor:any,body:Executi
     const admin = ['enroll','revoke','assign','cancel'].includes(d.action);
     if(admin && !await permission(sql,ctx,w,'channel.grants.manage',channel)) return deny();
     let head;
+    let verified:ReturnType<typeof authenticate>|undefined;
     if('subject_id' in d) {
       [head] = await sql`SELECT id,intent,expires_at,recorded_at FROM nstack_app.execution_events
         WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND channel_id=${channel}
@@ -125,9 +183,9 @@ export async function transition(sql:Db,ctx:Context,w:any,actor:any,body:Executi
       const fingerprint = createHash('sha256').update(Buffer.from(d.public_key,'hex')).digest('hex');
       const [member] = await sql`SELECT 1 FROM flightdeck_pg_workspace_memberships
         WHERE workspace_id=${ctx.workspace} AND actor_id=${d.executor_id}`;
-      const [shared] = await sql`SELECT 1 FROM flightdeck_pg_actors WHERE npub=${nip19.npubEncode(d.public_key)}`;
+      const [shared] = d.device_suite===suite ? [] : await sql`SELECT 1 FROM flightdeck_pg_actors WHERE npub=${nip19.npubEncode(d.public_key)}`;
       if(!member || shared || actor.id===d.executor_id || fingerprint!==d.verified_fingerprint) return deny();
-      authenticate(ctx,w.tower_service_npub,body,d.public_key);
+      verified=authenticate(ctx,w.tower_service_npub,body,d);
     } else if(d.action!=='cancel') {
       const [binding] = await sql`SELECT intent FROM nstack_app.execution_events
         WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND channel_id=${channel}
@@ -147,7 +205,7 @@ export async function transition(sql:Db,ctx:Context,w:any,actor:any,body:Executi
           if(mapping && mapping.field!==d.subject_field) return deny();
         } else {
           if(actor.id!==binding.intent.executor_id) return deny();
-          if(!preflight || body.proof!==undefined) authenticate(ctx,w.tower_service_npub,body,binding.intent.public_key);
+          if(!preflight || body.proof!==undefined) verified=authenticate(ctx,w.tower_service_npub,body,binding.intent);
           const last = head?.intent;
           if(!last || pins.some(k=>last[k] !== (d as any)[k])) return stale();
           if(d.action==='claim') {
@@ -161,7 +219,7 @@ export async function transition(sql:Db,ctx:Context,w:any,actor:any,body:Executi
       return requireLiveFence(sql,d.previous_id);
     }
     const [event] = await sql`SELECT id,recorded_at,expires_at FROM nstack_app.append_execution(
-      ${ctx.workspace},${ctx.app},${channel},${actor.id},${sql.json(d)},${body.proof?.id??null},${body.proof?.created_at??null})`;
+      ${ctx.workspace},${ctx.app},${channel},${actor.id},${sql.json(d)},${verified?.id??null},${verified?.created_at??null})`;
     if(!event?.id) return stale();
     if(publish && d.action==='complete') {
       await publish(sql,d);

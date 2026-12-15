@@ -30,10 +30,10 @@ membership and channel.read. Every intent includes action and channel_id.
 IDs are canonical lowercase UUIDs, digests lowercase SHA-256 hex. No extra
 intent fields. See ExecutionIntent and scripts/test-channel-approval.mjs.
 
-1. Generate a separate secp256k1 key on the installation using device-only
+1. Generate a separate P-256 or legacy secp256k1 key on the installation using device-only
    protected storage and a non-exporting signer. Never sync, reuse an actor key
    or trust advertised metadata. The custodian verifies the SHA-256 fingerprint
-   of the raw 32-byte x-only public key through an independent channel. The
+   of the raw public key, suite, executor and scope independently. The
    signed enrollment attests that comparison. The service can verify the match
    and possession, but cannot attest hardware custody or human verification.
 2. An independent channel.grants.manage custodian submits enroll with
@@ -41,7 +41,7 @@ intent fields. See ExecutionIntent and scripts/test-channel-approval.mjs.
    verified_fingerprint. The installation signs for that custodian. The returned
    random id is the immutable binding revision. A key may enroll once in that
    workspace/app/channel. A channel reader can use binding with binding_id to
-   inspect the current executor, key and fingerprint. Revoke with revoke and
+   inspect the current executor, suite (absent for legacy), key and fingerprint. Revoke with revoke and
    binding_id as custodian. Revocation is permanent and invalidates leases.
    Key loss requires fresh enrollment, edition, approval and assignment.
 3. Put this binding ID in assigned_device_id and a stable subject UUID in a
@@ -57,9 +57,58 @@ intent fields. See ExecutionIntent and scripts/test-channel-approval.mjs.
    in one channel. Reassignment requires a fresh approved edition naming
    the intended binding. It immediately fences the former producer.
 
-## Protocol
+## Installation proofs
 
-Enroll, claim, renew and complete also require a fresh Nostr event signed by
+Enroll, claim, renew and complete require the installation signature in addition
+to NIP-98. For new writes the database checks created_at against its clock
+with a maximum absolute difference of 60 seconds. Device possession grants
+no actor permissions. Only enroll selects a suite. Later operations use the
+immutable enrollment identified by binding_id in the workspace, app and
+channel. Never add suite overrides to subsequent intents.
+
+### P-256 v2
+
+Add `device_suite: "p256-sha256-v2"` to the enrollment intent. Encode public_key
+as lowercase hex of the uncompressed SEC1 point (04 followed by two 32-byte
+big-endian coordinates). verified_fingerprint is lowercase hex SHA-256 of those
+65 bytes. Proof contains exactly device_suite (same value), created_at (integer
+Unix seconds), nonce (32 fresh random bytes as lowercase hex) and sig (64 bytes
+as lowercase hex). Construct M as UTF-8 of this compact JSON array, substituting
+the actual values, numeric timestamp and full intent object.
+
+```json
+["nstack.execution.v2","p256-sha256-v2","<tower_service_npub>","<workspace UUID>","<app npub>","<actual NIP-98 signer npub>","<verified_fingerprint>",1780000000,"<nonce>",{"action":"..."}]
+```
+
+Use nativeDigest serialization before hashing. Sort object keys recursively
+by JS UTF-16 code units, preserve array order, use JSON.stringify escaping
+and safe integers. Include every pin and any object_id, size_bytes and
+result_sha256. Sign M once with ECDSA SHA-256. For SecKey use
+`ecdsaSignatureMessageX962SHA256` on M. Strictly decode X9.62 DER locally,
+reject noncanonical or trailing bytes and out-of-range scalars, and replace
+s with min(s, n-s) for P-256 order n. Send fixed-width big-endian r || s
+(P1363, 32 bytes each including leading zeros). The server requires
+1 ≤ r < n and 1 ≤ s ≤ floor(n/2). DER and prehashed message inputs fail.
+
+The proof ID is `p256-v2.` followed by lowercase hex SHA-256(M). A second
+signature over M spends the same ID. A client nonce gives no server-issued
+liveness guarantee. See [public vector](../../tests/fixtures/execution-p256-v2.json)
+and run `swift scripts/check-execution-vector.swift` for a short DER r and
+high s converted to the wire form. The timestamp is fixed for offline tests.
+
+Roll out the server first. Refuse missing or mismatched v2 support, including
+an old server. Never retry with v1. Stop the producer, reconcile effects,
+permanently revoke the old binding, enroll a fresh key independently and
+approve a new immutable edition before assigning with the current fence.
+Disable v2 producers before rollback. Keep history and never restore a lease.
+Hardware-required deployments must restrict assignments through trusted
+policy and independent key-bound attestation. Suite choice alone cannot
+establish hardware provenance.
+
+### Legacy v1
+
+Omit device_suite entirely and use a 32-byte x-only secp256k1 public key.
+Explicit null and unknown suites fail. Legacy operations require a Nostr event signed by
 the installation, kind 27236, empty tags, created_at within 60 seconds of
 database time. Its content is the App Data canonical digest of this array
 
@@ -70,6 +119,8 @@ database time. Its content is the App Data canonical digest of this array
 Replace the last object with the complete intent. Use recursive key sorting,
 preserve array order and hash UTF-8 JavaScript JSON. Proof IDs are single-use.
 The outer actor signature covers the proof as well.
+
+## Execution actions
 
 - inspect takes subject_id. It returns head with id, intent, recorded_at and
   expires_at or null. A head is history and confers no authority. Inspect
@@ -135,7 +186,8 @@ Only signed part PUTs leave the service. Encrypted workspaces are unsupported.
    completed means success. Retry verifying with the same body. Reconcile
    uncertain delivery with inspect and the exact signed request. An identical
    committed proof returns its existing receipt under current channel access,
-   even after the head moves. A fresh proof is required if the original expires
+   even after head movement, expiry or revocation. Recovery verifies the original
+   enrollment and proof again and confers no new publication authority. A fresh proof is required if the original expires
    before commit. Never infer success from an S3 operation.
 4. Send `{action:"read",channel_id,object_id}` as a current channel reader in the
    same workspace and app. The response is a no-store binary attachment with

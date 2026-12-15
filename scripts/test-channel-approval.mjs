@@ -5,8 +5,9 @@ import { execFileSync } from 'node:child_process';
 import { randomUUID as id, randomBytes } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { nip19, generateSecretKey, getPublicKey, finalizeEvent } from 'nostr-tools';
+import vector from '../tests/fixtures/execution-p256-v2.json' with { type: 'json' };
 import first from '../tests/fixtures/ambulando-app-data.release.v5.2.json' with { type: 'json' };
 import second from '../tests/fixtures/ambulando-app-data.release.v5.3.json' with { type: 'json' };
 
@@ -63,6 +64,14 @@ try {
 }
 
 async function fixture() {
+  const {authenticate}=await tower('src/app-data/execution.ts');
+  const {ctx,tower:serviceKey,intent,proof,enrollment,message,sha256}=vector;
+  assert.equal(createHash('sha256').update(message).digest('hex'),sha256);
+  assert.deepEqual(authenticate(ctx,serviceKey,{intent,proof},enrollment),
+    {id:vector.id,created_at:proof.created_at});
+  for(const device_suite of [null,undefined,'unknown']) {
+    assert.throws(()=>authenticate(ctx,serviceKey,{intent,proof},{...enrollment,device_suite}),/unavailable/);
+  }
   const mode = 'channel';
   const url = admin.replace(/postgres$/, mode);
   execFileSync('createdb', ['-h', '127.0.0.1', '-p', String(port), '-U', 'postgres', mode], { env: { ...process.env, PGPASSWORD: password } });
@@ -331,9 +340,31 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
   const {executionDigest} = await tower('src/app-data/execution.ts');
   const now = () => Math.floor(Date.now()/1000);
   const hash = bytes => createHash('sha256').update(bytes).digest('hex');
-  const device = generateSecretKey(), wrong = generateSecretKey();
+  const v2 = field==='invoice';
+  const suite = 'p256-sha256-v2';
+  const order = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n;
+  const scalar = n=>n.toString(16).padStart(64,'0');
+  const generate = ()=>v2?generateKeyPairSync('ec',{namedCurve:'prime256v1'}):generateSecretKey();
+  const publicHex = key=>v2?key.publicKey.export({format:'der',type:'spki'}).subarray(-65).toString('hex'):getPublicKey(key);
+  const device = generate(), wrong = generate();
+  function signMessage(message,key=device) {
+    const bytes=sign('sha256',message,{key:key.privateKey,dsaEncoding:'ieee-p1363'}).toString('hex');
+    const s=BigInt('0x'+bytes.slice(64));
+    return bytes.slice(0,64)+scalar(s>order/2n?order-s:s);
+  }
+  function challenge(role,intent,key,proof) {
+    const {workspace,app,actor}=as(role);
+    return ['nstack.execution.v2',suite,actors.tower.npub,workspace,app,actor,
+      hash(Buffer.from(publicHex(key),'hex')),proof.created_at,proof.nonce,
+      Object.fromEntries(Object.entries(intent).sort(([a],[b])=>a<b?-1:a>b?1:0))];
+  }
   const channel_id = channel.id, subject_id = id();
   function signed(role,intent,key,age=0) {
+    if(v2) {
+      const proof={device_suite:suite,created_at:now()-age,nonce:randomBytes(32).toString('hex')};
+      proof.sig=signMessage(Buffer.from(JSON.stringify(challenge(role,intent,key,proof))),key);
+      return {intent,proof};
+    }
     const content = executionDigest(as(role),actors.tower.npub,intent);
     return {intent,proof:finalizeEvent({kind:27236,created_at:now()-age,tags:[],content},key)};
   }
@@ -354,17 +385,28 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
     return {...result,status:response.status};
   }
   const enrollment = key => ({channel_id,action:'enroll',executor_id:actors.reader.id,
-    public_key:getPublicKey(key),verified_fingerprint:hash(Buffer.from(getPublicKey(key),'hex'))});
+    ...(v2?{device_suite:suite}:{}),public_key:publicHex(key),verified_fingerprint:hash(Buffer.from(publicHex(key),'hex'))});
   const enroll = signed('owner',enrollment(device),device);
   await post('owner',enroll,401,as('owner'),true);
   await post('reader',signed('reader',enrollment(device),device),404);
   await post('owner',signed('owner',{...enrollment(device),executor_id:actors.owner.id},device),404);
   await post('owner',signed('owner',enrollment(device),wrong),404);
   await post('owner',signed('owner',{...enrollment(device),verified_fingerprint:'0'.repeat(64)},device),404);
+  for(const device_suite of [null,'unknown']) await post('owner',{...enroll,intent:{...enroll.intent,device_suite}},400);
+  if(v2) {
+    const {device_suite,...stripped}=enroll.intent;
+    await post('owner',{...enroll,intent:stripped},400);
+    for(const public_key of ['04'+'00'.repeat(64),'04'+'ff'.repeat(64)]) {
+      await post('owner',{...enroll,intent:{...enroll.intent,public_key,
+        verified_fingerprint:hash(Buffer.from(public_key,'hex'))}},404);
+    }
+  } else await post('owner',{...enroll,proof:{...enroll.proof,device_suite:suite}},404);
   const {id:binding_id} = await post('owner',enroll);
   await post('owner',enroll,422);
   const lookup = {intent:{channel_id,action:'binding',binding_id}};
-  assert.equal((await post('approver',lookup)).public_key,getPublicKey(device));
+  const binding=await post('approver',lookup);
+  assert.equal(binding.public_key,publicHex(device));
+  assert.equal(binding.device_suite,v2?suite:undefined);
   await post('approver',{intent:{...lookup.intent,channel_id:other.id}},404);
   async function assign(binding_id,previous_id) {
     const payload = {[field]:'Reviewed',assigned_device_id:binding_id,subject_id};
@@ -382,9 +424,35 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
   const worker = (intent,key=device,age=0) => signed('reader',intent,key,age);
   const request = worker(claim);
   await post('reader',{intent:claim},404);
+  await post('reader',worker(claim,device,-62),409);
+  await post('reader',worker(claim,device,61),409);
+  await post('reader',{...request,intent:{...claim,device_suite:suite}},400);
+  if(v2) {
+    const p=request.proof;
+    const r=p.sig.slice(0,64), s=p.sig.slice(64);
+    const m=challenge('reader',claim,device,p);
+    const bytes=Buffer.from(JSON.stringify(m));
+    for(const patch of [{id:'forged'},{device_suite:undefined},{device_suite:null},{device_suite:'legacy'},
+      {nonce:undefined},{nonce:'A'.repeat(64)},{nonce:randomBytes(32).toString('hex')},
+      {created_at:p.created_at+1},{created_at:0.5},{sig:r+scalar(order-BigInt('0x'+s))},
+      {sig:scalar(0n)+s},{sig:scalar(order)+s},{sig:r+scalar(0n)},
+      {sig:sign('sha256',bytes,device.privateKey).toString('hex')},
+      {sig:signMessage(Buffer.from(hash(bytes),'hex'))}])
+      await post('reader',{intent:claim,proof:{...p,...patch}},404);
+    for(const index of [2,3,4,5,6,9]) {
+      const altered=m.slice();
+      altered[index]=index===9?{...m[9],action:'renew'}:id();
+      await post('reader',{intent:claim,proof:{...p,sig:signMessage(Buffer.from(JSON.stringify(altered)))}},404);
+    }
+  }
   await post('reader',worker(claim,wrong),404);
   await post('writer',signed('writer',claim,device),404);
   await post('reader',worker(claim,device,120),409);
+  if(v2) {
+    const legacy=generateSecretKey();
+    const content=executionDigest(as('reader'),actors.tower.npub,claim);
+    await post('reader',{intent:claim,proof:finalizeEvent({kind:27236,created_at:now(),tags:[],content},legacy)},404);
+  }
   await post('reader',request,404,{...as('reader'),workspace:id()});
   await post('reader',request,409,{...as('reader'),app:actors.app.npub});
   await post('reader',worker({...claim,channel_id:other.id}),409);
@@ -395,6 +463,12 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
   assert.deepEqual(race.map(x=>x.status).sort(),[200,409]);
   const winner = race.find(x=>x.status===200);
   assert.equal(Date.parse(winner.expires_at)-Date.parse(winner.recorded_at),120000);
+  if(v2) {
+    const bytes=Buffer.from(JSON.stringify(challenge('reader',claim,device,request.proof)));
+    const [row]=await sql`SELECT proof_id FROM nstack_app.execution_events WHERE id=${winner.id}`;
+    assert.equal(row.proof_id,'p256-v2.'+hash(bytes));
+    await post('reader',{intent:claim,proof:{...request.proof,sig:signMessage(bytes)}},409);
+  }
   const renew = {...claim,action:'renew',previous_id:winner.id};
   await post('reader',worker(renew,wrong),404);
   const renewed = await post('reader',worker(renew));
@@ -414,13 +488,18 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
     assert.equal(event.action,'complete');
     throw Error('rolled back together');
   }),/rolled back together/);
+  function resign({intent,proof}) {
+    const message=JSON.stringify(challenge('reader',intent,device,proof));
+    return {...proof,sig:signMessage(Buffer.from(message))};
+  }
   const done = testPort
-    ? await checkStorage({sql,worker,post,as,actors,complete,other,hash,field})
+    ? await checkStorage({sql,worker,resign,post,as,actors,complete,other,hash,field})
     : await post('reader',worker(complete));
   await post('reader',worker(complete),409);
   await post('reader',worker({...claim,previous_id:done.id}),422);
   const another = {...claim,previous_id:done.id,occurrence_id:id()};
   const lease = await post('reader',worker(another));
+  if(testPort) await done.recover();
   // Only the disposable cluster administrator can force the deadline into the past.
   await sql`UPDATE nstack_app.execution_events SET expires_at=clock_timestamp()-interval '1 second' WHERE id=${lease.id}`;
   const expired = {...another,action:'renew',previous_id:lease.id};
@@ -457,10 +536,14 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
     if(staged) await post('reader',{action:'complete',...worker({...stage.intent,object_id:staged.object_id})},404);
     await post('reader',worker({...live,previous_id:held.id,action:'renew'}),404);
     await post('reader',worker({...live,previous_id:held.id,action:'complete',result_sha256:hash('result')}),404);
+    if(staged) {
+      await post('owner',{intent:{action:'revoke',channel_id,binding_id}});
+      await done.recover();
+    }
   };
 }
 
-async function checkStorage({sql,worker,post,as,actors,complete,other,hash,field}) {
+async function checkStorage({sql,worker,resign,post,as,actors,complete,other,hash,field}) {
   const {workspace}=as('reader');
   const {channel_id,subject_id}=complete;
   const {head}=await tower('src/app-data/multipart-provider.ts');
@@ -524,6 +607,7 @@ async function checkStorage({sql,worker,post,as,actors,complete,other,hash,field
   assert.equal((await inspect()).id,pins.previous_id);
   assert.equal((await sql`SELECT FROM v4_storage_objects WHERE id=${object_id}`).length,0);
   await sql.unsafe('DROP TRIGGER lose_fence ON nstack_resource_uploads; DROP FUNCTION expire_at_commit()');
+  await call({...request,...worker(request.intent,undefined,65)},409);
   const race=await Promise.all([call(request),call(request)]);
   assert(race.some(x=>x.state==='completed'));
   assert.equal((await call(request)).state,'completed');
@@ -547,5 +631,22 @@ async function checkStorage({sql,worker,post,as,actors,complete,other,hash,field
   await post('reader',read,404,{...as('reader'),workspace:id()});
   assert.equal(hash(await post('approver',read)),pins.result_sha256);
   console.log(field,'verified private multipart passed');
-  return inspect();
+  return {...await inspect(),recover:async()=>{
+    // Simulate a lost response, then a delayed retry with expired staging
+    // and no remaining publication authority on this predecessor.
+    await sql`UPDATE nstack_resource_uploads SET expires_at=now() WHERE object_id=${object_id}`;
+    await sql`DELETE FROM flightdeck_pg_permission_grants WHERE workspace_id=${workspace}
+      AND resource_channel_id=${channel_id} AND principal_actor_id=${actors.reader.id} AND permission='channel.write'`;
+    await call(request,404);
+    await sql`INSERT INTO flightdeck_pg_permission_grants(workspace_id,principal_type,principal_actor_id,resource_type,resource_channel_id,permission,created_by_actor_id)
+      VALUES(${workspace},'actor',${actors.reader.id},'channel',${channel_id},'channel.write',${actors.owner.id})`;
+    assert.equal((await call(request)).state,'completed');
+    await call({...request,proof:{...request.proof,sig:'0'.repeat(128)}},404);
+    await call({...request,intent:{...request.intent,size_bytes:bytes.length+1}},404);
+    if(request.proof.device_suite) {
+      assert.equal((await call({...request,proof:resign(request)})).state,'completed');
+      await call({...request,proof:{...request.proof,id:'forged'}},404);
+      await call({...request,...worker(request.intent)},409);
+    }
+  }};
 }

@@ -1,0 +1,43 @@
+{
+  "tower": "npub145sp2f3lxwdll95psgupfzmep0gzhetpguh5af7mg3yce2stv4vq4js6un",
+  "ctx": {
+    "workspace": "058c3499-722e-4a73-b6c5-3c46f4e3d2bb",
+    "app": "npub159evah9wgar5kc2u2n23pfwcf2x75vpja9v9sapsksf48zlr7vesenxlnv",
+    "actor": "npub12ryuft45pddjq6mdnr63d79ccrha988zu448dv69lwfyps395xmsv47u7w"
+  },
+  "enrollment": {
+    "action": "enroll",
+    "channel_id": "846dc673-fef6-4589-aecc-67636fb452b2",
+    "executor_id": "21a55341-fa94-42d0-a981-ae94a1b4d242",
+    "device_suite": "p256-sha256-v2",
+    "public_key": "04c9866697776d0fe68fb9d239381b19a11b051ab3c93a2df1750f164ddf125eeecf5b5b8a8ada09df528822003ee14a60eddece89c302d2ad09d277179d799fd9",
+    "verified_fingerprint": "35bb5a66d9146333f9058e638406c1e167e97cef0f31c28de0c6d27b0a096ac6"
+  },
+  "intent": {
+    "action": "complete",
+    "channel_id": "846dc673-fef6-4589-aecc-67636fb452b2",
+    "subject_field": "subject_id",
+    "family": "decisions",
+    "size_bytes": 8388609,
+    "payload_sha256": "239f59ed55e737c77147cf55ad0c1b030b6d7ee748a7426952f9b852d5a935e5",
+    "result_sha256": "f6a214f7a5fcda0c2cee9660b7fc29f5649e3c68aad48e20e950137c98913a68",
+    "subject_id": "3a389c24-82ea-4db7-8e14-1836dfcd2c8b",
+    "binding_id": "c34e668a-038f-4c26-b7f9-335d0cc36231",
+    "decision_id": "e231888f-9cfe-40e3-973c-10b666138097",
+    "version_id": "b7285d42-859a-402b-ae58-aa08f7aae75b",
+    "grant_id": "a44c276c-d461-4f96-9b27-0346d53a5acc",
+    "previous_id": "61114669-0a1c-40a0-a9e6-8ce2090ead30",
+    "occurrence_id": "538c8ec2-978d-4f04-b299-3ccee1eaa3e7",
+    "object_id": "4e0cdec3-3c85-4db2-9d37-305892bd9f09"
+  },
+  "proof": {
+    "device_suite": "p256-sha256-v2",
+    "created_at": 1780000000,
+    "nonce": "00ababababababababababababababababababababababababababababababab",
+    "sig": "00600789ce8b6f3df82977ccf7384fb77d74db7096472e96f2666fa9c63e88850fe0f8648386a3c98f9e0035cb9daea08f825baecde0f1488191f2c2595600b4"
+  },
+  "message": "[\"nstack.execution.v2\",\"p256-sha256-v2\",\"npub145sp2f3lxwdll95psgupfzmep0gzhetpguh5af7mg3yce2stv4vq4js6un\",\"058c3499-722e-4a73-b6c5-3c46f4e3d2bb\",\"npub159evah9wgar5kc2u2n23pfwcf2x75vpja9v9sapsksf48zlr7vesenxlnv\",\"npub12ryuft45pddjq6mdnr63d79ccrha988zu448dv69lwfyps395xmsv47u7w\",\"35bb5a66d9146333f9058e638406c1e167e97cef0f31c28de0c6d27b0a096ac6\",1780000000,\"00ababababababababababababababababababababababababababababababab\",{\"action\":\"complete\",\"binding_id\":\"c34e668a-038f-4c26-b7f9-335d0cc36231\",\"channel_id\":\"846dc673-fef6-4589-aecc-67636fb452b2\",\"decision_id\":\"e231888f-9cfe-40e3-973c-10b666138097\",\"family\":\"decisions\",\"grant_id\":\"a44c276c-d461-4f96-9b27-0346d53a5acc\",\"object_id\":\"4e0cdec3-3c85-4db2-9d37-305892bd9f09\",\"occurrence_id\":\"538c8ec2-978d-4f04-b299-3ccee1eaa3e7\",\"payload_sha256\":\"239f59ed55e737c77147cf55ad0c1b030b6d7ee748a7426952f9b852d5a935e5\",\"previous_id\":\"61114669-0a1c-40a0-a9e6-8ce2090ead30\",\"result_sha256\":\"f6a214f7a5fcda0c2cee9660b7fc29f5649e3c68aad48e20e950137c98913a68\",\"size_bytes\":8388609,\"subject_field\":\"subject_id\",\"subject_id\":\"3a389c24-82ea-4db7-8e14-1836dfcd2c8b\",\"version_id\":\"b7285d42-859a-402b-ae58-aa08f7aae75b\"}]",
+  "sha256": "de932eaa7bd7a1c2977c499541c3a5bbb0d1eae90ae18cc18d503d7ce5be0102",
+  "id": "p256-v2.de932eaa7bd7a1c2977c499541c3a5bbb0d1eae90ae18cc18d503d7ce5be0102",
+  "der": "3044021f600789ce8b6f3df82977ccf7384fb77d74db7096472e96f2666fa9c63e8885022100f01f079a7c795c377061ffca3462515f2d649efed936ad3c7227d800a30d249d"
+}

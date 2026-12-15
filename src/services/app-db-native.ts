@@ -13,9 +13,12 @@ export function nativeIdentifier(value: string) {
   return `"${value}"`;
 }
 function uuid(value: string) { if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(value)) fail('bad_uuid'); return value; }
-export function nativeDigest(value: unknown): string {
+export function nativeCanonicalJson(value: unknown): string {
   function canonical(v: any): any { return Array.isArray(v) ? v.map(canonical) : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map(k => [k, canonical(v[k])])) : v; }
-  return createHash('sha256').update(JSON.stringify(canonical(value))).digest('hex');
+  return JSON.stringify(canonical(value));
+}
+export function nativeDigest(value: unknown): string {
+  return createHash('sha256').update(nativeCanonicalJson(value)).digest('hex');
 }
 export async function nativeAuthority(ctx: NativeContext, channel: string | null, write: boolean, sql: Db) {
   uuid(ctx.workspace);
