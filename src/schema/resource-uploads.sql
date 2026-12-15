@@ -20,3 +20,7 @@ CREATE TABLE IF NOT EXISTS nstack_resource_parts (
 ALTER TABLE nstack_resource_uploads ADD COLUMN IF NOT EXISTS lease_id uuid;
 ALTER TABLE nstack_resource_uploads ADD COLUMN IF NOT EXISTS lease_until timestamptz;
 CREATE INDEX IF NOT EXISTS resource_upload_cleanup ON nstack_resource_uploads(cleanup_at) WHERE cleanup_at IS NOT NULL;
+-- Private execution preparation. Legacy uploads leave all three fields null.
+ALTER TABLE nstack_resource_uploads ADD COLUMN IF NOT EXISTS prepared_id uuid;
+ALTER TABLE nstack_resource_uploads ADD COLUMN IF NOT EXISTS prepared_version text;
+ALTER TABLE nstack_resource_uploads ADD COLUMN IF NOT EXISTS prepared_etag text;

@@ -199,17 +199,76 @@ Provider assembly and conditional full-stream length and digest checks happen
 outside SQL locks. Final authorization repeats the binding, decision, live grant,
 reviewer access, immutable edition, occurrence and head checks. One transaction
 writes the completion, private resource-bound V4 metadata and upload receipt,
-then checks the lease again. Each renewal fences earlier uploads. Budget upload
+then checks the lease again. For create, each renewal fences earlier uploads. Budget upload
 and verification inside the 120-second lease or restart under a fresh fence.
 There is one object per completion. Concurrent retries can return verifying.
 Corruption queues deletion. Transient failures retain private staging for retry
 until the producer deadline. The multipart sweeper aborts expired sessions and
 removes unpublished bytes after provider leases clear. Keep it running.
 
+### Optional staging across renewals
+
+Use this for a large render or export that might outlast a single lease. Keep
+renewing independently throughout transfer and verification. The existing
+create flow, its request hashes and its original expiry remain unchanged.
+
+1. Send stage in place of create with the same inputs. Preserve the returned
+   object_id and fixed expires_at. The one-hour staging limit never extends.
+   A retry with the same mutation and input under a timely renewal recovers
+   the same reservation. Never change the result digest, size or other pins.
+2. Use sign, status and abort with top-level `staged:true`. Always supply the
+   latest previous_id. Part URLs expire by the signing fence or staging limit.
+   They authorize a specific checksum, length, part and provider upload only.
+   A previously issued URL may still deliver those private bytes until expiry.
+   It cannot write the assembled object or authorize publication.
+3. Send `{action:"prepare",intent}` with object_id, size and all pins. No
+   installation proof is consumed here. The server assembles and streams a
+   specific immutable provider version for SHA-256 verification outside DB
+   locks. Only a current provider lease can record a private preparation.
+   Status or repeated prepare can recover prepared_id. While verifying without
+   prepared_id, back off and retry prepare using the current fence. A crash
+   may require waiting for the five-minute provider lease to lapse.
+4. Add prepared_id to the complete intent and refresh previous_id. Sign that
+   exact intent with the installation and send complete as above. A renewal
+   during publication requires a new proof for the new head. Retry uncertain
+   delivery with the exact original proof first. The completion event,
+   metadata and receipt commit together. Recovery cannot create a new event.
+   A different or missing provider version fails closed at publication and read.
+
+The unique execution_occurrence index admits one claim per workspace, app,
+channel, subject and occurrence, including after expiry. Renew requires a
+live predecessor and unchanged pins. Staging binds the original claim UUID,
+actor, scope, installation revision, decision, approved input, occurrence,
+output digest and size. Only private verification already admitted under a
+provider lease may finish against a newer live renewal of that same claim.
+Expiry, reassignment, cancellation and revocation grant no recovery authority
+for unpublished bytes. The sweeper retires up to 20 expired reservations and
+takes up to 20 cleanup jobs per pass. Each staged cleanup handles up to ten
+versions or markers per attempt and retries incomplete deletion.
+
 ### Activation and rollback
 
-No additional schema migration or manifest version is required over the
-execution and resource-uploads SQL installed by scripts/app-data-install.ts.
+Apply the updated src/schema/resource-uploads.sql before the new server,
+including for readers. The installer adds nullable prepared_id, prepared_version
+and prepared_etag columns without rewriting old receipts. Keep execution.sql
+and its unique indexes. No app manifest or signing suite change is required.
+
+Staging defaults off. Only set NSTACK_EXECUTION_STAGING=versioned-v1 after
+qualifying a private versioned bucket with stable non-null VersionId on
+multipart completion, HEAD and GET, version-specific GET, list versions and
+delete version. Reserve execution-stage/ for this service. Deny other writers
+and version deletion outside cleanup. Do not expire published versions via
+lifecycle rules. Review the effect of bucket versioning on retention of legacy
+deletes. Configure orphan multipart expiry and monitor deferred cleanup.
+No version identity means no preparation. Do not migrate staged objects or
+change bucket identity while uploads or published version references depend
+on it. An ETag by itself cannot establish version identity.
+
+Stop staged producers and resolve uncertain completions before disabling
+staging. Drain private reservations and cleanup with the new server. Retain
+the additive columns, event history and versions. Older readers cannot enforce
+the version pin or recover prepared proofs. After staged publication retain a
+version-aware read and recovery path through any rollback.
 Check that the platform storage connection targets the same database and can
 SET LOCAL ROLE nstack_app_runtime and reset to its storage role. Review privileges
 before enabling this path. Do not give the app runtime platform write privileges.
@@ -223,3 +282,8 @@ Run `./scripts/test-execution-storage.sh` with PostgreSQL 16 tools, Bun and the
 local nstack-seaweedfs:4.55-nstack.1 Docker image. It creates a disposable
 loopback S3 service and runs the approval fixture against disposable PostgreSQL.
 Only the fixture rewrites signed HTTPS PUTs to loopback HTTP.
+
+Use `EXECUTION_SLOW_TEST=1 bash scripts/test-execution-storage.sh` to delay
+two part transfers by 62 seconds each and assert the original fence expired.
+The fixture also renews during verification and the final provider check,
+interrupts preparation and exercises replacement, abort and recovery.

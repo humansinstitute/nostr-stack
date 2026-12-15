@@ -20,6 +20,7 @@ Object.assign(process.env, {
   STORAGE_S3_ACCESS_KEY: 'fixture', STORAGE_S3_SECRET_KEY: 'fixture', DB_USER: 'fixture', DB_PASSWORD: 'fixture', GRAPH_ENABLED: 'false',
 });
 const testPort=process.env.EXECUTION_TEST_PORT;
+let fixtureS3;
 if(testPort) {
   assert(/^[0-9]{4,5}$/.test(testPort));
   const endpoint='127.0.0.1:'+testPort;
@@ -35,7 +36,10 @@ if(testPort) {
     try { await s3.send(new CreateBucketCommand({Bucket:'execution-test'})); break; }
     catch(e) { if(i>=60) throw e; await Bun.sleep(500); }
   }
-  s3.destroy();
+  fixtureS3=s3;
+  const {PutBucketVersioningCommand}=await import('@aws-sdk/client-s3');
+  await s3.send(new PutBucketVersioningCommand({Bucket:'execution-test',VersioningConfiguration:{Status:'Enabled'}}));
+  process.env.NSTACK_EXECUTION_STAGING='versioned-v1';
 }
 const { ensureRuntimeSchema } = await tower('src/schema/ensure-runtime-schema.ts');
 const { closeAppData } = await tower('src/app-data/connections.ts');
@@ -86,6 +90,18 @@ async function fixture() {
       await sql.unsafe(await schema('app-db-native-v1.sql'));
     }
     await ensureRuntimeSchema(sql);
+    // Exercise upgrade, idempotent reinstall and transactional rollback on the fixture only.
+    const migration=await Bun.file(resolve(root,'src/schema/resource-uploads.sql')).text();
+    await sql`ALTER TABLE nstack_resource_uploads DROP COLUMN prepared_id,
+      DROP COLUMN prepared_version, DROP COLUMN prepared_etag`;
+    await assert.rejects(sql.begin(async tx=>{
+      await tx.unsafe(migration);
+      await tx`SELECT prepared_id FROM nstack_resource_uploads`;
+      throw Error('rollback migration');
+    }),/rollback migration/);
+    await assert.rejects(sql`SELECT prepared_id FROM nstack_resource_uploads`,/does not exist/);
+    await sql.unsafe(migration);
+    await sql.unsafe(migration);
     execFileSync('bun', ['--no-env-file', 'scripts/app-data-install.ts'], {
       cwd: root, env: { ...process.env, NSTACK_APP_DATA_INSTALL_URL: url },
     });
@@ -509,6 +525,7 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
   const second = (await post('owner',signed('owner',enrollment(wrong),wrong))).id;
   const moved = await assign(second,lease.id);
   await post('reader',worker(expired),409);
+  await post('reader',worker({...moved,occurrence_id:another.occurrence_id},wrong),422);
   await post('reader',worker(moved),404);
   const active = await post('reader',worker(moved,wrong));
   const pending = worker({...moved,action:'renew',previous_id:active.id},wrong);
@@ -576,6 +593,157 @@ async function checkStorage({sql,worker,resign,post,as,actors,complete,other,has
     }
     return {action:'complete',...worker(target)};
   }
+  async function stageFile(result_sha256=pins.result_sha256) {
+    const intent={...pins,result_sha256};
+    const {object_id}=await call({...create(intent),action:'stage'});
+    const target={...intent,object_id};
+    for(const [i,part] of [bytes.subarray(0,8388608),bytes.subarray(8388608)].entries()) {
+      const {url,headers}=await call({action:'sign',staged:true,intent:target,
+        input:{part_number:i+1,sha256_hex:hash(part),size_bytes:part.length}});
+      assert.equal(new URL(url).host,'127.0.0.1:'+testPort);
+      assert.equal((await fetch(url.replace('https://','http://'),{method:'PUT',headers,body:part,redirect:'error'})).status,200);
+    }
+    return target;
+  }
+  const wrong=await stageFile(hash('incorrect'));
+  await call({action:'prepare',intent:wrong},422);
+  const expiredStage=await stageFile();
+  const early=await call({action:'prepare',intent:expiredStage});
+  await sql`UPDATE nstack_resource_uploads SET expires_at=clock_timestamp() WHERE object_id=${expiredStage.object_id}`;
+  await Promise.all([sweepMultipart(),call({action:'complete',...worker({...expiredStage,prepared_id:early.prepared_id})},410)]);
+  await sweepMultipart();
+  for (const item of [wrong,expiredStage]) {
+    const [clean]=await sql`SELECT * FROM nstack_resource_uploads WHERE object_id=${item.object_id}`;
+    assert.equal(clean.cleanup_at,null);
+    assert.equal(Number(clean.reserved),0);
+    assert.equal(await head(clean.storage_path),null);
+  }
+  const stage={...create(),action:'stage'};
+  delete process.env.NSTACK_EXECUTION_STAGING;
+  await call(stage,503);
+  process.env.NSTACK_EXECUTION_STAGING='versioned-v1';
+  const staged=await call(stage);
+  const target={...pins,object_id:staged.object_id};
+  await call({...stage,input:{...stage.input,file_name:'changed.bin'}},409);
+  const status={action:'status',staged:true,intent:target};
+  const prepare={action:'prepare',intent:target};
+  const readStage={action:'read',channel_id,object_id:target.object_id};
+  const renewStage=async()=>{
+    const {size_bytes,result_sha256,object_id,...base}=target;
+    const latest=await call(worker({...base,action:'renew'}));
+    await call(status,409);
+    target.previous_id=pins.previous_id=latest.id;
+    stage.intent.previous_id=latest.id;
+    assert.equal((await call(stage)).object_id,target.object_id);
+  };
+  const originalDeadline=Date.parse((await call({intent:{action:'inspect',channel_id,subject_id}})).head.expires_at);
+  let lastPut;
+  for(const [i,part] of [bytes.subarray(0,8388608),bytes.subarray(8388608)].entries()) {
+    const input={part_number:i+1,sha256_hex:hash(part),size_bytes:part.length};
+    const sign={...status,action:'sign',input};
+    const {url,headers,expires_at}=await call(sign);
+    assert(Date.parse(expires_at)<=Date.now()+120000);
+    await call({...sign,input:{...input,sha256_hex:hash('other')}},409);
+    assert.equal(new URL(url).host,'127.0.0.1:'+testPort);
+    if(i===1) {
+      const bad=await fetch(url.replace('https://','http://'),{
+        method:'PUT',headers,body:randomBytes(part.length),redirect:'error'});
+      assert(!bad.ok);
+    }
+    if(process.env.EXECUTION_SLOW_TEST==='1' && field==='article') await Bun.sleep(62000);
+    lastPut=()=>fetch(url.replace('https://','http://'),{method:'PUT',headers,body:part,redirect:'error'});
+    assert.equal((await lastPut()).status,200);
+    await renewStage();
+    assert.equal((await call(status)).parts.length,i+1);
+  }
+  if(process.env.EXECUTION_SLOW_TEST==='1' && field==='article') {
+    assert(Date.now()>originalDeadline);
+    console.log('Upload crossed original 120s deadline under timely renewals');
+  }
+  await call(readStage,404);
+  await call({...status,intent:{...target,result_sha256:hash('other')}},404);
+  await post('writer',status,404);
+  // Interpose at the actual provider read, after assembly and admission commit.
+  const {S3Client,GetObjectCommand,HeadObjectCommand}=await import('@aws-sdk/client-s3');
+  async function duringRead(callback,request,expected,Command=GetObjectCommand) {
+    const send=S3Client.prototype.send;
+    let fired=false;
+    S3Client.prototype.send=async function(command,...args) {
+      if(!fired && command instanceof Command) {
+        fired=true;
+        await callback();
+      }
+      return send.call(this,command,...args);
+    };
+    try { return await call(request,expected); }
+    finally { S3Client.prototype.send=send; assert(fired); }
+  }
+  await duringRead(async()=>{
+    await sql`UPDATE nstack_resource_uploads SET lease_until=now() WHERE object_id=${target.object_id}`;
+  },prepare,503);
+  assert(!(await call(status)).prepared_id);
+  // Simulate an endpoint which strips version identity despite operator opt-in.
+  const originalSend=S3Client.prototype.send;
+  S3Client.prototype.send=async function(command,...args) {
+    const response=await originalSend.call(this,command,...args);
+    if(command instanceof HeadObjectCommand) delete response.VersionId;
+    return response;
+  };
+  try { await call(prepare,503); } finally { S3Client.prototype.send=originalSend; }
+  assert(!(await call(status)).prepared_id);
+  const ready=[await duringRead(async()=>{
+    await renewStage();
+    assert(!(await call(prepare)).prepared_id);
+    await sweepMultipart();
+  },prepare)];
+  const abandoned=await stageFile();
+  await duringRead(async()=>{
+    await call({action:'abort',staged:true,intent:abandoned});
+    await sweepMultipart();
+  },{action:'prepare',intent:abandoned},409);
+  await sweepMultipart();
+  const [aborted]=await sql`SELECT * FROM nstack_resource_uploads WHERE object_id=${abandoned.object_id}`;
+  assert.equal(aborted.state,'aborted');
+  assert.equal(aborted.cleanup_at,null);
+  const prepared_id=(await call(prepare)).prepared_id;
+  assert(prepared_id&&ready.some(x=>x.prepared_id===prepared_id));
+  assert(!(await lastPut()).ok);
+  await call(readStage,404);
+  const final=()=>({action:'complete',...worker({...target,prepared_id})});
+  const staleProof=final();
+  await renewStage();
+  await call(staleProof,409);
+  await call({...final(),...worker({...target,prepared_id:id()})},409);
+  await call({...final(),...worker({...target,prepared_id},undefined,65)},409);
+  const [rowStage]=await sql`SELECT * FROM nstack_resource_uploads WHERE object_id=${target.object_id}`;
+  assert(rowStage.prepared_version);
+  const {PutObjectCommand,DeleteObjectCommand}=await import('@aws-sdk/client-s3');
+  const key={Bucket:'execution-test',Key:rowStage.storage_path};
+  const replacement=await fixtureS3.send(new PutObjectCommand({...key,Body:bytes}));
+  await call(final(),422);
+  await fixtureS3.send(new DeleteObjectCommand({...key,VersionId:replacement.VersionId}));
+  await sql`DELETE FROM flightdeck_pg_permission_grants WHERE workspace_id=${workspace}
+    AND resource_channel_id=${channel_id} AND principal_actor_id=${actors.reader.id} AND permission='channel.write'`;
+  await call(final(),404);
+  await call(status,404);
+  await sql`INSERT INTO flightdeck_pg_permission_grants(workspace_id,principal_type,principal_actor_id,resource_type,resource_channel_id,permission,created_by_actor_id)
+    VALUES(${workspace},'actor',${actors.reader.id},'channel',${channel_id},'channel.write',${actors.owner.id})`;
+  await duringRead(renewStage,final(),409,HeadObjectCommand);
+  await call(readStage,404);
+  const publish=final();
+  await Promise.all([call(publish),call(publish),sweepMultipart()]);
+  assert.equal(hash(await call(readStage)),pins.result_sha256);
+  const swapped=await fixtureS3.send(new PutObjectCommand({...key,Body:bytes}));
+  await call(readStage,503);
+  await fixtureS3.send(new DeleteObjectCommand({...key,VersionId:swapped.VersionId}));
+  assert.equal(hash(await call(readStage)),pins.result_sha256);
+  const history=(await call({intent:{action:'inspect',channel_id,subject_id}})).head;
+  const {result_sha256,size_bytes,...base}=pins;
+  pins.occurrence_id=id();
+  pins.previous_id=(await call(worker({...base,action:'claim',occurrence_id:pins.occurrence_id,previous_id:history.id}))).id;
+  assert.equal((await call(publish)).state,'completed');
+  await call({...status,intent:{...pins,object_id:target.object_id}},404);
+  console.log(field,'versioned staging passed');
   const corrupt=await upload({...pins,result_sha256:hash('wrong')});
   await call(corrupt,422);
   const [failed]=await sql`SELECT * FROM nstack_resource_uploads WHERE object_id=${corrupt.intent.object_id}`;

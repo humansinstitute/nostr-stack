@@ -21,7 +21,7 @@ export type ExecutionIntent = {channel_id:string} & (
   | {action:'binding'; binding_id:string}
   | {action:'inspect'; subject_id:string}
   | {action:'cancel'; subject_id:string; previous_id:string}
-  | (Pin & ({action:'assign'} | {action:'claim'|'renew'; occurrence_id:string} | {action:'complete'; occurrence_id:string; result_sha256:string;object_id?:string;size_bytes?:number}))
+  | (Pin & ({action:'assign'} | {action:'claim'|'renew'; occurrence_id:string} | {action:'complete'; occurrence_id:string; result_sha256:string;object_id?:string;size_bytes?:number;prepared_id?:string}))
 );
 export type ExecutionRequest = {intent:ExecutionIntent; proof?:ExecutionProof};
 
@@ -49,7 +49,8 @@ function validate(body:ExecutionRequest) {
     case 'claim': case 'renew': case 'complete':
       if(d.action==='complete') {
         keys.push('result_sha256');
-        if('object_id' in d || 'size_bytes' in d) keys.push('object_id','size_bytes');
+        if('prepared_id' in d) keys.push('prepared_id','object_id','size_bytes');
+        else if('object_id' in d || 'size_bytes' in d) keys.push('object_id','size_bytes');
       }
       keys.push('occurrence_id',...pins,'previous_id'); break;
     case 'assign': keys.push(...pins,'previous_id'); break;

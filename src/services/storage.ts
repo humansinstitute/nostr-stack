@@ -616,7 +616,7 @@ export async function hasActiveStorageReference(id: string): Promise<boolean> {
 }
 
 /** Conditional S3 GET freezes the verified object version without buffering file bytes. */
-export async function openVerifiedStorageStream(row: V4StorageObject, range: { start: number; end: number } | null) {
+export async function openVerifiedStorageStream(row: V4StorageObject & {prepared_version?:string|null}, range: { start: number; end: number } | null) {
   if (inMemoryStorageForTest) {
     const bytes = inMemoryStorageBytes.get(row.storage_path);
     if (!bytes || createHash('sha256').update(bytes).digest('hex') !== row.sha256_hex) return null;
@@ -628,6 +628,7 @@ export async function openVerifiedStorageStream(row: V4StorageObject, range: { s
   const response = await fetch(url, { headers });
   const expectedLength = range ? range.end - range.start + 1 : Number(row.size_bytes);
   if (!response.body || response.status !== (range ? 206 : 200) ||
+      (row.prepared_version && response.headers.get('x-amz-version-id') !== row.prepared_version) ||
       (row.core_resource_bound && response.headers.get('etag') !== row.sha256_verified_etag) ||
       Number(response.headers.get('content-length')) !== expectedLength ||
       (range && response.headers.get('content-range') !== `bytes ${range.start}-${range.end}/${row.size_bytes}`)) {

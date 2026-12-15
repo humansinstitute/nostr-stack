@@ -2,6 +2,7 @@ import {
   S3Client,
   CreateMultipartUploadCommand,
   UploadPartCommand,
+  ListObjectVersionsCommand,
   ListPartsCommand,
   ListMultipartUploadsCommand,
   CompleteMultipartUploadCommand,
@@ -151,17 +152,38 @@ export async function verifyStream(body: AsyncIterable<Uint8Array>, size: number
   return length === size && hash.digest('hex') === sha;
 }
 export async function verify(path: string, size: number, sha: string) {
+  return (await verifyIdentity(path,size,sha,false))?.etag ?? null;
+}
+export async function verifyIdentity(path: string, size: number, sha: string, staged: boolean) {
   const info = await head(path);
   if (!info?.ETag) return fail('verification_pending', 503);
   if (info.ContentLength !== size) return null;
-  const result = await api().send(new GetObjectCommand({ ...object(path), IfMatch: info.ETag }));
+  const version = staged ? info.VersionId : undefined;
+  if (staged && (!version || version === 'null')) fail('immutable_version_required',503);
+  const result = await api().send(new GetObjectCommand({ ...object(path), VersionId: version, IfMatch: info.ETag }));
+  if (staged && result.VersionId !== version) {
+    await result.Body?.transformToWebStream().cancel();
+    return fail('immutable_version_required',503);
+  }
   if (!result.Body || result.ETag !== info.ETag) return fail('verification_pending', 503);
-  return (await verifyStream(result.Body as AsyncIterable<Uint8Array>, size, sha)) ? info.ETag : null;
+  return (await verifyStream(result.Body as AsyncIterable<Uint8Array>, size, sha)) ? {etag:info.ETag,version} : null;
 }
 export async function discard(u: Upload) {
   const ids = new Set(await outstanding(u.storage_path));
   if (u.upload_id) ids.add(u.upload_id);
   for (const id of ids) await abort(u.storage_path, id);
-  if (await head(u.storage_path)) await api().send(new DeleteObjectCommand(object(u.storage_path)));
+  if (u.storage_path.startsWith('execution-stage/')) {
+    // Normal delete leaves private bytes behind in versioned buckets.
+    const versions = () => api().send(new ListObjectVersionsCommand({
+      Bucket:s.s3Bucket, Prefix:u.storage_path, MaxKeys:10,
+    }));
+    const page = await versions();
+    for (const item of [...(page.Versions??[]), ...(page.DeleteMarkers??[])]) {
+      if (item.Key===u.storage_path && item.VersionId)
+        await api().send(new DeleteObjectCommand({...object(u.storage_path),VersionId:item.VersionId}));
+    }
+    const left=await versions();
+    if (left.IsTruncated || left.Versions?.length || left.DeleteMarkers?.length) fail('cleanup_pending',503);
+  } else if (await head(u.storage_path)) await api().send(new DeleteObjectCommand(object(u.storage_path)));
   if ((await outstanding(u.storage_path)).length || (await head(u.storage_path))) fail('cleanup_pending', 503);
 }
