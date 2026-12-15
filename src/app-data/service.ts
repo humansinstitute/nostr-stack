@@ -15,17 +15,21 @@ export type Context={workspace:string;app:string;actor:string;readVersion?:numbe
 const aclTables='flightdeck_pg_workspaces,flightdeck_pg_actors,flightdeck_pg_workspace_memberships,flightdeck_pg_channels,flightdeck_pg_scopes,flightdeck_pg_permission_grants,flightdeck_pg_group_memberships,flightdeck_pg_group_edges,workspace_apps';
 export async function transaction<T>(ctx:Context,ddl:boolean,fn:(sql:Db,w:any,actor:any)=>Promise<T>,allowUnregistered=false):Promise<T> {
  normalizeWorkspaceContext(ctx);
- try {const decoded=nip19.decode(ctx.app);if(decoded.type!=='npub'||nip19.npubEncode(decoded.data as string)!==ctx.app) fail('bad_app');}catch{fail('bad_app');}
  return connection(ddl).begin(async tx=>{
   const sql=tx as unknown as Db;await verifyRole(sql,ddl);
+  const {w,actor}=await lockAppContext(sql,ctx,allowUnregistered);
+  return fn(sql,w,actor);
+ }) as unknown as Promise<T>;
+}
+export async function lockAppContext(sql:Db,ctx:Context,allowUnregistered=false) {
+ try {const decoded=nip19.decode(ctx.app);if(decoded.type!=='npub'||nip19.npubEncode(decoded.data as string)!==ctx.app) fail('bad_app');}catch{fail('bad_app');}
   await sql`SELECT nstack_app.lock_authority()`;
   await sql`SELECT pg_advisory_xact_lock(hashtextextended(${ctx.workspace+':'+ctx.app},5))`;
   const [w]=await sql`SELECT * FROM flightdeck_pg_workspaces WHERE id=${ctx.workspace}`;
   const [actor]=await sql`SELECT a.* FROM flightdeck_pg_actors a JOIN flightdeck_pg_workspace_memberships m ON m.actor_id=a.id WHERE m.workspace_id=${ctx.workspace} AND a.npub=${ctx.actor}`;
   const [registered]=w?.app_npub===null ? await sql`SELECT 1 FROM nstack_app.registrations WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app}` : w?await sql`SELECT 1 FROM workspace_apps WHERE workspace_owner_npub=${w.workspace_owner_npub} AND app_npub=${ctx.app} AND enabled=true`:[];
   if(!w||!actor||!registered&&!allowUnregistered) fail('unavailable',404);
-  return fn(sql,w,actor);
- }) as unknown as Promise<T>;
+  return {w,actor};
 }
 export async function permission(sql:Db,ctx:Context,w:any,verb:string,container?:string) {
  if(w.app_npub===null)return corePermission(sql,ctx,verb,container);

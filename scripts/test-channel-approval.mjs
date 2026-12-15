@@ -18,6 +18,24 @@ Object.assign(process.env, {
   SUPERBASED_DIRECT_HTTPS_URL: 'https://127.0.0.1:1', STORAGE_S3_ENDPOINT_PUBLIC: 'http://127.0.0.1:1',
   STORAGE_S3_ACCESS_KEY: 'fixture', STORAGE_S3_SECRET_KEY: 'fixture', DB_USER: 'fixture', DB_PASSWORD: 'fixture', GRAPH_ENABLED: 'false',
 });
+const testPort=process.env.EXECUTION_TEST_PORT;
+if(testPort) {
+  assert(/^[0-9]{4,5}$/.test(testPort));
+  const endpoint='127.0.0.1:'+testPort;
+  Object.assign(process.env,{
+    STORAGE_PROVIDER:'seaweedfs', STORAGE_S3_ENDPOINT:'http://'+endpoint,
+    STORAGE_S3_ENDPOINT_PUBLIC:'https://'+endpoint, STORAGE_S3_BUCKET:'execution-test',
+    STORAGE_S3_FORCE_PATH_STYLE:'true', NSTACK_MULTIPART_PROVIDER:'seaweedfs-4.55-sha256-v1',
+  });
+  const {S3Client,CreateBucketCommand}=await import('@aws-sdk/client-s3');
+  const s3=new S3Client({endpoint:'http://'+endpoint,region:'us-east-1',forcePathStyle:true,
+    credentials:{accessKeyId:'fixture',secretAccessKey:'fixture'},maxAttempts:1});
+  for(let i=0;;i++) {
+    try { await s3.send(new CreateBucketCommand({Bucket:'execution-test'})); break; }
+    catch(e) { if(i>=60) throw e; await Bun.sleep(500); }
+  }
+  s3.destroy();
+}
 const { ensureRuntimeSchema } = await tower('src/schema/ensure-runtime-schema.ts');
 const { closeAppData } = await tower('src/app-data/connections.ts');
 const service = await tower('src/app-data/service.ts');
@@ -36,7 +54,7 @@ try {
   const data = directory + '/data';
   writeFileSync(pwfile, password + '\n', { mode: 0o600 });
   execFileSync('initdb', ['-D', data, '-U', 'postgres', '--auth=scram-sha-256', '--pwfile', pwfile, '--locale=C', '-E', 'UTF8']);
-  control('-o', '-p ' + port + " -h 127.0.0.1 -k ''", '-l', directory + '/postgres.log', 'start');
+  try { control('-o', '-p ' + port + " -h 127.0.0.1 -k ''", '-l', directory + '/postgres.log', 'start'); } catch(e) { console.error(await Bun.file(directory+'/postgres.log').text()); throw e; }
   running = true;
   await fixture();
 } finally {
@@ -320,14 +338,19 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
     return {intent,proof:finalizeEvent({kind:27236,created_at:now()-age,tags:[],content},key)};
   }
   async function post(role,body,status=200,ctx=as(role),tamper=false) {
-    const url = 'https://fixture.invalid/'+ctx.workspace+'/apps/'+ctx.app+'/execution';
+    const url = 'https://fixture.invalid/'+ctx.workspace+'/apps/'+ctx.app+'/execution'+(body.action?'/storage':'');
     const raw = JSON.stringify(body);
     const event = finalizeEvent({kind:27235,created_at:now(),content:'',
       tags:[['u',url],['method','POST'],['payload',hash(raw)]]},secrets[role]);
     const response = await appDataRouter.request(url,{method:'POST',body:raw+(tamper?' ':''),
       headers:{authorization:'Nostr '+Buffer.from(JSON.stringify(event)).toString('base64'),'content-type':'application/json'}});
+    if(body.action==='read'&&response.ok) {
+      assert.equal(status,200);
+      assert.equal(response.headers.get('cache-control'),'no-store');
+      return Buffer.from(await response.arrayBuffer());
+    }
     const result = await response.json();
-    if(status) assert.equal(response.status,status,body.intent.action+' '+JSON.stringify(result));
+    if(status) assert.equal(response.status,status,(body.action??body.intent.action)+' '+JSON.stringify(result));
     return {...result,status:response.status};
   }
   const enrollment = key => ({channel_id,action:'enroll',executor_id:actors.reader.id,
@@ -391,7 +414,9 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
     assert.equal(event.action,'complete');
     throw Error('rolled back together');
   }),/rolled back together/);
-  const done = await post('reader',worker(complete));
+  const done = testPort
+    ? await checkStorage({sql,worker,post,as,actors,complete,other,hash,field})
+    : await post('reader',worker(complete));
   await post('reader',worker(complete),409);
   await post('reader',worker({...claim,previous_id:done.id}),422);
   const another = {...claim,previous_id:done.id,occurrence_id:id()};
@@ -425,8 +450,102 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
   assert.equal((await post('reader',{intent:{channel_id,subject_id,action:'inspect'}})).head.id,final.previous_id);
   const live = await assign(binding_id,final.previous_id);
   const held = await post('reader',worker(live));
+  const stage={action:'create',intent:{...live,action:'complete',previous_id:held.id,
+    result_sha256:hash('test'),size_bytes:8388609},input:{file_name:'test',content_type:'text/plain',client_mutation_id:id()}};
+  const staged=testPort?await post('reader',stage):null;
   return async () => {
+    if(staged) await post('reader',{action:'complete',...worker({...stage.intent,object_id:staged.object_id})},404);
     await post('reader',worker({...live,previous_id:held.id,action:'renew'}),404);
     await post('reader',worker({...live,previous_id:held.id,action:'complete',result_sha256:hash('result')}),404);
   };
+}
+
+async function checkStorage({sql,worker,post,as,actors,complete,other,hash,field}) {
+  const {workspace}=as('reader');
+  const {channel_id,subject_id}=complete;
+  const {head}=await tower('src/app-data/multipart-provider.ts');
+  const {sweepMultipart}=await tower('src/app-data/multipart.ts');
+  const bytes=randomBytes(8388608+257);
+  const pins={...complete,result_sha256:hash(bytes),size_bytes:bytes.length};
+  const create=(intent=pins)=>({action:'create',intent,input:{client_mutation_id:id(),
+    file_name:'private.bin',content_type:'application/octet-stream'}});
+  const call=(body,status=200)=>post('reader',body,status);
+  if(field==='article') {
+    await call(create(),404);
+    await sql`INSERT INTO flightdeck_pg_permission_grants(workspace_id,principal_type,principal_actor_id,resource_type,resource_channel_id,permission,created_by_actor_id)
+      VALUES(${workspace},'actor',${actors.reader.id},'channel',${channel_id},'channel.write',${actors.owner.id})`;
+  }
+  await call(create({...pins,size_bytes:8388608}),400);
+  await call(create({...pins,previous_id:id()}),409);
+  await call(create({...pins,channel_id:other.id}),404);
+  await post('writer',create(),404);
+  async function upload(intent) {
+    const request=create(intent);
+    const {object_id}=await call(request);
+    assert.equal((await call(request)).object_id,object_id);
+    const target={...intent,object_id};
+    for(const [i,part] of [bytes.subarray(0,8388608),bytes.subarray(8388608)].entries()) {
+      const {url,headers}=await call({action:'sign',intent:target,
+        input:{part_number:i+1,sha256_hex:hash(part),size_bytes:part.length}});
+      assert.equal(new URL(url).host,'127.0.0.1:'+testPort);
+      const response=await fetch(url.replace('https://','http://'),{method:'PUT',headers,body:part,redirect:'error'});
+      assert.equal(response.status,200);
+    }
+    return {action:'complete',...worker(target)};
+  }
+  const corrupt=await upload({...pins,result_sha256:hash('wrong')});
+  await call(corrupt,422);
+  const [failed]=await sql`SELECT * FROM nstack_resource_uploads WHERE object_id=${corrupt.intent.object_id}`;
+  assert.equal(failed.state,'failed');
+  await sweepMultipart();
+  assert.equal(await head(failed.storage_path),null);
+  const losing=await upload(pins);
+  const request=await upload(pins);
+  const {object_id}=request.intent;
+  const read={action:'read',object_id,channel_id};
+  await call(read,404);
+  await call(worker(request.intent),400);
+  await call({...request,proof:corrupt.proof},404);
+  await call({action:'complete',...worker({...request.intent,object_id:corrupt.intent.object_id})},404);
+  await sql`ALTER TABLE nstack_resource_uploads ADD CONSTRAINT simulate_failure CHECK(state<>'completed') NOT VALID`;
+  await call(request,422);
+  assert.equal((await sql`SELECT FROM v4_storage_objects WHERE id=${object_id}`).length,0);
+  const inspect=async()=> (await call({intent:{action:'inspect',channel_id,subject_id}})).head;
+  assert.equal((await inspect()).id,pins.previous_id);
+  await sql`ALTER TABLE nstack_resource_uploads DROP CONSTRAINT simulate_failure`;
+  // Simulate lease loss during the last metadata update. Even the trigger's
+  // change must roll back, allowing a retry with the original proof.
+  await sql.unsafe(`CREATE FUNCTION expire_at_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN UPDATE nstack_app.execution_events SET expires_at=clock_timestamp()-interval '1 second'
+      WHERE id='${pins.previous_id}'; RETURN NEW; END $$;
+    CREATE TRIGGER lose_fence AFTER UPDATE ON nstack_resource_uploads FOR EACH ROW
+      WHEN (NEW.state='completed') EXECUTE FUNCTION expire_at_commit()`);
+  await call(request,409);
+  assert.equal((await inspect()).id,pins.previous_id);
+  assert.equal((await sql`SELECT FROM v4_storage_objects WHERE id=${object_id}`).length,0);
+  await sql.unsafe('DROP TRIGGER lose_fence ON nstack_resource_uploads; DROP FUNCTION expire_at_commit()');
+  const race=await Promise.all([call(request),call(request)]);
+  assert(race.some(x=>x.state==='completed'));
+  assert.equal((await call(request)).state,'completed');
+  await call({...request,proof:{...request.proof,sig:'0'.repeat(128)}},404);
+  await call(losing,409);
+  const [stale]=await sql`SELECT u.*,e.expires_at AS deadline FROM nstack_resource_uploads u
+    JOIN nstack_app.execution_events e ON e.id=${pins.previous_id} WHERE object_id=${losing.intent.object_id}`;
+  assert.equal(+stale.expires_at,+stale.deadline);
+  await sql`UPDATE nstack_resource_uploads SET expires_at=now() WHERE object_id=${stale.object_id}`;
+  await sweepMultipart();
+  assert.equal(await head(stale.storage_path),null);
+  const [cleaned]=await sql`SELECT * FROM nstack_resource_uploads WHERE object_id=${stale.object_id}`;
+  assert.equal(cleaned.state,'expired');
+  assert.equal(cleaned.cleanup_at,null);
+  const [row]=await sql`SELECT * FROM v4_storage_objects WHERE id=${object_id}`;
+  assert(row.core_resource_bound&&!row.is_public&&row.sha256_verified_etag);
+  assert.equal(row.sha256_hex,pins.result_sha256);
+  assert.equal((await sql`SELECT FROM nstack_app.execution_events WHERE previous_id=${pins.previous_id}`).length,1);
+  await call({...read,channel_id:other.id},404);
+  await post('reader',read,404,{...as('reader'),app:actors.app.npub});
+  await post('reader',read,404,{...as('reader'),workspace:id()});
+  assert.equal(hash(await post('approver',read)),pins.result_sha256);
+  console.log(field,'verified private multipart passed');
+  return inspect();
 }

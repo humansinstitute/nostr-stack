@@ -1,3 +1,4 @@
+import { executionStorage } from "../app-data/execution-storage";
 import { createHash } from 'crypto';
 import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
@@ -26,6 +27,7 @@ appDataRouter.all('/:workspaceId/apps/:appNpub/*',async c=>{
   const body=['GET','HEAD'].includes(method)?{}:await c.req.json();
   let result:any;
   if(suffix==='execution'&&method==='POST'){c.header('Cache-Control','no-store');result=await execution(ctx,body);}
+  else if(suffix==='execution/storage'&&method==='POST'){c.header('Cache-Control','no-store');result=await executionStorage(ctx,body,c.req.header('range'));if(result instanceof Response)return result;}
   else if(suffix==='installation'&&method==='POST')result=await service.install(ctx,body);
   else if(suffix==='installation'&&method==='GET')result=await service.installationStatus(ctx);
   else if(suffix==='installation/preview'&&method==='POST')result=await service.previewInstallation(ctx,body);

@@ -13,7 +13,10 @@ import { partBytes, maxBytes, type Part } from './multipart-provider';
 
 type Db = ReturnType<typeof getDb>;
 export type MultipartAdapter = {
-  authorize: (sql: Db) => Promise<{ actorId: string; ownerNpub: string; binding: unknown }>;
+  // App Data takes authority locks before the namespace lock.
+  lockContext?: (sql: Db) => Promise<void>;
+  beforeCommit?: (sql: Db) => Promise<void>;
+  authorize: (sql: Db) => Promise<{ actorId: string; ownerNpub: string; binding: unknown; deadline?: Date }>;
   publish: (
     sql: Db,
     object: {
@@ -136,6 +139,7 @@ export async function multipart(
   const step = async (verified?: { etag: string | null }, admission?: { uploadId?: string; receipts?: Part[] }) =>
     getDb().begin(async (tx) => {
       const sql = tx as unknown as Db;
+      await adapter?.lockContext?.(sql);
       if (!adapter) await lockCoreAuthority(sql);
       await sql`SELECT pg_advisory_xact_lock(hashtextextended(${ctx.workspace + ':' + ctx.app},5))`;
       const record = adapter ? null : await authorizeCoreAppRecord(sql, ctx, table, key, true);
@@ -169,7 +173,7 @@ export async function multipart(
           path = buildStorageKey(objectId, ownerNpub, null, input.file_name);
         const [created] =
           await sql`INSERT INTO nstack_resource_uploads(object_id,workspace_id,app_npub,actor_id,mutation_id,request_hash,binding_hash,storage_path,file_name,content_type,size_bytes,sha256_hex,reserved,expires_at)
- VALUES(${objectId},${ctx.workspace},${ctx.app},${actor},${input.client_mutation_id},${request},${binding},${path},${input.file_name},${input.content_type},${input.size_bytes},${input.sha256_hex},${input.size_bytes ?? 0},now()+interval '7 days') RETURNING *`;
+ VALUES(${objectId},${ctx.workspace},${ctx.app},${actor},${input.client_mutation_id},${request},${binding},${path},${input.file_name},${input.content_type},${input.size_bytes},${input.sha256_hex},${input.size_bytes ?? 0},least(now()+interval '7 days',${external?.deadline??null}::timestamptz)) RETURNING *`;
         return { response: view(created) };
       }
       const u = prior;
@@ -221,6 +225,7 @@ export async function multipart(
         const [done] =
           await sql`UPDATE nstack_resource_uploads SET state='completed',completed_at=now() WHERE object_id=${u.object_id} RETURNING *`;
         await sql`DELETE FROM nstack_resource_parts WHERE object_id=${u.object_id}`;
+        await adapter?.beforeCommit?.(sql);
         return { response: view(done) };
       }
       const parts = await sql<

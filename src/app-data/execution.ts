@@ -14,7 +14,7 @@ export type ExecutionIntent = {channel_id:string} & (
   | {action:'binding'; binding_id:string}
   | {action:'inspect'; subject_id:string}
   | {action:'cancel'; subject_id:string; previous_id:string}
-  | (Pin & ({action:'assign'} | {action:'claim'|'renew'; occurrence_id:string} | {action:'complete'; occurrence_id:string; result_sha256:string}))
+  | (Pin & ({action:'assign'} | {action:'claim'|'renew'; occurrence_id:string} | {action:'complete'; occurrence_id:string; result_sha256:string;object_id?:string;size_bytes?:number}))
 );
 export type ExecutionRequest = {intent:ExecutionIntent; proof?:Event};
 
@@ -34,7 +34,10 @@ function validate(body:ExecutionRequest) {
     case 'inspect': keys.push('subject_id'); break;
     case 'cancel': keys.push('subject_id','previous_id'); break;
     case 'claim': case 'renew': case 'complete':
-      if(d.action==='complete') keys.push('result_sha256');
+      if(d.action==='complete') {
+        keys.push('result_sha256');
+        if('object_id' in d || 'size_bytes' in d) keys.push('object_id','size_bytes');
+      }
       keys.push('occurrence_id',...pins,'previous_id'); break;
     case 'assign': keys.push(...pins,'previous_id'); break;
     default: return fail('invalid_execution');
@@ -43,6 +46,8 @@ function validate(body:ExecutionRequest) {
   for(const key of keys) {
     const v = (d as any)[key];
     if(key==='previous_id' && d.action==='assign' && v===null) continue;
+    if(key==='size_bytes' && Number.isSafeInteger(v) && v>8388608) continue;
+    if(key==='size_bytes') fail('invalid_size');
     const pattern = key.endsWith('_id') ? uuid : key==='subject_field' ? /^[a-z][a-z0-9_]{0,59}_id$/ : key==='family' ? /^[a-z][a-z0-9_]{0,62}$/ :
       key==='action' ? /^[a-z]+$/ : hex;
     if(typeof v!=='string'||!pattern.test(v)) fail('invalid_execution');
@@ -55,7 +60,7 @@ export function executionDigest(ctx:Context,tower:string,intent:ExecutionIntent)
   return digest(['nstack.execution.v1',tower,ctx.workspace,ctx.app,ctx.actor,intent]);
 }
 
-function authenticate(ctx:Context,tower:string,body:ExecutionRequest,key:string) {
+export function authenticate(ctx:Context,tower:string,body:ExecutionRequest,key:string) {
   // Never accept a cached nostr-tools verification result from a caller.
   const proof = body.proof && JSON.parse(JSON.stringify(body.proof));
   if(!proof || proof.pubkey!==key || proof.kind!==27236 ||
@@ -90,14 +95,21 @@ async function checkDecision(sql:Db,ctx:Context,w:any,d:Pin & {channel_id:string
 }
 
 // The service transaction holds both ACL and workspace/app locks until commit.
-// A future publisher must run its final metadata write in this same transaction.
+type Publisher = (sql:Db, completion:Extract<ExecutionIntent,{action:'complete'}>)=>Promise<void>;
 export async function execution(ctx:Context,body:ExecutionRequest,
-  publish?: (sql:Db, completion:Extract<ExecutionIntent,{action:'complete'}>)=>Promise<void>) {
+  publish?: Publisher) {
   validate(body);
-  const d = body.intent;
-  const channel = d.channel_id;
+  if('object_id' in body.intent) return fail('multipart_required');
+  return transaction(ctx,false,(sql,w,actor)=>transition(sql,ctx,w,actor,body,publish));
+}
+
+// Internal only. Preflight never consumes a proof or advances the ledger.
+export async function transition(sql:Db,ctx:Context,w:any,actor:any,body:ExecutionRequest,
+  publish?:Publisher,preflight=false) {
+  validate(body);
+  const d=body.intent, channel=d.channel_id;
+  if('object_id' in d && !preflight && !publish) return fail('multipart_required');
   if(publish && d.action!=='complete') return fail('completion_required');
-  return transaction(ctx,false,async(sql,w,actor)=>{
     if(!w.app_npub || !await permission(sql,ctx,w,'channel.read',channel)) return deny();
     const admin = ['enroll','revoke','assign','cancel'].includes(d.action);
     if(admin && !await permission(sql,ctx,w,'channel.grants.manage',channel)) return deny();
@@ -135,7 +147,7 @@ export async function execution(ctx:Context,body:ExecutionRequest,
           if(mapping && mapping.field!==d.subject_field) return deny();
         } else {
           if(actor.id!==binding.intent.executor_id) return deny();
-          authenticate(ctx,w.tower_service_npub,body,binding.intent.public_key);
+          if(!preflight || body.proof!==undefined) authenticate(ctx,w.tower_service_npub,body,binding.intent.public_key);
           const last = head?.intent;
           if(!last || pins.some(k=>last[k] !== (d as any)[k])) return stale();
           if(d.action==='claim') {
@@ -144,17 +156,23 @@ export async function execution(ctx:Context,body:ExecutionRequest,
         }
       }
     }
+    if(preflight) {
+      if(d.action!=='complete') return deny();
+      return requireLiveFence(sql,d.previous_id);
+    }
     const [event] = await sql`SELECT id,recorded_at,expires_at FROM nstack_app.append_execution(
       ${ctx.workspace},${ctx.app},${channel},${actor.id},${sql.json(d)},${body.proof?.id??null},${body.proof?.created_at??null})`;
     if(!event?.id) return stale();
     if(publish && d.action==='complete') {
       await publish(sql,d);
-      // Publication may have waited for metadata locks. Roll back both writes
-      // if the producer's deadline passed while publishing.
-      const [live] = await sql`SELECT 1 FROM nstack_app.execution_events
-        WHERE id=${d.previous_id} AND expires_at>clock_timestamp()`;
-      if(!live) return stale();
+      await requireLiveFence(sql,d.previous_id);
     }
     return event;
-  });
+}
+
+export async function requireLiveFence(sql:Db,id:string|null) {
+  const [live] = await sql`SELECT expires_at FROM nstack_app.execution_events
+    WHERE id=${id} AND expires_at>clock_timestamp()`;
+  if(!live) return stale();
+  return live.expires_at as Date;
 }
