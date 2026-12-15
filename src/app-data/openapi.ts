@@ -8,6 +8,16 @@ export const appDataPaths={
  [base+'/tables/{table}/rows/{key}/edit-sessions/{leaseId}/renew']:{post:operation('Renew an owned unexpired session','{lease_token,ttl_seconds?:120,client_mutation_id}; same actor/session token, current row authority and server expiry. Exact retries preserve the original expiry.',[table,key,{name:'leaseId',in:'path',required:true,schema:{type:'string',format:'uuid'}}])},
  [base+'/tables/{table}/rows/{key}/edit-sessions/{leaseId}/release']:{post:operation('Release an owned unexpired session','{lease_token,client_mutation_id}; returns {released:true}. Exact retries replay. Expired/released/superseded proofs return 409 edit_session_invalid; denied row authority is neutral 404.',[table,key,{name:'leaseId',in:'path',required:true,schema:{type:'string',format:'uuid'}}])},
  [base+'/tables/{table}/rows/{key}/history']:{get:operation('Read mandatory immutable revisions through current row access',undefined,[table,key,{name:'after_version',in:'query',schema:{type:'string',pattern:'^[0-9]+$'}},{name:'limit',in:'query',schema:{type:'integer',minimum:1,maximum:100}}])},
+ [base+'/manifests']:{get:{
+  ...operation('List verified staged manifest metadata'),
+  description:'Typed workspace member with workspace.manage and enabled registered app. Returns approved_head and all_head (zero if absent), ascending staged [{manifest_version,checksum}], snapshot and nullable next_after_version. Continue with after_version and snapshot together. Restart on 409 manifest_snapshot_changed. Abort on manifest_identity_mismatch. Read profile header does not select inventory.',
+  parameters:[...params,
+   {name:'status',in:'query',required:true,schema:{type:'string',enum:['staged']}},
+   {name:'limit',in:'query',schema:{type:'integer',minimum:1,maximum:100,default:50}},
+   {name:'after_version',in:'query',schema:{type:'integer',minimum:1,maximum:2147483647}},
+   {name:'snapshot',in:'query',schema:{type:'string',pattern:'^[a-f0-9]{64}$'}}
+  ]
+ }},
  [base+'/installation']:{get:operation('Read exact app installation version','Read-only exact workspace/app installed version and manifest sha256; creates nothing.'),post:operation('Approve exact application installation or additive upgrade','{manifest,manifest_sha256,expected_version,expected_sha256}; NIP-98 binds exact URL and body. Current workspace owner approves exact target and previous installed version/hash. Atomic registration, compilation and approval ledger; no SQL. Identical retry only while target is current; stale approvals conflict. Core workspaces only; never migrates existing typed data.')},
  [base+'/installation/preview']:{post:operation('Review app-owned schema without installing','{manifest}; owner only. Returns exact workspace/app, target manifest/hash, expected installed version/hash and bounded table/column additions. Does not register, stage or compile. Cancel by sending no installation request.')},
  [base+'/registration']:{post:operation('Register exact workspace/app namespace','Workspace manager only; requires enabled existing app registration.')},

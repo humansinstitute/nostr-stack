@@ -21,8 +21,8 @@ const npub=(s:string)=>nip19.npubEncode(getPublicKey(sk(s)));
 let w:any,channel:any,scope:any,actors:any={},apps=['inventory','notes'];
 const app=createApp();
 const external=process.env.APP_DATA_CANDIDATE_URL;
-const request=async(label:string,path:string,body?:any,actor='owner',method='POST')=>{
- const target=(external??'http://localhost')+`/api/v5/workspaces/${w.id}/apps/${npub(label)}/${path}`;
+const request=async(label:string,path:string,body?:any,actor='owner',method='POST',workspace=w.id)=>{
+ const target=(external??'http://localhost')+`/api/v5/workspaces/${workspace}/apps/${npub(label)}/${path}`;
  const bytes=body===undefined?undefined:JSON.stringify(body);
  const event=finalizeEvent({kind:27235,created_at:Math.floor(Date.now()/1000),content:'',tags:[['u',target],['method',method],...(bytes?[['payload',createHash('sha256').update(bytes).digest('hex')]]:[])]},sk(actor));
  const init={method,headers:{'content-type':'application/json',authorization:'Nostr '+Buffer.from(JSON.stringify(event)).toString('base64')},body:bytes};
@@ -57,6 +57,51 @@ beforeAll(async()=>{
  for(const label of [...apps,'matrix'])await sql`INSERT INTO workspace_apps(workspace_owner_npub,app_npub,app_name,created_by_npub) VALUES(${npub('owner')},${npub(label)},${label},${npub('owner')})`;
 },90000);
 afterAll(async()=>{await closeAppData();await sql.end();});
+test('manager staged inventory is verified, bounded and invalidated by either head',async()=>{
+ const label='pending',path='manifests?status=staged';
+ const get=(suffix='',actor='owner')=>request(label,path+suffix,undefined,actor,'GET');
+ const stage=(version:number,expected=version-1)=>request(label,'manifest',{manifest:manifest(label,version),expected_manifest_version:expected},'owner','PUT');
+ const next=(page:any)=>get('&after_version='+page.next_after_version+'&snapshot='+page.snapshot);
+ await sql`INSERT INTO workspace_apps(workspace_owner_npub,app_npub,app_name,created_by_npub) VALUES(${npub('owner')},${npub(label)},${label},${npub('owner')})`;
+ expect((await get()).status).toBe(404);
+ expect((await request(label,'registration',{})).status).toBe(200);
+ expect(await get()).toMatchObject({status:200,approved_head:0,all_head:0,staged:[],next_after_version:null});
+ for(const actor of ['member','agent','outsider'])expect((await get('',actor)).status).toBe(404);
+ for(const suffix of ['&limit=0','&limit=101','&limit=01','&status=staged','&foo=x','&after_version=1','&snapshot=bad'])
+  expect((await get(suffix)).status).toBe(400);
+ const publisher=await resolveOrCreateFlightDeckPgActor(npub(label),'human',{sql});
+ await sql`INSERT INTO flightdeck_pg_workspace_memberships(workspace_id,actor_id,role,created_by_actor_id) VALUES(${w.id},${publisher.id},'member',${actors.owner.id})`;
+ expect((await get('',label)).status).toBe(404);
+ const one=await stage(1),two=await stage(2);
+ expect(one.status).toBe(200);
+ expect(two.status).toBe(200);
+ expect((await request(label,path,undefined,'owner','GET',randomUUID())).status).toBe(404);
+ const divergent=manifest(label,2);divergent.tables.records.columns.title.max_len=127;
+ expect(await request(label,'manifest',{manifest:divergent,expected_manifest_version:1},'owner','PUT')).toMatchObject({status:409,code:'manifest_version_reused'});
+ const first=await get('&limit=1');
+ expect(first.staged).toEqual([{manifest_version:1,checksum:one.checksum}]);
+ expect(first.next_after_version).toBe(1);
+ expect((await next(first)).staged).toEqual([{manifest_version:2,checksum:two.checksum}]);
+ expect((await request(label,'manifest/approve',{manifest_version:1})).status).toBe(200);
+ expect(await next(first)).toMatchObject({status:409,code:'manifest_snapshot_changed'});
+ expect((await stage(3,1)).status).toBe(409);
+ const concurrent=await Promise.all([stage(3),stage(3)]);
+ expect(concurrent.map(r=>r.status)).toEqual([200,200]);
+ expect(concurrent[0].checksum).toBe(concurrent[1].checksum);
+ const restarted=await get('&limit=1');
+ expect(restarted).toMatchObject({approved_head:1,all_head:3,next_after_version:2});
+ const [append,racingRead]=await Promise.all([stage(4),next(restarted)]);
+ expect(append.status).toBe(200);
+ if(racingRead.status===200){
+  expect(racingRead.all_head).toBe(3);
+  expect(racingRead.staged).toEqual([{manifest_version:3,checksum:concurrent[0].checksum}]);
+ }else expect(racingRead).toMatchObject({status:409,code:'manifest_snapshot_changed'});
+ expect(await next(restarted)).toMatchObject({status:409,code:'manifest_snapshot_changed'});
+ await sql`UPDATE nstack_app.manifests SET checksum='bad' WHERE workspace_id=${w.id} AND app_npub=${npub(label)} AND version=2`;
+ expect(await get()).toMatchObject({status:409,code:'manifest_identity_mismatch'});
+ await sql`UPDATE workspace_apps SET enabled=false WHERE workspace_owner_npub=${npub('owner')} AND app_npub=${npub(label)}`;
+ expect((await get()).status).toBe(404);
+},30000);
 for(const label of apps)test(`${label}: independent registration, staged schema, CRUD, CAS, receipts, evolution and sync`,async()=>{
  expect((await request(label,'registration',{})).status).toBe(200);
  const m=manifest(label);

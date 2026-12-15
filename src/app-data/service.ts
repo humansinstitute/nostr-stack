@@ -47,6 +47,50 @@ export async function registration(ctx:Context) {
   return {registration:r};
  });
 }
+export async function stagedManifests(ctx:Context, query:URLSearchParams) {
+ const limit=query.get('limit')??'50';
+ const after=query.get('after_version'), snapshot=query.get('snapshot');
+ for(const key of query.keys()) {
+  if(!['status','limit','after_version','snapshot'].includes(key)||query.getAll(key).length!==1)
+   fail('bad_manifest_query');
+ }
+ if(query.get('status')!=='staged'||!/^(?:[1-9][0-9]?|100)$/.test(limit)||
+    (after===null)!==(snapshot===null)||
+    (after!==null&&(!/^[1-9][0-9]{0,9}$/.test(after)||Number(after)>2147483647))||
+    (snapshot!==null&&!/^[a-f0-9]{64}$/.test(snapshot))) fail('bad_manifest_query');
+
+ // The same workspace/app transaction lock serializes stage and approval.
+ // Versions append consecutively and approval advances a contiguous prefix.
+ return transaction(ctx,false,async(sql,w)=>{
+  if(w.app_npub===null)fail('unavailable',404);
+  await manage(sql,ctx,w);
+  await registered(sql,ctx);
+  const heads=await sql`
+   (SELECT version,checksum,manifest FROM nstack_app.manifests
+    WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} ORDER BY version DESC LIMIT 1)
+   UNION ALL
+   (SELECT version,checksum,manifest FROM nstack_app.manifests
+    WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND approved ORDER BY version DESC LIMIT 1)
+   ORDER BY version DESC`;
+  heads.forEach(verifyManifestIdentity);
+  const approved_head=heads[1]?.version??0, all_head=heads[0]?.version??0;
+  const current=digest([ctx.workspace,ctx.app,approved_head,all_head,heads.map(h=>h.checksum)]);
+  if(snapshot!==null&&snapshot!==current)fail('manifest_snapshot_changed',409);
+  const start=after===null?approved_head:Number(after);
+  if(after!==null&&(start<=approved_head||start>=all_head))fail('bad_manifest_query');
+  const rows=await sql`SELECT version,checksum,manifest FROM nstack_app.manifests
+   WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND NOT approved
+   AND version>${start} ORDER BY version LIMIT ${Number(limit)}`;
+  if(rows.length!==Math.min(Number(limit),all_head-start))fail('manifest_identity_mismatch',409);
+  const staged=rows.map((row,index)=>{
+   verifyManifestIdentity(row);
+   if(row.version!==start+index+1)fail('manifest_identity_mismatch',409);
+   return {manifest_version:row.version,checksum:row.checksum};
+  });
+  const end=start+rows.length;
+  return {approved_head,all_head,staged,snapshot:current,next_after_version:end<all_head?end:null};
+ });
+}
 export async function stage(ctx:Context,input:any) {
  fields(input,['expected_manifest_version','manifest']);validateManifest(input.manifest);
  return transaction(ctx,true,(sql,w)=>{if(w.app_npub===null)fail('exact_approval_required',409);return stageInTransaction(sql,ctx,w,input);});

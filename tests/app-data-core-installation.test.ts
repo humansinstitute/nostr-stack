@@ -169,6 +169,7 @@ describe.skipIf(!fixture)('app-owned declarative installation on fresh core', ()
   });
 
   test('core installation cannot bypass exact approval through compatibility registration or version-only routes', async () => {
+    expect((await request('inventory', 'manifests?status=staged', undefined, 'owner', 'GET')).status).toBe(404);
     expect(await request('inventory', 'registration', {})).toMatchObject({ status: 409, body: { code: 'exact_approval_required' } });
     expect(await request('inventory', 'manifest', { expected_manifest_version: 2, manifest: manifest('inventory', 3) }, 'owner', 'PUT')).toMatchObject({ status: 409, body: { code: 'exact_approval_required' } });
     expect(await request('inventory', 'manifest/approve', { manifest_version: 2 })).toMatchObject({ status: 409, body: { code: 'exact_approval_required' } });

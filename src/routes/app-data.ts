@@ -29,6 +29,10 @@ appDataRouter.all('/:workspaceId/apps/:appNpub/*',async c=>{
   else if(suffix==='installation/preview'&&method==='POST')result=await service.previewInstallation(ctx,body);
   else if(suffix==='registration'&&method==='POST')result=await service.registration(ctx);
   else if(suffix==='manifest'&&method==='PUT')result=await service.stage(ctx,body);
+  else if(suffix==='manifests'&&method==='GET'){
+   c.header('Cache-Control','no-store');
+   result=await service.stagedManifests(ctx,new URL(c.req.url).searchParams);
+  }
   else if(suffix==='manifest'&&method==='GET')result=await service.readManifest(ctx);
   else if(suffix==='manifest/approve'&&method==='POST')result=await service.approve(ctx,body);
   else if(suffix==='capabilities'&&method==='GET')result=await service.capabilities(ctx);
