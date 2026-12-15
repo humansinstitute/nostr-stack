@@ -404,8 +404,16 @@ describe.skipIf(!fixture)('Ambulando Routines on NStack App Data (isolated Postg
     const released = JSON.parse(readFileSync('src/installation/ambulando-app-data.release.v5.3.json', 'utf8')).manifest as Manifest;
     const v1 = { ...structuredClone(released), version: 1 } as Manifest; delete (v1 as any).legacy_read_version;
     const first = await install(v1, 0, null, 'cowner', wsC); expect(first.status, JSON.stringify(first.body)).toBe(200);
+    const seeded = await send(C.insertRow(baseOf(wsC), 'resource_view_states', randomUUID(), { resource_type: 'task', resource_id: randomUUID(), scope_id: randomUUID(), channel_id: randomUUID(), viewed_activity_version: '7' }, null, mid()), 'cowner');
+    expect(seeded.status, JSON.stringify(seeded.body)).toBe(200);
     const next = routinesSuccessor(v1);
     const up = await install(next, 1, digest(v1), 'cowner', wsC); expect(up.status, JSON.stringify(up.body)).toBe(200);
+    // existing rows survive the upgrade byte for byte and keep accepting writes under the legacy profile
+    const after = await rowOf<any>('resource_view_states', seeded.body.row.id, 'cowner', wsC);
+    expect(after).toMatchObject({ id: seeded.body.row.id, row_version: seeded.body.row.row_version, created_at: seeded.body.row.created_at, viewed_activity_version: '7' });
+    const bumped = await send(C.updateRow(baseOf(wsC), 'resource_view_states', after.id, after.row_version, { viewed_activity_version: '9' }, mid()), 'cowner');
+    expect(bumped.status, JSON.stringify(bumped.body)).toBe(200);
+    expect((await send(C.updateRow(baseOf(wsC), 'resource_view_states', after.id, bumped.body.row.row_version, { viewed_activity_version: '8' }, mid()), 'cowner')).status).toBe(409); // monotonic rule intact
     // old clients (no profile header) keep the declared legacy read profile and never see Routines tables
     const legacy = await send({ method: 'GET', path: app('capabilities', wsC) }, 'cowner');
     expect(legacy.body.tables.map((t: any) => t.name).sort()).toEqual(['file_resource_view_states', 'resource_view_states']);
@@ -417,5 +425,28 @@ describe.skipIf(!fixture)('Ambulando Routines on NStack App Data (isolated Postg
     expect(r.status, JSON.stringify(profile)).toBe(200);
     expect(profile.ready).toBe(true);
     expect(profile.tables.map((t: any) => t.name)).toEqual(expect.arrayContaining(['resource_view_states', 'routines', 'run_jobs', 'artifact_refs']));
+  });
+
+  test('upgrade with existing Routines data: additive change keeps every row; non-additive change is refused with data untouched', async () => {
+    const before = { job: await rowOf<any>('run_jobs', jobId), result: await rowOf<any>('step_results', resultId), runs: (await query<any>('routine_runs', 'routine_id', routineId)).length };
+    const v2 = routinesManifest(2); v2.tables.run_jobs.columns.trace_id = { type: 'text', max_len: 64, nullable: true };
+    const up = await install(v2, 1, digest(routinesManifest()));
+    expect(up.status, JSON.stringify(up.body)).toBe(200);
+    expect((await install(v2, 1, digest(routinesManifest()))).status).toBe(200); // repeat is idempotent
+    const job2 = await rowOf<any>('run_jobs', jobId);
+    expect(job2).toMatchObject({ id: before.job.id, row_version: before.job.row_version, state: before.job.state, fence: before.job.fence, created_at: before.job.created_at });
+    expect(job2.trace_id ?? null).toBeNull();
+    expect(await rowOf('step_results', resultId)).toEqual(before.result);
+    expect((await query<any>('routine_runs', 'routine_id', routineId)).length).toBe(before.runs);
+    const reopened = await send(C.updateRow(baseOf(wsA), 'run_jobs', jobId, job2.row_version, { state: 'queued' }, mid()), 'agent');
+    expect(reopened.status).toBe(409); // transition rules still apply after the upgrade
+    const traced = await send(C.updateRow(baseOf(wsA), 'run_jobs', jobId, job2.row_version, { trace_id: 'trace-1' }, mid()), 'agent');
+    expect(traced.status, JSON.stringify(traced.body)).toBe(200); // the new column is writable
+    job2.row_version = traced.body.row.row_version; job2.trace_id = 'trace-1'; job2.updated_at = traced.body.row.updated_at; job2.updated_by_actor_id = traced.body.row.updated_by_actor_id;
+    // a narrowing/non-additive successor is refused and nothing changes
+    const bad = routinesManifest(3); bad.tables.run_jobs.columns.trace_id = { type: 'text', max_len: 64, nullable: true }; delete (bad.tables.run_jobs.columns.fence as any).monotonic;
+    expect((await install(bad, 2, digest(v2))).status).toBe(409);
+    expect((await send({ method: 'GET', path: app('capabilities') }, 'agent')).body.manifest_sha256).toBe(digest(v2));
+    expect(await rowOf('run_jobs', jobId)).toEqual(job2);
   });
 });
