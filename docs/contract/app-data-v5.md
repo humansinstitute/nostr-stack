@@ -168,6 +168,12 @@ reused mutation ID returns 409. Receipts currently have no expiry (exceeding the
 seven-day minimum). Rejected attempts produce no receipt or journal entry.
 Actor predicates are not exposed by v5 yet.
 
+### Channel approval
+
+[Channel approvals](channel-approval-v1.md) describe an opt-in, app-scoped assignment
+and decision policy for immutable editions. These tables replace ordinary mutation
+verbs and require exact manifest approval.
+
 ### Personal delegated records (`owner_or_grant`)
 
 `policy: {mode:'owner_or_grant', owner_column, <authority>}` (no verbs, null container). The

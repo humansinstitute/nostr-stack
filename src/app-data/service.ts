@@ -10,7 +10,7 @@ import { requireCoreWorkspaceOwner, corePermission, allowedCoreContainers } from
 import { authorizeFlightDeckPgOperation } from '../services/flightdeck-pg-authorization';
 import { connection,verifyRole,type Db } from './connections';
 import { snapshotLimits,SnapshotLimitError } from './limits';
-import { additive,checks,columnSql,delegations,digest,fail,fields,ident,literal,validateManifest,verifyReadProfile,value,readAliases,writeAliases,manageAliases,type Manifest,type Table } from './manifest';
+import { hasChannelApprovals,additive,checks,columnSql,delegations,digest,fail,fields,ident,literal,validateManifest,verifyReadProfile,value,readAliases,writeAliases,manageAliases,type Column,type Manifest,type Table } from './manifest';
 export type Context={workspace:string;app:string;actor:string;readVersion?:number;approvalEvent?:Record<string,unknown>};
 const aclTables='flightdeck_pg_workspaces,flightdeck_pg_actors,flightdeck_pg_workspace_memberships,flightdeck_pg_channels,flightdeck_pg_scopes,flightdeck_pg_permission_grants,flightdeck_pg_group_memberships,flightdeck_pg_group_edges,workspace_apps';
 export async function transaction<T>(ctx:Context,ddl:boolean,fn:(sql:Db,w:any,actor:any)=>Promise<T>,allowUnregistered=false):Promise<T> {
@@ -56,18 +56,20 @@ async function stageInTransaction(sql:Db,ctx:Context,w:any,input:any) {
   if(ctx.actor!==ctx.app) await manage(sql,ctx,w);
   await registered(sql,ctx);
   const m:Manifest=input.manifest,h=digest(m);
-  const [same]=await sql`SELECT checksum,approved FROM nstack_app.manifests WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND version=${m.version}`;
-  if(same) {if(same.checksum!==h) fail('manifest_version_reused',409);return {manifest_version:m.version,checksum:h,approved:same.approved};}
-  const [last]=await sql`SELECT version,manifest FROM nstack_app.manifests WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} ORDER BY version DESC LIMIT 1`;
+  const [same]=await sql`SELECT manifest,version,checksum,approved FROM nstack_app.manifests WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND version=${m.version}`;
+  if(same) {verifyManifestIdentity(same);if(same.checksum!==h) fail('manifest_version_reused',409);return {manifest_version:m.version,checksum:h,approved:same.approved};}
+  const [last]=await sql`SELECT version,manifest,checksum FROM nstack_app.manifests WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} ORDER BY version DESC LIMIT 1`;
   if((last?.version??0)!==input.expected_manifest_version||m.version!==(last?.version??0)+1) fail('manifest_conflict',409);
+  if(last)verifyManifestIdentity(last);
   additive(last?.manifest,m);await validateDeclaredProfile(sql,ctx,m);await aliasesRegistered(sql,ctx,m);
   await sql`INSERT INTO nstack_app.manifests(workspace_id,app_npub,version,checksum,manifest) VALUES(${ctx.workspace},${ctx.app},${m.version},${h},${sql.json(m as any)})`;
   return {manifest_version:m.version,checksum:h,approved:false};
 }
 async function validateDeclaredProfile(sql:Db,ctx:Context,m:Manifest) {
  if(m.legacy_read_version === undefined)return;
- const [old]=await sql`SELECT manifest FROM nstack_app.manifests WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND version=${m.legacy_read_version} AND approved`;
+ const [old]=await sql`SELECT manifest,version,checksum FROM nstack_app.manifests WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND version=${m.legacy_read_version} AND approved`;
  if(!old)fail('read_profile_not_approved',409);
+ verifyManifestIdentity(old);
  verifyReadProfile(old.manifest,m);
 }
 const systemColumns=['workspace_id','container_id','row_version','created_at','created_by_actor_id','updated_at','updated_by_actor_id','deleted_at'];
@@ -88,7 +90,7 @@ async function aliasesRegistered(sql:Db,ctx:Context,m:Manifest) {
  const wanted=[...new Set(Object.values(m.verbs))];
  if(!wanted.length) return;
  const [workspace]=await sql`SELECT app_npub FROM flightdeck_pg_workspaces WHERE id=${ctx.workspace}`;
- if(workspace?.app_npub===null) {if(wanted.some(v=>manageAliases.includes(v)))await requireManagePolicyEngine(sql);if(wanted.some(v=>![...readAliases,...writeAliases,...manageAliases].includes(v)))fail('unregistered_verb_alias',422);return;}
+ if(workspace?.app_npub===null) {if(hasChannelApprovals(m))fail('channel_workspace_required',422);if(wanted.some(v=>manageAliases.includes(v)))await requireManagePolicyEngine(sql);if(wanted.some(v=>![...readAliases,...writeAliases,...manageAliases].includes(v)))fail('unregistered_verb_alias',422);return;}
  if(wanted.some(v=>manageAliases.includes(v)))fail('unregistered_verb_alias',422);
  const known=await sql`SELECT permission FROM flightdeck_pg_permission_definitions WHERE resource_type='channel' AND permission=ANY(${wanted}::text[])`;
  if(known.length!==wanted.length) fail('unregistered_verb_alias',422);
@@ -97,28 +99,36 @@ async function registered(sql:Db,ctx:Context) {
  const [r]=await sql`SELECT * FROM nstack_app.registrations WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app}`;
  if(!r) fail('unavailable',404);return r;
 }
+function verifyManifestIdentity(row:any) {
+ if(row.manifest?.version!==row.version||digest(row.manifest)!==row.checksum) fail('manifest_identity_mismatch',409);
+}
 async function active(sql:Db,ctx:Context) {
  const registration=await registered(sql,ctx);
- const [m]=await sql`SELECT manifest,version FROM nstack_app.manifests WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND approved ORDER BY version DESC LIMIT 1`;
+ const [m]=await sql`SELECT manifest,version,checksum FROM nstack_app.manifests WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND approved ORDER BY version DESC LIMIT 1`;
  if(!m) fail('manifest_not_active',409);
+ verifyManifestIdentity(m);
  const manifest = m.manifest as Manifest;
  const version = ctx.readVersion === undefined ? Number(m.version) : ctx.readVersion || manifest.legacy_read_version || Number(m.version);
  if (!Number.isSafeInteger(version) || version < 1 || version > Number(m.version)) fail('unsupported_read_profile',409);
- const [profile] = await sql`SELECT manifest,checksum FROM nstack_app.manifests WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND approved AND version=${version}`;
+ const [profile] = await sql`SELECT manifest,version,checksum FROM nstack_app.manifests WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND approved AND version=${version}`;
  if (!profile) fail('unsupported_read_profile',409);
+ verifyManifestIdentity(profile);
  verifyReadProfile(profile.manifest,manifest);
  return {...registration,manifest,version:m.version,reader:profile.manifest as Manifest,readerVersion:version};
 }
 export async function approve(ctx:Context,input:any) {
- fields(input,['manifest_version']);if(!Number.isSafeInteger(input.manifest_version)) fail('bad_version');
+ fields(input,['manifest_version','manifest_sha256']);if(!Number.isSafeInteger(input.manifest_version)) fail('bad_version');
  return transaction(ctx,true,(sql,w)=>{if(w.app_npub===null)fail('exact_approval_required',409);return approveInTransaction(sql,ctx,w,input);});
 }
 async function approveInTransaction(sql:Db,ctx:Context,w:any,input:any) {
   await manage(sql,ctx,w);const r=await registered(sql,ctx);
   const [next]=await sql`SELECT * FROM nstack_app.manifests WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND version=${input.manifest_version}`;
   if(!next) fail('manifest_not_staged',409);
+  verifyManifestIdentity(next);
+  if(w.app_npub!==null&&(input.manifest_sha256!==undefined||hasChannelApprovals(next.manifest))&&input.manifest_sha256!==next.checksum)fail('manifest_digest_mismatch',409);
   if(next.approved) return {manifest_version:next.version,checksum:next.checksum,approved:true};
-  const [prior]=await sql`SELECT manifest,version FROM nstack_app.manifests WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND approved ORDER BY version DESC LIMIT 1`;
+  const [prior]=await sql`SELECT manifest,version,checksum FROM nstack_app.manifests WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND approved ORDER BY version DESC LIMIT 1`;
+  if(prior)verifyManifestIdentity(prior);
   if((prior?.version??0)!==next.version-1) fail('approval_order_conflict',409);
   validateManifest(next.manifest);additive(prior?.manifest,next.manifest);await validateDeclaredProfile(sql,ctx,next.manifest);await aliasesRegistered(sql,ctx,next.manifest);
   const m:Manifest=next.manifest,s=ident(r.schema_name);
@@ -287,6 +297,40 @@ function rules(t:Table,current:any,data:any,kind:'insert'|'update'|'delete',now:
  }
  return out;
 }
+// Called under the namespace advisory lock and authority snapshot, including
+// every batch operation. A receipt replay never executes this transition again.
+async function authorizeApproval(sql:Db,ctx:Context,w:any,actor:any,r:any,name:string,t:Table,scope:any,kind:Op['kind'],data:any) {
+ const policy=t.policy.approval!;
+ const channel=scope.container_id;
+ if(w.app_npub===null||!channel||kind==='update'||!await permission(sql,ctx,w,'channel.read',channel)) fail('unavailable',404);
+ if(policy.kind==='grant') {
+  if(!await permission(sql,ctx,w,'channel.grants.manage',channel)) fail('unavailable',404);
+  if(kind==='insert') {
+   const grantee=data?.grantee_id;
+   value(t.columns.grantee_id,grantee);
+   if(grantee.toLowerCase()===actor.id) fail('self_grant',422);
+   const [member]=await sql`SELECT 1 FROM flightdeck_pg_workspace_memberships WHERE workspace_id=${ctx.workspace} AND actor_id=${grantee}::uuid`;
+   if(!member) fail('unavailable',404);
+   const grants=await location(sql,r,name);
+   const [existing]=await sql.unsafe(`SELECT 1 FROM ${grants} WHERE workspace_id=$1 AND container_id=$2
+     AND grantee_id=$3 AND deleted_at IS NULL LIMIT 1`,[ctx.workspace,channel,grantee]);
+   if(existing) fail('active_grant_exists',409);
+  }
+  return;
+ }
+ const decision=kind==='insert'?data:scope;
+ if(kind==='delete'&&scope.created_by_actor_id!==actor.id) fail('unavailable',404);
+ value(t.columns.grant_id,decision?.grant_id);
+ await verifyBinding(sql,ctx,r,policy.grants);
+ const grant=await readPhysical(sql,r,policy.grants,decision.grant_id);
+ if(!grant||grant.deleted_at||grant.container_id!==channel||grant.grantee_id!==actor.id) fail('unavailable',404);
+ value(t.columns.version_id,decision.version_id);
+ await verifyBinding(sql,ctx,r,policy.versions);
+ const version=await readPhysical(sql,r,policy.versions,decision.version_id);
+ if(!version||version.deleted_at||version.container_id!==channel||version.created_by_actor_id===actor.id) fail('unavailable',404);
+ if(decision.payload_sha256!==digest(version.payload)) fail('approval_digest_mismatch',409);
+}
+
 /** One authorized, validated row write. Returns a neutral conflict or the committed row. */
 async function apply(sql:Db,ctx:Context,w:any,actor:any,r:any,op:Op) {
  const {table:name,key,kind,input}=op,t=table(r.manifest,name),reader=readerTable(r,name);
@@ -297,7 +341,8 @@ async function apply(sql:Db,ctx:Context,w:any,actor:any,r:any,op:Op) {
  const current=await readPhysical(sql,r,name,key,actor.id);
  const ownerColumn=t.policy.owner_column;
  const scope=current??{created_by_actor_id:actor.id,container_id:input.container_id??null,...ownerColumn?{[ownerColumn]:input.data?.[ownerColumn]}:{}};
- if(!await rowAllowed(sql,ctx,w,actor,t,r.manifest,scope,kind==='update'?'update':kind==='delete'?'delete':'insert')) fail('unavailable',404);
+ if(t.policy.approval) await authorizeApproval(sql,ctx,w,actor,r,name,t,scope,kind,input.data);
+ else if(!await rowAllowed(sql,ctx,w,actor,t,r.manifest,scope,kind==='update'?'update':kind==='delete'?'delete':'insert')) fail('unavailable',404);
  if(kind==='insert'&&r.manifest.verbs[t.policy.insert??'']==='resource.manage'&&!await rowAllowed(sql,ctx,w,actor,t,r.manifest,scope))fail('unavailable',404);
  if(current&&!await rowAllowed(sql,ctx,w,actor,t,r.manifest,current)) fail('unavailable',404);
  if(t.edit_session_required&&kind!=='insert'){
@@ -310,7 +355,7 @@ async function apply(sql:Db,ctx:Context,w:any,actor:any,r:any,op:Op) {
  if(kind==='delete'&&Object.keys(data).length) fail('delete_data_forbidden');
  for(const [c,v] of Object.entries(data)) {value(t.columns[c],v);if(current&&t.columns[c].immutable&&digest(current[c])!==digest(v)) fail('immutable_column');}
  // A grantor cannot grant themselves access: grants must name another actor.
- if(kind!=='delete') for(const o of Object.values(r.manifest.tables)) if(o.policy.grants?.table===name&&data[o.policy.grants.grantee_column]===actor.id) fail('self_grant',422);
+ if(kind!=='delete') for(const o of Object.values((r.manifest as Manifest).tables)) if(o.policy.grants?.table===name&&data[o.policy.grants.grantee_column]===actor.id) fail('self_grant',422);
  const now=new Date().toISOString();
  const d:any={...data,row_version:String(BigInt(input.expected_row_version)+1n),deleted_at:kind==='delete'?now:null};
  if(kind!=='delete') Object.assign(d,rules(t,current,data,kind,now));
@@ -327,7 +372,7 @@ async function apply(sql:Db,ctx:Context,w:any,actor:any,r:any,op:Op) {
  }
  // Validate parent visibility as well as the database-enforced same-container/owner FK.
  // Actor-scoped references restrict parent removal: tombstone the caller's live children first (same atomic batch).
- if(kind==='delete'&&t.key_scope==='actor') for(const [child,ct] of Object.entries(r.manifest.tables)) for(const fk of ct.foreign_keys??[]) if(fk.table===name&&ct.key_scope==='actor') {
+ if(kind==='delete'&&t.key_scope==='actor') for(const [child,ct] of Object.entries((r.manifest as Manifest).tables)) for(const fk of ct.foreign_keys??[]) if(fk.table===name&&ct.key_scope==='actor') {
   const [live]=await sql.unsafe(`SELECT 1 FROM ${await location(sql,r,child)} WHERE workspace_id=$1 AND ${ident(fk.columns[0])}=$2 AND created_by_actor_id=$3::uuid AND deleted_at IS NULL LIMIT 1`,[ctx.workspace,key,actor.id]);
   if(live) fail('foreign_key_in_use',409);
  }
@@ -355,7 +400,7 @@ export async function mutate(ctx:Context,name:string,key:string,input:any,kind:'
   if(receipt) {
    if(receipt.request_sha256!==h) fail('mutation_id_reused',409);
    const now=await readPhysical(sql,r,name,key,actor.id);
-   if(!now||!await rowAllowed(sql,ctx,w,actor,t,r.manifest,now)) return {status:'committed',client_mutation_id:input.client_mutation_id,replayed:true,unavailable:true};
+   if(!now||(t.policy.approval&&now.deleted_at)||!await rowAllowed(sql,ctx,w,actor,t,r.manifest,now)) return {status:'committed',client_mutation_id:input.client_mutation_id,replayed:true,unavailable:true};
    return projectMutation(r,name,{...receipt.result,replayed:true});
   }
   const done:any=await apply(sql,ctx,w,actor,r,{table:name,key,kind,input});
@@ -389,7 +434,7 @@ export async function batch(ctx:Context,input:any) {
     const results=[];
     for(const res of receipt.result.results) {
      const now=await readPhysical(sql,r,res.table,res.key,actor.id);
-     results.push(now&&await rowAllowed(sql,ctx,w,actor,table(r.manifest,res.table),r.manifest,now)?projectMutation(r,res.table,res):{table:res.table,key:res.key,unavailable:true});
+     results.push(now&&!(r.manifest.tables[res.table].policy.approval&&now.deleted_at)&&await rowAllowed(sql,ctx,w,actor,table(r.manifest,res.table),r.manifest,now)?projectMutation(r,res.table,res):{table:res.table,key:res.key,unavailable:true});
     }
     return {...receipt.result,results,replayed:true};
    }
@@ -417,7 +462,7 @@ async function visibility(sql:Db,ctx:Context,w:any,actor:any,t:Table,m:Manifest)
  }
  const channels=w.app_npub===null ? (await allowedCoreContainers(sql,ctx,m.verbs[t.policy.read!])).map(id=>({id})) : await sql`SELECT id FROM flightdeck_pg_channels WHERE workspace_id=${ctx.workspace} ORDER BY id LIMIT 1001`;
  if(channels.length>1000) fail('scope_query_limit',413);
- const allowed=[];
+ const allowed:string[]=[];
  for(const c of channels) if(await permission(sql,ctx,w,m.verbs[t.policy.read!],c.id)) allowed.push(c.id);
  return (ref,bind)=>`${ref('container_id')}=ANY(${bind(allowed)}::uuid[])`;
 }
@@ -536,7 +581,7 @@ export async function sync(ctx:Context,input:any) {
 export async function capabilities(ctx:Context) {
  return transaction(ctx,false,async(sql)=>{
   const [reg]=await sql`SELECT schema_name FROM nstack_app.registrations WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app}`;
-  const [m]=reg?await sql`SELECT manifest,version FROM nstack_app.manifests WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND approved ORDER BY version DESC LIMIT 1`:[];
+  const [m]=reg?await sql`SELECT version FROM nstack_app.manifests WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND approved ORDER BY version DESC LIMIT 1`:[];
   if(!reg||!m) fail('not_installed',404);
   const r=await active(sql,ctx),manifest=r.reader;
   const snapshot=snapshotLimits();
@@ -556,7 +601,7 @@ export async function capabilities(ctx:Context) {
    ready:tables.every(t=>t.binding.state==='active'&&t.binding.verified),tables,
    limits:{snapshot:{max_rows:snapshot.max_rows,max_bytes:snapshot.max_bytes,hard_max_rows:snapshot.hard_rows,per_actor_quota:snapshot.per_actor_quota,expiry_seconds:snapshot.expiry_seconds},
     page:{max_limit:200,max_bytes:1_000_000},query:{max_limit:200},batch:{max_ops:maxBatch},row:{max_bytes:262144}},
-   features:['manifest_read_profiles_v1','atomic_batch','actor_scoped_references','snapshot_limit_413_details',...(Object.values(r.manifest.tables).some((t:any)=>t.foreign_keys?.some((f:any)=>f.same_creator))?['creator_bound_references_v1']:[])]};
+   features:[...(hasChannelApprovals(manifest)?['channel_approval_v1']:[]),'manifest_read_profiles_v1','atomic_batch','actor_scoped_references','snapshot_limit_413_details',...(Object.values(r.manifest.tables).some((t:any)=>t.foreign_keys?.some((f:any)=>f.same_creator))?['creator_bound_references_v1']:[])]};
  });
 }
 

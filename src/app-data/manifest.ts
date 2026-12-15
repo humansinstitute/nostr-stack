@@ -9,7 +9,10 @@ export function fields(value: any, keys: string[]) {
   if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(k=>!keys.includes(k))) fail('invalid_fields');
 }
 export type Column = {type:'uuid'|'text'|'int'|'bigint'|'bool'|'timestamptz'|'json';nullable?:boolean;default?:any;max_len?:number;enum?:string[];max_bytes?:number;schema?:any;immutable?:boolean;monotonic?:'increase'|'decrease';transitions?:Record<string,string[]>;initial?:string[];server?:'now'|'counter'};
-export type Table = {edit_session_required?:boolean;resource_key?:boolean;signed_envelopes?:EnvelopeRule[];revision_history?:boolean;profile:'MR'|'IH';key_scope?:'global'|'actor';columns:Record<string,Column>;indexes:string[][];unique?:string[][];foreign_keys?:{columns:string[];table:string;references:string[];on_delete:'restrict';same_creator?:boolean}[];policy:{mode:'owner_only'|'container'|'owner_or_grant';owner_column?:string;delegation?:string;grants?:{table:string;grantee_column:string;read_column?:string;write_column?:string};read?:string;insert?:string;update_own?:string;update_any?:string;delete_own?:string;delete_any?:string}};
+export type ChannelApproval =
+  | { kind: 'grant'; decisions: string }
+  | { kind: 'decision'; grants: string; versions: string };
+export type Table = {edit_session_required?:boolean;resource_key?:boolean;signed_envelopes?:EnvelopeRule[];revision_history?:boolean;profile:'MR'|'IH';key_scope?:'global'|'actor';columns:Record<string,Column>;indexes:string[][];unique?:string[][];foreign_keys?:{columns:string[];table:string;references:string[];on_delete:'restrict';same_creator?:boolean}[];policy:{approval?:ChannelApproval;mode:'owner_only'|'container'|'owner_or_grant';owner_column?:string;delegation?:string;grants?:{table:string;grantee_column:string;read_column?:string;write_column?:string};read?:string;insert?:string;update_own?:string;update_any?:string;delete_own?:string;delete_any?:string}};
 export type Manifest = {legacy_read_version?:number;version:number;app_slug:string;verbs:Record<string,string>;tables:Record<string,Table>};
 /** Existing channel-anchored registered permissions an app verb may alias, by class. Grant-management
  * (channel.manage/grant/grants.*) and every workspace/scope-anchored permission are deliberately absent. */
@@ -65,13 +68,13 @@ export function validateManifest(m:any): asserts m is Manifest {
     for(const index of [...t.indexes,...t.unique??[]]) {
       if(!Array.isArray(index)||index.length<1||index.length>8||new Set(index).size!==index.length||index.some(c=>!t.columns[c]&&!['container_id','created_by_actor_id'].includes(c))) fail('bad_index');
     }
-    fields(t.policy,['mode','owner_column','delegation','grants','read','insert','update_own','update_any','delete_own','delete_any']);
+    fields(t.policy,['mode','approval','owner_column','delegation','grants','read','insert','update_own','update_any','delete_own','delete_any']);
     if(!['owner_only','container','owner_or_grant'].includes(t.policy.mode)) fail('unsupported_policy');
     if(t.policy.mode!=='owner_or_grant'&&(t.policy.owner_column!==undefined||t.policy.delegation!==undefined||t.policy.grants!==undefined)) fail('bad_policy');
     if(t.policy.mode==='owner_or_grant') {
       const p=t.policy,o=t.columns[p.owner_column as string];
       // Exactly one authority: a named legacy platform adapter, or an app-owned grants table in this namespace.
-      if(!o||o.type!=='uuid'||o.nullable||!o.immutable||(p.delegation===undefined)===(p.grants===undefined)||t.key_scope==='actor'||t.foreign_keys?.length||Object.keys(p).some(k=>!['mode','owner_column','delegation','grants'].includes(k))||Object.values(m.tables).some(x=>x.foreign_keys?.some(fk=>fk.table===name))) fail('bad_owner_or_grant_policy');
+      if(!o||o.type!=='uuid'||o.nullable||!o.immutable||(p.delegation===undefined)===(p.grants===undefined)||t.key_scope==='actor'||t.foreign_keys?.length||Object.keys(p).some(k=>!['mode','owner_column','delegation','grants'].includes(k))||Object.values((m as Manifest).tables).some(x=>x.foreign_keys?.some(fk=>fk.table===name))) fail('bad_owner_or_grant_policy');
       if(p.delegation!==undefined&&!Object.hasOwn(delegations,p.delegation)) fail('bad_owner_or_grant_policy');
       if(p.grants!==undefined) {
         fields(p.grants,['table','grantee_column','read_column','write_column']);
@@ -83,7 +86,8 @@ export function validateManifest(m:any): asserts m is Manifest {
         for(const c of [p.grants.read_column,p.grants.write_column]) if(c!==undefined&&(col(c)?.type!=='bool'||col(c)?.nullable)) fail('bad_grants_table');
       }
     }
-    if(t.policy.mode==='container') {
+    if(t.policy.approval!==undefined) validateApproval(m,name,t);
+    else if(t.policy.mode==='container') {
       if(!t.policy.read||!t.policy.insert) fail('policy_verbs_required');
       for(const [op,v] of Object.entries(t.policy)) if(op!=='mode'&&(typeof v!=='string'||!m.verbs[v]||!(op==='read'?readAliases:[...writeAliases,...manageAliases]).includes(m.verbs[v]))) fail('bad_policy_verb');
     }
@@ -94,6 +98,45 @@ export function validateManifest(m:any): asserts m is Manifest {
     }
   }
 }
+export function hasChannelApprovals(m: Manifest) {
+  return Object.values(m.tables).some(t => t.policy.approval !== undefined);
+}
+
+// A reserved policy replaces ordinary mutation verbs. No alternate write path or
+// grant reuse across decision families. Fixed shapes make additive drift fail closed.
+function validateApproval(m: Manifest, name: string, t: Table) {
+  const a = t.policy.approval!;
+  const invalid = () => fail('bad_channel_approval', 422);
+  fields(t.policy, ['mode', 'read', 'approval']);
+  if (t.policy.mode !== 'container' || m.verbs[t.policy.read!] !== 'channel.read'
+    || t.profile !== 'MR' || t.key_scope === 'actor' || t.resource_key || t.edit_session_required
+    || t.signed_envelopes || !a || typeof a !== 'object') invalid();
+  const id = { type: 'uuid' };
+  const ref = { ...id, immutable: true };
+  if (a.kind === 'grant') {
+    fields(a, ['kind', 'decisions']);
+    const target = m.tables[a.decisions]?.policy?.approval;
+    if (typeof a.decisions !== 'string' || target?.kind !== 'decision' || target.grants !== name
+      || !t.indexes.some(index => index[0] === 'grantee_id')
+      || digest(t.columns) !== digest({ id, grantee_id: ref }) || t.foreign_keys?.length || t.unique?.length) invalid();
+  } else if (a.kind === 'decision') {
+    fields(a, ['kind', 'grants', 'versions']);
+    const grant = m.tables[a.grants]?.policy?.approval;
+    const v = m.tables[a.versions];
+    if (typeof a.grants !== 'string' || grant?.kind !== 'grant' || grant.decisions !== name
+      || typeof a.versions !== 'string' || v?.profile !== 'IH' || v.policy?.mode !== 'container'
+      || m.verbs[v.policy.read!] !== 'channel.read' || v.columns?.id?.type !== 'uuid'
+      || v.columns?.payload?.type !== 'json' || v.columns.payload.nullable
+      || Object.keys(v.columns).length !== 2 || v.foreign_keys?.length
+      || digest(t.columns) !== digest({ id, grant_id: ref, version_id: ref,
+        payload_sha256: { type: 'text', max_len: 64, immutable: true } })
+      || digest(t.unique ?? []) !== digest([['version_id']])) invalid();
+    const keys = t.foreign_keys ?? [];
+    if (keys.length !== 2 || !keys.some(k => k.columns?.[0] === 'grant_id' && k.table === a.grants)
+      || !keys.some(k => k.columns?.[0] === 'version_id' && k.table === a.versions)) invalid();
+  } else invalid();
+}
+
 /** Declarative, server-enforced column rules. All are additive-only on new columns. */
 function rule(d:Column) {
  if(d.monotonic!==undefined&&(!['increase','decrease'].includes(d.monotonic)||!['int','bigint','timestamptz'].includes(d.type))) fail('bad_monotonic');

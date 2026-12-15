@@ -22,6 +22,7 @@ export async function importRows(sql:Db,target:ImportTarget,images:any[]) {
  const [row]=await sql`SELECT manifest FROM nstack_app.manifests WHERE workspace_id=${target.workspace_id} AND app_npub=${target.app_npub} AND approved ORDER BY version DESC LIMIT 1`;
  const manifest=row?.manifest as Manifest|undefined,t=manifest?.tables[target.logical_table];
  if(!t) fail('manifest_not_active',409);
+ if(t?.policy.approval) fail('approval_import_forbidden',409);
  const table=t!,q=ident(b.schema_name)+'.'+ident(b.physical_table),actorKeyed=b.key_scope==='actor',container=table.policy.mode==='container';
  const systemFields=['workspace_id','row_version','created_at','created_by_actor_id','container_id','deleted_at',...table.profile==='MR'?['updated_at','updated_by_actor_id']:[]];
  const allowed=[...Object.keys(table.columns),...systemFields];

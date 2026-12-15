@@ -1,6 +1,6 @@
 export interface CoreResourceCreateInput { expected_revision: '0' }
 export type CoreMemberAuthorityCapability = 'app-member-resource-create.v1' | 'app-resource-manage-policy.v1' | 'app-creator-bound-references.v1';
-export type { Manifest as AppDataManifest, Table as AppDataTable, Column as AppDataColumn } from './app-data/manifest';
+export type { ChannelApproval as AppDataChannelApproval, Manifest as AppDataManifest, Table as AppDataTable, Column as AppDataColumn } from './app-data/manifest';
 export type { CoreWorkspace, CoreWorkspaceCreateInput } from './services/core-workspaces';
 export type { CollectionRef as ManagedStorageCollectionRef, CollectionMetadata as ManagedStorageCollectionMetadata } from './managed-storage/collections-contract';
 // ---- Space learning API ----
