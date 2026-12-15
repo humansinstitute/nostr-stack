@@ -1572,6 +1572,17 @@ async function ensureLegacyRuntimeSchema(sql: DbClient) {
         ('audio_note.write')
     ) AS perms(permission)
     WHERE c.created_by_actor_id IS NOT NULL
+      -- Seed each creator permission only once, even if it was later revoked.
+      AND NOT EXISTS (
+        SELECT 1
+        FROM flightdeck_pg_permission_grants g
+        WHERE g.workspace_id = c.workspace_id
+          AND g.principal_type = 'actor'
+          AND g.principal_actor_id = c.created_by_actor_id
+          AND g.resource_type = 'channel'
+          AND g.resource_channel_id = c.id
+          AND g.permission = perms.permission
+      )
     ON CONFLICT (
       workspace_id,
       principal_type,
