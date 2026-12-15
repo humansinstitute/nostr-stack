@@ -224,10 +224,12 @@ async function exercise(sql) {
     const read = slug+'.view', write = slug+'.author';
     const uuid = {type:'uuid'}, ref = {...uuid,immutable:true};
     const foreign = (column,table) => ({columns:[column],table,references:['id'],on_delete:'restrict'});
+    const list={type:'array',maxItems:10,items:{type:'object',additionalProperties:false,
+      properties:{trigger_key:{type:'string'},kind:{type:'string'},config_json:{type:'string'}}}};
     const policy = approval => ({mode:'container',read,approval});
     return {app_slug:slug,version:1,verbs:{[read]:'channel.read',[write]:'channel.write'},tables:{
       editions:{profile:'IH',columns:{id:uuid,payload:{type:'json',max_bytes:4096,schema:{
-        type:'object',additionalProperties:false,required:[field],properties:{[field]:{type:'string'},subject_id:{type:'string'},assigned_device_id:{type:'string'}}}}},
+        type:'object',additionalProperties:false,required:[field],properties:{[field]:{type:'string'},subject_id:{type:'string'},assigned_device_id:{type:'string'},triggers:list,steps:list}}}},
         indexes:[['id']],policy:{mode:'container',read,insert:write}},
       assignments:{profile:'MR',columns:{id:uuid,grantee_id:ref},indexes:[['grantee_id']],
         policy:policy({kind:'grant',decisions:'decisions'})},
@@ -385,13 +387,14 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
     return {intent,proof:finalizeEvent({kind:27236,created_at:now()-age,tags:[],content},key)};
   }
   async function post(role,body,status=200,ctx=as(role),tamper=false) {
-    const url = 'https://fixture.invalid/'+ctx.workspace+'/apps/'+ctx.app+'/execution'+(body.action?'/storage':'');
+    const admission=body.action==='history' || (body.action && body.subject_id);
+    const url = 'https://fixture.invalid/'+ctx.workspace+'/apps/'+ctx.app+'/execution'+(admission?'/admission':body.action?'/storage':'');
     const raw = JSON.stringify(body);
     const event = finalizeEvent({kind:27235,created_at:now(),content:'',
       tags:[['u',url],['method','POST'],['payload',hash(raw)]]},secrets[role]);
     const response = await appDataRouter.request(url,{method:'POST',body:raw+(tamper?' ':''),
       headers:{authorization:'Nostr '+Buffer.from(JSON.stringify(event)).toString('base64'),'content-type':'application/json'}});
-    if(body.action==='read'&&response.ok) {
+    if(!admission&&body.action==='read'&&response.ok) {
       assert.equal(status,200);
       assert.equal(response.headers.get('cache-control'),'no-store');
       return Buffer.from(await response.arrayBuffer());
@@ -424,13 +427,13 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
   assert.equal(binding.public_key,publicHex(device));
   assert.equal(binding.device_suite,v2?suite:undefined);
   await post('approver',{intent:{...lookup.intent,channel_id:other.id}},404);
-  async function assign(binding_id,previous_id) {
-    const payload = {[field]:'Reviewed',assigned_device_id:binding_id,subject_id};
+  async function assign(binding_id,previous_id,subject=subject_id,extra={}) {
+    const payload = {[field]:'Reviewed',assigned_device_id:binding_id,subject_id:subject,...extra};
     const version_id = id(), decision_id = id();
     const data = {version_id,grant_id:grant,payload_sha256:digest(payload)};
     await insert('writer','editions',version_id,{payload});
     await insert('approver','decisions',decision_id,data);
-    const pin = {channel_id,subject_id,binding_id,family:'decisions',subject_field:'subject_id',decision_id,...data};
+    const pin = {channel_id,subject_id:subject,binding_id,family:'decisions',subject_field:'subject_id',decision_id,...data};
     const intent = {...pin,action:'assign',previous_id};
     await post('writer',{intent},404);
     const assigned = await post('owner',{intent});
@@ -438,6 +441,77 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
   }
   const claim = await assign(binding_id,null);
   const worker = (intent,key=device,age=0) => signed('reader',intent,key,age);
+  if(v2) {
+    const parent=id(), child=id(), listener=id();
+    const trigger=(kind,config)=>({kind,trigger_key:kind,config_json:JSON.stringify(config)});
+    const b=await assign(binding_id,null,child,{triggers:[trigger('routine',{subject_id:parent})]});
+    const a=await assign(binding_id,null,parent,{triggers:[trigger('api',{actor_id:actors.writer.id})],
+      steps:[{kind:'trigger_routine',config_json:JSON.stringify({child_subject_id:child,child_version_id:b.version_id})}]});
+    const input={action:'admit',channel_id,subject_id:parent,version_id:a.version_id,
+      trigger_key:'api',source_id:id(),inputs:{example:1}};
+    await post('reader',worker(a),404);
+    await post('reader',input,404);
+    await post('writer',{...input,version_id:id()},404);
+    await post('writer',{...input,channel_id:other.id},404);
+    const [one,two]=await Promise.all([post('writer',input),post('writer',input)]);
+    assert.ok(one.occurrence_id);
+    assert.equal(one.occurrence_id,two.occurrence_id);
+    await post('writer',{...input,inputs:{example:2}},409);
+    const pending={action:'pending',channel_id,subject_id:parent};
+    await post('writer',pending,404);
+    assert.equal((await post('reader',pending)).pending.length,1);
+    a.occurrence_id=one.occurrence_id;
+    const start=await post('reader',worker(a));
+    assert.equal((await post('reader',pending)).pending.length,0);
+    const handoff={...input,subject_id:child,version_id:b.version_id,trigger_key:'routine',source_id:start.id};
+    await post('writer',handoff,404);
+    await post('reader',{...handoff,source_id:id()},404);
+    b.occurrence_id=(await post('reader',handoff)).occurrence_id;
+    const renewParent=await post('reader',worker({...a,action:'renew',previous_id:start.id}));
+    const childHead=await post('reader',worker(b));
+    const result={result:'ok',data:{example:2},files:[],dir:null};
+    const finish=worker({...b,action:'complete',previous_id:childHead.id,result_sha256:digest(result)});
+    await post('reader',{...finish,result:{}},400);
+    const event=await post('reader',{...finish,result});
+    const read={action:'read',channel_id,subject_id:child,occurrence_id:b.occurrence_id};
+    await post('reader',{...read,channel_id:other.id},404);
+    assert.deepEqual((await post('writer',read)).result,result);
+    const history={action:'history',channel_id,limit:1};
+    await post('reader',{...history,limit:21},400);
+    const page=await post('reader',history);
+    assert.equal(page.next_cursor,b.occurrence_id);
+    assert.equal(page.items[0].claim_id,childHead.id);
+    assert.equal(page.items[0].parent_occurrence_id,a.occurrence_id);
+    assert.equal(page.items[0].completion,event.id);
+    assert.deepEqual(page.items[0].result,result);
+    await post('reader',{...history,channel_id:other.id,cursor:page.next_cursor},404);
+    const last=await post('reader',{...history,cursor:page.next_cursor});
+    assert.equal(last.items[0].admission.occurrence_id,a.occurrence_id);
+    assert.equal(last.next_cursor,null);
+    const c=await assign(binding_id,null,listener,{triggers:[trigger('nstack_event',{subject_id:child,version_id:b.version_id})]});
+    const notification={...input,subject_id:listener,version_id:c.version_id,trigger_key:'nstack_event',inputs:{}};
+    await post('reader',notification,404);
+    await post('reader',{...notification,source_id:event.id});
+    await post('reader',{...notification,source_id:event.id,inputs:{forged:true}},404);
+    await post('writer',{...input,inputs:{oversized:'x'.repeat(65537)}},400);
+    const secondInput={...input,source_id:id()};
+    const parentDone=await post('reader',worker({...a,action:'complete',previous_id:renewParent.id,result_sha256:digest(result)}));
+    const nextParent=await post('reader',worker({...a,previous_id:parentDone.id,
+      occurrence_id:(await post('writer',secondInput)).occurrence_id}));
+    const nextChild={...b,previous_id:event.id,
+      occurrence_id:(await post('reader',{...handoff,source_id:nextParent.id})).occurrence_id};
+    const activeChild=await post('reader',worker(nextChild));
+    await post('owner',{intent:{action:'cancel',channel_id,subject_id:parent,previous_id:nextParent.id}});
+    await post('reader',worker({...nextChild,action:'renew',previous_id:activeChild.id}),404);
+    await post('reader',worker({...nextChild,action:'complete',previous_id:activeChild.id,result_sha256:digest(result)}),404);
+    await post('reader',handoff,404);
+    // A new edition of the parent cannot feed on its own child's historical output.
+    const cancelledHead=(await post('reader',{intent:{action:'inspect',subject_id:parent,channel_id}})).head;
+    const cyclic=await assign(binding_id,cancelledHead.id,parent,
+      {triggers:[trigger('nstack_event',{subject_id:child,version_id:b.version_id})]});
+    await post('reader',{...notification,subject_id:parent,version_id:cyclic.version_id,source_id:event.id},404);
+    console.log('Admission, deduplication, parent renewal, child output and scoped event checks passed');
+  }
   const request = worker(claim);
   await post('reader',{intent:claim},404);
   await post('reader',worker(claim,device,-62),409);

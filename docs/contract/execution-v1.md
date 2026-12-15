@@ -287,3 +287,77 @@ Use `EXECUTION_SLOW_TEST=1 bash scripts/test-execution-storage.sh` to delay
 two part transfers by 62 seconds each and assert the original fence expired.
 The fixture also renews during verification and the final provider check,
 interrupts preparation and exercises replacement, abort and recovery.
+
+## Approved occurrence admission and history
+
+A publisher can enqueue a reviewed export from an authenticated request. A
+finance workstation can start a pinned follow-up while its parent waits.
+Ordinary editable rows cannot prove either source or prevent a second claim.
+The App Data installer adds immutable admissions and inline results in
+execution.sql. No new manifest version or proof suite is required.
+
+Use NIP-98 POST on the same app URL with suffix `/execution/admission`.
+The existing namespace, channel and actor checks apply. The approved edition
+must contain a top-level `triggers` array for admission. Presence of that
+field also requires an admitted occurrence and P-256 for every claim,
+renewal and completion. Editions without that field retain the original
+ledger contract. Stop producers before downgrading to a server without these
+checks. Never run mixed writers.
+
+Send `{action:"admit",channel_id,subject_id,version_id,trigger_key,source_id,inputs}`.
+Version is the immutable edition row UUID. Source is a UUID and inputs is
+a JSON object. The response contains `occurrence_id`. Reuse it for one
+claim per run and all its renewals and completion. The server serializes
+admission with execution and authority changes. An identical authorized
+retry returns the same ID. Reusing the scoped subject, trigger key and
+source with changed actor, decision or inputs conflicts. Keep a stable
+source across restart. At most 500 unclaimed requests per subject and
+decision may be queued. The helper applies local scheduling and capacity
+limits, validates mapped inputs, releases compute while waiting and keeps
+the parent lease renewed.
+
+The server matches exactly one approved trigger key. Its kind determines
+which authenticated source can enqueue.
+
+- `manual` and `schedule` require the assigned executor and a stable request
+  or schedule occurrence UUID. The helper owns schedule calculation.
+- `api` requires the exact actor UUID in the approved `config_json` string
+  encoding `{actor_id}`. Source is the caller's stable request UUID.
+- `nstack_event` requires the assigned executor, empty inputs and a recorded
+  completion event UUID from this channel and app matching the approved
+  `{subject_id,version_id}`. Arbitrary webhooks and other event families
+  are unsupported.
+- `routine` requires the original parent claim UUID and its executor. The
+  child trigger config pins the parent `{subject_id}`. The parent's
+  `trigger_routine` step config pins `{child_subject_id,child_version_id}`.
+  Other config keys remain part of the reviewed digest. A renewal does
+  not change the source ID. Repeated subjects and more than eight edges
+  are denied across child and completion-event ancestry. Cancellation,
+  replacement, expiry or revocation of a live ancestor blocks downstream
+  execution. The helper reconciles outcomes and stops local work.
+
+Send `{action:"pending",channel_id,subject_id}` as the current executor to
+receive `{pending:[admission]}` in queue order. A pending row is historical
+input, never authority. Recheck at claim. Send
+`{action:"read",channel_id,subject_id,occurrence_id}` as a current channel
+reader for `{admission,claim_id,parent_occurrence_id,completion,intent,result}`.
+The last five fields are nullable. Completion is an event UUID and intent
+is its signed completion intent. Admission includes the original request
+fields except action, plus workspace_id, app_npub, decision_id, actor_id,
+occurrence_id, kind and recorded_at. For channel history use
+`{action:"history",channel_id,limit?,cursor?}`. The default page size is
+10 and the maximum is 20. Read `{items:[...],next_cursor}` newest admissions
+first. Pass the returned UUID until null. Refresh incomplete entries by ID.
+
+On ordinary `/execution` completion, optionally include a top-level
+`result` object alongside intent and proof. Its canonical SHA-256 must
+match the signed result_sha256. Publication commits with completion.
+Inputs and results allow at most 65536 canonical UTF-8 bytes and 32 levels
+of nesting. Use safe integers and finite numbers. Channel readers can see
+these objects. Keep secrets out. File references confer no access.
+Multipart completion remains a separate alternative and records its
+object and digest in the completion intent.
+
+Run `bash scripts/test-execution-storage.sh` to exercise signed requests,
+concurrent replay, scoped history, direct claim denial, cancellation,
+cycles and private storage against disposable services.

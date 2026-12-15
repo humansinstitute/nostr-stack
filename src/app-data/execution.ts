@@ -1,3 +1,4 @@
+import { boundedObject, checkAdmission } from './execution-admission';
 import { nativeCanonicalJson } from '../services/app-db-native';
 import { createHash, ECDH, verify } from 'node:crypto';
 import { nip19, verifyEvent, type Event } from 'nostr-tools';
@@ -23,7 +24,7 @@ export type ExecutionIntent = {channel_id:string} & (
   | {action:'cancel'; subject_id:string; previous_id:string}
   | (Pin & ({action:'assign'} | {action:'claim'|'renew'; occurrence_id:string} | {action:'complete'; occurrence_id:string; result_sha256:string;object_id?:string;size_bytes?:number;prepared_id?:string}))
 );
-export type ExecutionRequest = {intent:ExecutionIntent; proof?:ExecutionProof};
+export type ExecutionRequest = {intent:ExecutionIntent; proof?:ExecutionProof; result?:Record<string,unknown>};
 
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 const hex = /^[0-9a-f]{64}$/;
@@ -32,7 +33,12 @@ const deny = ():never => fail('unavailable',404);
 const stale = ():never => fail('execution_conflict',409);
 
 function validate(body:ExecutionRequest) {
-  fields(body,['intent','proof']);
+  fields(body,['intent','proof','result']);
+  if('result' in body) {
+    boundedObject(body.result);
+    if(body.intent?.action!=='complete' || 'object_id' in body.intent ||
+       digest(body.result)!==body.intent.result_sha256) fail('invalid_execution_result');
+  }
   const d = body.intent;
   const keys = ['action','channel_id'];
   switch(d?.action) {
@@ -128,7 +134,7 @@ export async function receiptProof(sql:Db,ctx:Context,tower:string,actorId:strin
   return authenticate(ctx,tower,body,binding.intent);
 }
 
-async function checkDecision(sql:Db,ctx:Context,w:any,d:Pin & {channel_id:string}) {
+export async function checkDecision(sql:Db,ctx:Context,w:any,d:Pin & {channel_id:string}) {
   const r = await active(sql,ctx);
   const policy = r.manifest.tables[d.family]?.policy?.approval;
   if(policy?.kind!=='decision') return deny();
@@ -150,6 +156,7 @@ async function checkDecision(sql:Db,ctx:Context,w:any,d:Pin & {channel_id:string
     JOIN flightdeck_pg_workspace_memberships m ON m.actor_id=a.id
     WHERE m.workspace_id=${ctx.workspace} AND a.id=${grant.grantee_id}`;
   if(!reviewer || !await permission(sql,{...ctx,actor:reviewer.npub},w,'channel.read',d.channel_id)) deny();
+  return edition.payload;
 }
 
 // The service transaction holds both ACL and workspace/app locks until commit.
@@ -195,7 +202,11 @@ export async function transition(sql:Db,ctx:Context,w:any,actor:any,body:Executi
       if(!binding) return deny();
       if(d.action==='binding') return {binding_id:d.binding_id,...binding.intent};
       if(d.action!=='revoke') {
-        await checkDecision(sql,ctx,w,d);
+        const payload=await checkDecision(sql,ctx,w,d);
+        if('triggers' in payload && d.action!=='assign') {
+          if(binding.intent.device_suite!==suite) return deny();
+          await checkAdmission(sql,ctx,w,d);
+        }
         if(d.action==='assign') {
           // First assignment fixes the subject mapping for this decision family.
           // Later assignments cannot create a parallel stream via a different field.
@@ -222,6 +233,11 @@ export async function transition(sql:Db,ctx:Context,w:any,actor:any,body:Executi
     const [event] = await sql`SELECT id,recorded_at,expires_at FROM nstack_app.append_execution(
       ${ctx.workspace},${ctx.app},${channel},${actor.id},${sql.json(d)},${verified?.id??null},${verified?.created_at??null})`;
     if(!event?.id) return stale();
+    if(body.result && d.action==='complete') {
+      await sql`INSERT INTO nstack_app.execution_results(event_id,result)
+        VALUES (${event.id},${sql.json(body.result as any)})`;
+      await requireLiveFence(sql,d.previous_id);
+    }
     if(publish && d.action==='complete') {
       await publish(sql,d);
       await requireLiveFence(sql,d.previous_id);

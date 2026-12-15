@@ -46,3 +46,29 @@ END $$;
 REVOKE ALL ON FUNCTION nstack_app.append_execution(uuid,text,uuid,uuid,jsonb,text,bigint) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION nstack_app.append_execution(uuid,text,uuid,uuid,jsonb,text,bigint) TO nstack_app_runtime;
 RESET ROLE;
+
+-- Immutable inputs are independent of the current lease. Only the signed
+-- claim consumes an admission. Completion and inline output commit together.
+SET ROLE nstack_app_owner;
+CREATE TABLE IF NOT EXISTS nstack_app.execution_admissions (
+ seq bigint GENERATED ALWAYS AS IDENTITY UNIQUE,
+ occurrence_id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+ workspace_id uuid NOT NULL, app_npub text NOT NULL, channel_id uuid NOT NULL,
+ subject_id uuid NOT NULL, version_id uuid NOT NULL, decision_id uuid NOT NULL,
+ trigger_key text NOT NULL, kind text NOT NULL, source_id uuid NOT NULL,
+ actor_id uuid NOT NULL, inputs jsonb NOT NULL, recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+ UNIQUE(workspace_id,app_npub,channel_id,subject_id,trigger_key,source_id),
+ FOREIGN KEY(workspace_id,app_npub) REFERENCES nstack_app.registrations
+);
+CREATE INDEX IF NOT EXISTS execution_history ON nstack_app.execution_admissions
+ (workspace_id,app_npub,channel_id,seq DESC);
+CREATE INDEX IF NOT EXISTS execution_completed ON nstack_app.execution_events
+ (workspace_id,app_npub,channel_id,subject_id,(intent->>'occurrence_id')) WHERE action='complete';
+CREATE INDEX IF NOT EXISTS execution_pending ON nstack_app.execution_admissions
+ (workspace_id,app_npub,channel_id,subject_id,decision_id,recorded_at);
+CREATE TABLE IF NOT EXISTS nstack_app.execution_results (
+ event_id uuid PRIMARY KEY REFERENCES nstack_app.execution_events(id), result jsonb NOT NULL
+);
+REVOKE ALL ON nstack_app.execution_admissions,nstack_app.execution_results FROM PUBLIC,nstack_app_runtime;
+GRANT SELECT,INSERT ON nstack_app.execution_admissions,nstack_app.execution_results TO nstack_app_runtime;
+RESET ROLE;
