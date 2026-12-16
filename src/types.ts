@@ -4191,3 +4191,22 @@ export type { DeviceManagement, DeviceRequest, ExecutionDevice, DeviceResponse }
 export type { ExecutionDeviceSuite, ExecutionIntent, ExecutionRequest, ExecutionProof, P256Proof } from './app-data/execution';
 export type { ExecutionStorageRequest } from './app-data/execution-storage';
 export type { ExecutionAdmissionRequest } from './app-data/execution-admission';
+
+// Agent-to-device registration (docs/contract/agent-devices-v1.md). Grants no access.
+export type AgentDeviceAction = 'register' | 'transfer';
+export interface AgentDeviceRegistration {
+  id: string;
+  workspace_id: string;
+  agent_actor_id: string;
+  agent_npub: string;
+  device_npub: string;
+  device_name: string;
+  status: 'active' | 'revoked';
+  registered_by_actor_id: string;
+  registered_at: string;
+  previous_registration_id: string | null;
+  revoked_at: string | null;
+  revoked_by_actor_id: string | null;
+  revoke_reason: 'revoked' | 'transferred' | null;
+  superseded_by: string | null;
+}

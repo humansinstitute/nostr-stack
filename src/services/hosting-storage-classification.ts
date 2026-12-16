@@ -41,6 +41,8 @@ export const BILLABLE_STORAGE_TABLES = [
 /** Service-operated state: excluded with a reason so the exclusion is explicit and reviewable. */
 export const EXCLUDED_STORAGE_TABLES: Record<string, string> = {
   // Generic namespace enforcement/recovery metadata, not application content (which remains a separately reported coverage gap).
+  // Agent-to-device host registrations: identity binding metadata, not customer content.
+  flightdeck_pg_agent_device_registrations: 'access_control',
   flightdeck_pg_family_authority: 'access_control', workspace_app_row_policies: 'access_control', app_db_native_policies: 'access_control',
   app_db_content_fences: 'access_control', app_db_native_authorities: 'access_control', app_db_native_receipts: 'queue',
   // Billing and onboarding evidence: charging for the meter's own evidence would make the bill self-referential.
@@ -59,7 +61,7 @@ export const EXCLUDED_STORAGE_TABLES: Record<string, string> = {
   flightdeck_pg_record_adoptions: 'ephemeral', flightdeck_pg_record_clients: 'ephemeral', flightdeck_pg_feed_cursors: 'ephemeral',
   flightdeck_pg_notification_cursors: 'ephemeral', flightdeck_pg_edit_leases: 'ephemeral', flightdeck_pg_channel_move_previews: 'ephemeral',
   flightdeck_pg_member_removal_previews: 'ephemeral', managed_storage_previews: 'ephemeral', flightdeck_pg_wapp_install_intents: 'ephemeral',
-  flightdeck_pg_resource_view_state_rollouts: 'ephemeral', git_capabilities: 'ephemeral',
+  flightdeck_pg_resource_view_state_rollouts: 'ephemeral', git_capabilities: 'ephemeral', flightdeck_pg_agent_device_nonces: 'ephemeral',
   workspace_exports: 'ephemeral', workspace_export_keys: 'ephemeral', workspace_export_assets: 'ephemeral',
   // Delivery queues and idempotency ledgers.
   flightdeck_pg_outbox_events: 'queue', flightdeck_pg_notification_alerts: 'queue', flightdeck_pg_notification_deliveries: 'queue',

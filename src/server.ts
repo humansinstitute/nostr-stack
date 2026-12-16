@@ -44,6 +44,7 @@ import { wappActivityFlightDeckRouter, wappActivityPublisherRouter } from './rou
 import { wappManagementRouter } from './routes/wapp-management';
 import { buildNstackServiceDiscovery } from './services/nstack-discovery';
 import { agentNotificationsRouter } from './routes/agent-notifications';
+import { agentDevicesRouter } from './routes/agent-devices';
 import { databaseCeilingProvider, rememberCeilingAdmission, type AgentCeilingProvider } from './services/agent-notifications';
 
 export type CreateAppOptions = {
@@ -194,6 +195,7 @@ export function createApp(options: CreateAppOptions = {}) {
   app.route('/api/v4/billing', billingRouter);
   app.route('/api/v4/flightdeck-pg', driveRouter);
   app.route('/api/v4/flightdeck-pg', agentNotificationsRouter);
+  app.route('/api/v4/flightdeck-pg', agentDevicesRouter);
   app.route('/api/v4/flightdeck-pg', nappletRouter);
   app.route('/api/v4/flightdeck-pg', appRowsV1Router);
   app.route('/api/v4/flightdeck-pg', flightDeckPgE1Router);

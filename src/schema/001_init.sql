@@ -5393,3 +5393,73 @@ CREATE TABLE IF NOT EXISTS account_private_records (
   updated_at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (owner_npub, namespace, key)
 );
+
+-- flightdeck_agent_devices_v1
+-- Agent-to-device registration (docs/contract/agent-devices-v1.md). A record of
+-- which device identity hosts an agent. It grants no access: routine execution
+-- devices, membership and permission grants are separate and unchanged.
+CREATE TABLE IF NOT EXISTS flightdeck_pg_agent_device_nonces (
+  nonce TEXT PRIMARY KEY,
+  workspace_id UUID NOT NULL REFERENCES flightdeck_pg_workspaces(id) ON DELETE CASCADE,
+  manager_actor_id UUID NOT NULL REFERENCES flightdeck_pg_actors(id) ON DELETE CASCADE,
+  expires_at TIMESTAMPTZ NOT NULL,
+  CHECK (nonce ~ '^[0-9a-f]{64}$')
+);
+CREATE INDEX IF NOT EXISTS idx_fd_pg_agent_device_nonces_expiry
+  ON flightdeck_pg_agent_device_nonces(expires_at);
+
+CREATE TABLE IF NOT EXISTS flightdeck_pg_agent_device_registrations (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  workspace_id UUID NOT NULL REFERENCES flightdeck_pg_workspaces(id) ON DELETE CASCADE,
+  agent_actor_id UUID NOT NULL REFERENCES flightdeck_pg_actors(id) ON DELETE CASCADE,
+  agent_npub TEXT NOT NULL,
+  device_npub TEXT NOT NULL,
+  device_name TEXT NOT NULL,
+  registered_by_actor_id UUID NOT NULL REFERENCES flightdeck_pg_actors(id),
+  registered_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+  previous_registration_id UUID REFERENCES flightdeck_pg_agent_device_registrations(id),
+  agent_proof_id TEXT NOT NULL UNIQUE,
+  device_proof_id TEXT NOT NULL UNIQUE,
+  revoked_at TIMESTAMPTZ,
+  revoked_by_actor_id UUID REFERENCES flightdeck_pg_actors(id),
+  revoke_reason TEXT,
+  superseded_by UUID REFERENCES flightdeck_pg_agent_device_registrations(id) DEFERRABLE INITIALLY DEFERRED,
+  CHECK (agent_npub <> device_npub),
+  CHECK (agent_proof_id ~ '^[0-9a-f]{64}$' AND device_proof_id ~ '^[0-9a-f]{64}$' AND agent_proof_id <> device_proof_id),
+  CHECK (length(device_name) BETWEEN 1 AND 80),
+  CHECK ((revoked_at IS NULL) = (revoked_by_actor_id IS NULL) AND (revoked_at IS NULL) = (revoke_reason IS NULL)),
+  CHECK (revoke_reason IS NULL OR revoke_reason IN ('revoked', 'transferred')),
+  CHECK ((superseded_by IS NOT NULL) = (revoke_reason IS NOT DISTINCT FROM 'transferred'))
+);
+-- One active device per agent per workspace.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_fd_pg_agent_device_active
+  ON flightdeck_pg_agent_device_registrations(workspace_id, agent_actor_id) WHERE revoked_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_fd_pg_agent_device_device
+  ON flightdeck_pg_agent_device_registrations(workspace_id, device_npub) WHERE revoked_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_fd_pg_agent_device_history
+  ON flightdeck_pg_agent_device_registrations(workspace_id, agent_actor_id, registered_at DESC);
+-- Registrations are history: identity and proof columns are immutable, a
+-- revocation is final and rows are never deleted except with the workspace.
+CREATE OR REPLACE FUNCTION flightdeck_pg_agent_device_guard() RETURNS trigger AS $fn$
+BEGIN
+  IF TG_OP = 'DELETE' THEN
+    IF NOT EXISTS (SELECT FROM flightdeck_pg_workspaces WHERE id = OLD.workspace_id)
+       OR NOT EXISTS (SELECT FROM flightdeck_pg_actors WHERE id = OLD.agent_actor_id) THEN RETURN OLD; END IF;
+    RAISE EXCEPTION 'agent_device_registration_immutable' USING ERRCODE = '42501';
+  END IF;
+  IF (NEW.id, NEW.workspace_id, NEW.agent_actor_id, NEW.agent_npub, NEW.device_npub, NEW.device_name,
+      NEW.registered_by_actor_id, NEW.registered_at, NEW.previous_registration_id, NEW.agent_proof_id, NEW.device_proof_id)
+     IS DISTINCT FROM
+     (OLD.id, OLD.workspace_id, OLD.agent_actor_id, OLD.agent_npub, OLD.device_npub, OLD.device_name,
+      OLD.registered_by_actor_id, OLD.registered_at, OLD.previous_registration_id, OLD.agent_proof_id, OLD.device_proof_id)
+     OR (OLD.revoked_at IS NOT NULL AND (NEW.revoked_at, NEW.revoked_by_actor_id, NEW.revoke_reason, NEW.superseded_by)
+         IS DISTINCT FROM (OLD.revoked_at, OLD.revoked_by_actor_id, OLD.revoke_reason, OLD.superseded_by)) THEN
+    RAISE EXCEPTION 'agent_device_registration_immutable' USING ERRCODE = '42501';
+  END IF;
+  RETURN NEW;
+END
+$fn$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS flightdeck_pg_agent_device_guard ON flightdeck_pg_agent_device_registrations;
+CREATE TRIGGER flightdeck_pg_agent_device_guard BEFORE UPDATE OR DELETE ON flightdeck_pg_agent_device_registrations
+  FOR EACH ROW EXECUTE FUNCTION flightdeck_pg_agent_device_guard();
+-- end_flightdeck_agent_devices_v1
