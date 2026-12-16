@@ -72,3 +72,39 @@ CREATE TABLE IF NOT EXISTS nstack_app.execution_results (
 REVOKE ALL ON nstack_app.execution_admissions,nstack_app.execution_results FROM PUBLIC,nstack_app_runtime;
 GRANT SELECT,INSERT ON nstack_app.execution_admissions,nstack_app.execution_results TO nstack_app_runtime;
 RESET ROLE;
+
+-- Installation principals have no platform actor or workspace membership.
+SET ROLE nstack_app_owner;
+CREATE TABLE IF NOT EXISTS nstack_app.execution_devices (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+ workspace_id uuid NOT NULL, app_npub text NOT NULL, signer_npub text NOT NULL,
+ enrollment jsonb NOT NULL, manager_id uuid NOT NULL, proof_id text NOT NULL UNIQUE,
+ enrolled_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+ FOREIGN KEY(workspace_id,app_npub) REFERENCES nstack_app.registrations
+);
+CREATE INDEX IF NOT EXISTS device_namespace ON nstack_app.execution_devices(workspace_id,app_npub);
+CREATE TABLE IF NOT EXISTS nstack_app.device_changes (
+ seq bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+ device_id uuid NOT NULL REFERENCES nstack_app.execution_devices,
+ manager_id uuid NOT NULL, group_id uuid, request_id text NOT NULL UNIQUE,
+ action text NOT NULL CHECK(action IN ('add_group','remove_group','revoke')),
+ CHECK((action='revoke')=(group_id IS NULL)),
+ recorded_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE INDEX IF NOT EXISTS device_change_lookup ON nstack_app.device_changes(device_id,group_id,seq DESC);
+CREATE TABLE IF NOT EXISTS nstack_app.device_nonces (
+ nonce text PRIMARY KEY, manager_id uuid, workspace_id uuid NOT NULL, app_npub text NOT NULL,
+ expires_at timestamptz NOT NULL
+);
+CREATE INDEX IF NOT EXISTS device_expiry ON nstack_app.device_nonces(expires_at);
+GRANT SELECT,INSERT ON nstack_app.execution_devices,nstack_app.device_changes,nstack_app.device_nonces TO nstack_app_runtime;
+GRANT DELETE ON nstack_app.device_nonces TO nstack_app_runtime;
+CREATE OR REPLACE VIEW nstack_app.device_directory AS
+ SELECT d.*, EXISTS(SELECT FROM nstack_app.device_changes WHERE device_id=d.id AND action='revoke') AS revoked,
+ ARRAY(SELECT group_id FROM (SELECT DISTINCT ON(group_id) group_id,action FROM nstack_app.device_changes
+ WHERE device_id=d.id AND group_id IS NOT NULL ORDER BY group_id,seq DESC) latest
+ WHERE action='add_group' AND EXISTS (SELECT FROM public.flightdeck_pg_groups g
+   WHERE g.workspace_id=d.workspace_id AND g.id=latest.group_id)) AS groups
+ FROM nstack_app.execution_devices d;
+GRANT SELECT ON nstack_app.device_directory TO nstack_app_runtime;
+RESET ROLE;

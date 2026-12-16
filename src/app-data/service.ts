@@ -1,3 +1,4 @@
+import { deviceAuthority, deviceProfile, permitted, type DeviceAuthority } from './device-authority';
 import { verifyCreatorBoundReferences } from './creator-bound-references';
 import { requireManagePolicyEngine } from './member-authority';
 import { editSessionDb, validateEditSessionInput, validateEditSessionProof, verifyEditSessionEngine } from './edit-sessions';
@@ -11,7 +12,7 @@ import { authorizeFlightDeckPgOperation } from '../services/flightdeck-pg-author
 import { connection,verifyRole,type Db } from './connections';
 import { snapshotLimits,SnapshotLimitError } from './limits';
 import { hasChannelApprovals,additive,checks,columnSql,delegations,digest,fail,fields,ident,literal,validateManifest,verifyReadProfile,value,readAliases,writeAliases,manageAliases,type Column,type Manifest,type Table } from './manifest';
-export type Context={workspace:string;app:string;actor:string;readVersion?:number;approvalEvent?:Record<string,unknown>};
+export type Context={device?:DeviceAuthority;deviceManifest?:string;workspace:string;app:string;actor:string;readVersion?:number;approvalEvent?:Record<string,unknown>};
 const aclTables='flightdeck_pg_workspaces,flightdeck_pg_actors,flightdeck_pg_workspace_memberships,flightdeck_pg_channels,flightdeck_pg_scopes,flightdeck_pg_permission_grants,flightdeck_pg_group_memberships,flightdeck_pg_group_edges,workspace_apps';
 export async function transaction<T>(ctx:Context,ddl:boolean,fn:(sql:Db,w:any,actor:any)=>Promise<T>,allowUnregistered=false):Promise<T> {
  normalizeWorkspaceContext(ctx);
@@ -26,12 +27,21 @@ export async function lockAppContext(sql:Db,ctx:Context,allowUnregistered=false)
   await sql`SELECT nstack_app.lock_authority()`;
   await sql`SELECT pg_advisory_xact_lock(hashtextextended(${ctx.workspace+':'+ctx.app},5))`;
   const [w]=await sql`SELECT * FROM flightdeck_pg_workspaces WHERE id=${ctx.workspace}`;
-  const [actor]=await sql`SELECT a.* FROM flightdeck_pg_actors a JOIN flightdeck_pg_workspace_memberships m ON m.actor_id=a.id WHERE m.workspace_id=${ctx.workspace} AND a.npub=${ctx.actor}`;
   const [registered]=w?.app_npub===null ? await sql`SELECT 1 FROM nstack_app.registrations WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app}` : w?await sql`SELECT 1 FROM workspace_apps WHERE workspace_owner_npub=${w.workspace_owner_npub} AND app_npub=${ctx.app} AND enabled=true`:[];
+  if(ctx.device) {
+    if(!registered) return fail('unavailable',404);
+    await deviceProfile(sql,ctx,w);
+    const {row,authority}=await deviceAuthority(sql,ctx,ctx.device.id);
+    if(ctx.actor!==row.signer_npub) return fail('unavailable',404);
+    ctx.device=authority;
+    return {w,actor:{id:row.id,kind:'device',npub:ctx.actor,enrollment:row.enrollment}};
+  }
+  const [actor]=await sql`SELECT a.* FROM flightdeck_pg_actors a JOIN flightdeck_pg_workspace_memberships m ON m.actor_id=a.id WHERE m.workspace_id=${ctx.workspace} AND a.npub=${ctx.actor}`;
   if(!w||!actor||!registered&&!allowUnregistered) fail('unavailable',404);
   return {w,actor};
 }
 export async function permission(sql:Db,ctx:Context,w:any,verb:string,container?:string) {
+ if(ctx.device)return permitted(ctx.device,container,verb);
  if(w.app_npub===null)return corePermission(sql,ctx,verb,container);
  if(manageAliases.includes(verb))return false; // No legacy resource.manage adapter.
  const decision=await authorizeFlightDeckPgOperation({actorNpub:ctx.actor,appNpub:w.app_npub,workspaceId:ctx.workspace,permission:verb as any,resource:container?{type:'channel',channelId:container}:{type:'workspace'}},sql);
@@ -259,6 +269,7 @@ async function delegators(sql:Db,ctx:Context,t:Table,actorId:string,access:'read
  return rows.map(r=>r.owner);
 }
 async function rowAllowed(sql:Db,ctx:Context,w:any,actor:any,t:Table,m:Manifest,row:any,op='read') {
+ if(ctx.device && t.policy.mode!=='container') return false;
  if(t.policy.mode==='owner_only') return row.created_by_actor_id===actor.id;
  if(t.policy.mode==='owner_or_grant') {
   const owner=row[t.policy.owner_column!];
@@ -501,6 +512,7 @@ export async function batch(ctx:Context,input:any) {
 type Visibility=(ref:(column:string)=>string,bind:(value:any)=>string)=>string;
 /** Resolves current authority into a SQL predicate; `ref` maps a system column to the table or journal-row expression. */
 async function visibility(sql:Db,ctx:Context,w:any,actor:any,t:Table,m:Manifest):Promise<Visibility> {
+ if(ctx.device && t.policy.mode!=='container') return ()=>'false';
  if(t.policy.mode==='owner_only') return (ref,bind)=>`${ref('created_by_actor_id')}=${bind(actor.id)}::uuid`;
  if(t.policy.mode==='owner_or_grant') {
   const owners=await delegators(sql,ctx,t,actor.id,'read');
@@ -574,6 +586,7 @@ export async function sync(ctx:Context,input:any) {
   const r=await active(sql,ctx);
   const [clock]=await sql`SELECT position::text,epoch,access_revision::text,journal_floor::text FROM flightdeck_pg_record_clock WHERE workspace_id=${ctx.workspace}`;
   const k=clock??{position:'0',epoch:null,access_revision:'0',journal_floor:'0'};
+  if(ctx.device) k.access_revision=digest([k.access_revision,[...ctx.device.grants].map(([id,set])=>[id,[...set]])]);
   const state=input.cursor?await cursor(sql,ctx,actor,input.cursor):{kind:'snapshot',position:k.position,epoch:k.epoch,access:k.access_revision,version:r.version,readerVersion:r.readerVersion,last_table:'',last_id:''};
   if(!['snapshot','delta'].includes(state.kind)) fail('cursor_kind_mismatch');
   if(state.epoch!==k.epoch||state.version!==r.version||(state.readerVersion??state.version)!==r.readerVersion||BigInt(state.position)<BigInt(k.journal_floor)) fail('reset_required',409);

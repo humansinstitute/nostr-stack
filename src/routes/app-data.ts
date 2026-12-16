@@ -1,3 +1,4 @@
+import { deviceRequest, manageDevices } from '../app-data/execution-devices';
 import { executionAdmission } from '../app-data/execution-admission';
 import { executionStorage } from "../app-data/execution-storage";
 import { createHash } from 'crypto';
@@ -18,16 +19,23 @@ appDataRouter.all('/:workspaceId/apps/:appNpub/*',async c=>{
    if(tags.length!==1||tags[0][1]!==hash)return c.json({code:'invalid_auth'},401);
   }catch{return c.json({code:'invalid_auth'},401);}
  }
+ try {
+ if(c.req.method==='POST' && c.req.path.endsWith('/execution/device') &&
+    c.req.path.split('/apps/')[1]===c.req.param('appNpub')+'/execution/device') {
+   c.header('Cache-Control','no-store');
+   const result=await deviceRequest(c.req.param('workspaceId'),c.req.param('appNpub'),await c.req.json());
+   return result instanceof Response?result:c.json(result);
+ }
  const auth=await requireNip98AuthResolved(c);if(auth instanceof Response)return auth;
  const requested=c.req.header('x-nstack-app-data-manifest-version');
  if(requested!==undefined&&!/^[1-9][0-9]{0,8}$/.test(requested))return c.json({code:'unsupported_read_profile'},400);
  const ctx={readVersion:requested===undefined?0:Number(requested),workspace:c.req.param('workspaceId'),app:c.req.param('appNpub'),actor:auth.signerNpub,
   approvalEvent:JSON.parse(Buffer.from((c.req.header('authorization')??'').slice(6),'base64').toString())};
  const suffix=c.req.path.split(`/apps/${ctx.app}/`)[1],method=c.req.method;
- try {
   const body=['GET','HEAD'].includes(method)?{}:await c.req.json();
   let result:any;
-  if(suffix==='execution'&&method==='POST'){c.header('Cache-Control','no-store');result=await execution(ctx,body);}
+  if(suffix==='execution/devices'&&method==='POST'){c.header('Cache-Control','no-store');result=await manageDevices(ctx,body);}
+  else if(suffix==='execution'&&method==='POST'){c.header('Cache-Control','no-store');result=await execution(ctx,body);}
   else if(suffix==='execution/admission'&&method==='POST'){c.header('Cache-Control','no-store');result=await executionAdmission(ctx,body);}
   else if(suffix==='execution/storage'&&method==='POST'){c.header('Cache-Control','no-store');result=await executionStorage(ctx,body,c.req.header('range'));if(result instanceof Response)return result;}
   else if(suffix==='installation'&&method==='POST')result=await service.install(ctx,body);

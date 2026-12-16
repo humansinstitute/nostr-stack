@@ -133,7 +133,7 @@ async function exercise(sql) {
   await sql`INSERT INTO workspace_apps(workspace_owner_npub,app_npub,app_name,created_by_npub) VALUES(${key('owner')},${app},'fixture',${key('owner')})`;
   const owner = actors.owner.id;
   const [scope] = await sql`INSERT INTO flightdeck_pg_scopes(workspace_id,name,kind,created_by_actor_id) VALUES(${legacy.id},'Test','project',${owner}) RETURNING id`;
-  const [channel] = await sql`INSERT INTO flightdeck_pg_channels(workspace_id,scope_id,name,kind,created_by_actor_id) VALUES(${legacy.id},${scope.id},'Test','channel',${owner}) RETURNING id`;
+  const [channel] = await sql`INSERT INTO flightdeck_pg_channels(workspace_id,scope_id,name,kind,created_by_actor_id) VALUES(${legacy.id},${scope.id},'Test','channel',${owner}) RETURNING id,scope_id`;
   await sql`INSERT INTO flightdeck_pg_permission_grants(workspace_id,principal_type,principal_actor_id,resource_type,permission,created_by_actor_id)
     VALUES(${legacy.id},'actor',${owner},'workspace','workspace.manage',${owner})`;
   const [other] = await sql`INSERT INTO flightdeck_pg_channels(workspace_id,scope_id,name,kind,created_by_actor_id) VALUES(${legacy.id},${scope.id},'Other','channel',${owner}) RETURNING id`;
@@ -228,6 +228,7 @@ async function exercise(sql) {
       properties:{trigger_key:{type:'string'},kind:{type:'string'},config_json:{type:'string'}}}};
     const policy = approval => ({mode:'container',read,approval});
     return {app_slug:slug,version:1,verbs:{[read]:'channel.read',[write]:'channel.write'},tables:{
+      private_data:{profile:'MR',columns:{id:uuid,note:{type:'text',max_len:100}},indexes:[['id']],policy:{mode:'owner_only'}},
       editions:{profile:'IH',columns:{id:uuid,payload:{type:'json',max_bytes:4096,schema:{
         type:'object',additionalProperties:false,required:[field],properties:{[field]:{type:'string'},subject_id:{type:'string'},assigned_device_id:{type:'string'},triggers:list,steps:list}}}},
         indexes:[['id']],policy:{mode:'container',read,insert:write}},
@@ -387,12 +388,12 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
     const content = executionDigest(as(role),actors.tower.npub,intent);
     return {intent,proof:finalizeEvent({kind:27236,created_at:now()-age,tags:[],content},key)};
   }
-  async function post(role,body,status=200,ctx=as(role),tamper=false) {
+  async function post(role,body,status=200,ctx=as(role),tamper=false,tail='') {
     const admission=body.action==='history' || (body.action && body.subject_id);
-    const url = 'https://fixture.invalid/'+ctx.workspace+'/apps/'+ctx.app+'/execution'+(admission?'/admission':body.action?'/storage':'');
+    const url = 'https://fixture.invalid/'+ctx.workspace+'/apps/'+ctx.app+'/execution'+tail+(admission?'/admission':body.action?'/storage':'');
     const raw = JSON.stringify(body);
     const event = finalizeEvent({kind:27235,created_at:now(),content:'',
-      tags:[['u',url],['method','POST'],['payload',hash(raw)]]},secrets[role]);
+      tags:[['u',url],['method','POST'],['payload',hash(raw)],['nonce',id()]]},secrets[role]);
     const response = await appDataRouter.request(url,{method:'POST',body:raw+(tamper?' ':''),
       headers:{authorization:'Nostr '+Buffer.from(JSON.stringify(event)).toString('base64'),'content-type':'application/json'}});
     if(!admission&&body.action==='read'&&response.ok) {
@@ -541,6 +542,192 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
       assert.deepEqual((await post('reader',history)).items[0].result,result);
     }
     console.log(deviceSuite,'admission, deduplication, parent renewal, child output and scoped event checks passed');
+  }
+  if(deviceSuite==='nostr-v1') {
+    const {createApp}=await tower('src/server.ts');
+    const api=createApp();
+    const ctx={...as('owner'),actor:nip19.npubEncode(publicHex(device))};
+    const manage=(intent,status=200,role='owner',proof)=>post(role,{intent,proof},status,as(role),false,'/devices');
+    const enrollDevice=async()=>{
+      const {nonce}=await manage({action:'challenge'});
+      const intent={action:'enroll',device_suite:'nostr-v1',public_key:publicHex(device),
+        verified_fingerprint:enroll.intent.verified_fingerprint,name:'Fixture Mac',nonce};
+      await manage(intent,404,'owner',signed('owner',intent,wrong).proof);
+      await manage(intent,404,'owner',signed('owner',intent,device,90).proof);
+      const bad={...intent,verified_fingerprint:'0'.repeat(64)};
+      await manage(bad,404,'owner',signed('owner',bad,device).proof);
+      const shared={...intent,public_key:publicHex(secrets.reader),verified_fingerprint:hash(Buffer.from(publicHex(secrets.reader),'hex'))};
+      await manage(shared,404,'owner',signed('owner',shared,secrets.reader).proof);
+      const expired={...intent,...await manage({action:'challenge'})};
+      const expiredIntent={...intent,nonce:expired.nonce};
+      await sql`UPDATE nstack_app.device_nonces SET expires_at=now() WHERE nonce=${expired.nonce}`;
+      await manage(expiredIntent,404,'owner',signed('owner',expiredIntent,device).proof);
+      const proof=signed('owner',intent,device).proof;
+      const response=await manage(intent,200,'owner',proof);
+      await manage(intent,404,'owner',proof);
+      return response.devices[0].binding_id;
+    };
+    await manage({action:'challenge'},404,'reader');
+    const key=await enrollDevice();
+    const [{checksum}]=await sql`SELECT checksum FROM nstack_app.manifests WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND approved`;
+    const signIntent=(intent,secret=device)=>({intent,proof:finalizeEvent({kind:27236,created_at:now(),tags:[],
+      content:intent.path?digest(['nstack.device.v1',actors.tower.npub,ctx.workspace,ctx.app,ctx.actor,intent]):executionDigest(ctx,actors.tower.npub,intent)},secret)});
+    const envelope=(path,body={},secret=device)=>signIntent({binding_id:key,manifest_sha256:checksum,path,body,nonce:randomBytes(32).toString('hex')},secret);
+    const send=async(payload,status=200,workspace=ctx.workspace)=>{
+      const url='https://fixture.invalid/api/v5/workspaces/'+workspace+'/apps/'+ctx.app+'/execution/device';
+      const response=await api.request(url,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(payload)});
+      const result=await response.json();
+      assert.equal(response.status,status,payload.intent.path+' '+JSON.stringify(result));
+      return result;
+    };
+    const call=(path,body,status)=>send(envelope(path,body),status);
+    // A second, empty workspace has no channel ledger and reuses the same installation key.
+    const [secondWorkspace]=await sql`INSERT INTO flightdeck_pg_workspaces(tower_service_npub,workspace_service_npub,
+      workspace_owner_npub,app_npub,name,created_by_actor_id)
+      SELECT tower_service_npub,${nip19.npubEncode(getPublicKey(generateSecretKey()))},workspace_owner_npub,app_npub,'Second',created_by_actor_id
+      FROM flightdeck_pg_workspaces WHERE id=${ctx.workspace} RETURNING id`;
+    const ws=secondWorkspace.id, owner=actors.owner.id;
+    await sql`INSERT INTO flightdeck_pg_workspace_memberships(workspace_id,actor_id,role)
+      VALUES(${ws},${owner},'member') ON CONFLICT DO NOTHING`;
+    await sql`INSERT INTO flightdeck_pg_permission_grants(workspace_id,principal_type,principal_actor_id,resource_type,permission)
+      VALUES(${ws},'actor',${owner},'workspace','workspace.manage')`;
+    const manager={...as('owner'),workspace:ws};
+    const [{manifest}]=await sql`SELECT manifest FROM nstack_app.manifests WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND approved`;
+    await service.registration(manager);
+    await service.stage(manager,{expected_manifest_version:0,manifest});
+    await service.approve(manager,{manifest_version:1,manifest_sha256:checksum});
+    const secondPost=(body,status=200)=>post('owner',body,status,manager,false,'/devices');
+    const challenge=await secondPost({intent:{action:'challenge'}});
+    const enrollIntent={action:'enroll',nonce:challenge.nonce,name:'Mac',device_suite:'nostr-v1',
+      public_key:publicHex(device),verified_fingerprint:enroll.intent.verified_fingerprint};
+    const secondProof=finalizeEvent({kind:27236,created_at:now(),tags:[],
+      content:executionDigest(manager,actors.tower.npub,enrollIntent)},device);
+    const secondKey=(await secondPost({intent:enrollIntent,proof:secondProof})).devices[0].binding_id;
+    assert.notEqual(secondKey,key);
+    const discoverSecond=()=>{
+      const intent={...envelope('discover').intent,binding_id:secondKey};
+      const proof=finalizeEvent({kind:27236,created_at:now(),tags:[],
+        content:digest(['nstack.device.v1',actors.tower.npub,ws,ctx.app,ctx.actor,intent])},device);
+      return send({intent,proof},200,ws);
+    };
+    await discoverSecond();
+    await send(envelope('discover'),404,ws);
+    await send(signIntent({...envelope('discover').intent,manifest_sha256:'0'.repeat(64)}),404);
+    const discover=envelope('discover');
+    assert.deepEqual((await send(discover)).channel_ids,[]);
+    await send(discover,404);
+    await send(envelope('discover',{},wrong),404);
+    await send(envelope('discover'),404,id());
+    await call('batch',{},404);
+    const [group]=await sql`INSERT INTO flightdeck_pg_groups(workspace_id,name,kind)
+      VALUES(${ctx.workspace},'Devices','custom') RETURNING id`;
+    const [child]=await sql`INSERT INTO flightdeck_pg_groups(workspace_id,name,kind)
+      VALUES(${ctx.workspace},'Child','custom') RETURNING id`;
+    await sql`INSERT INTO flightdeck_pg_group_edges(workspace_id,parent_group_id,child_group_id)
+      VALUES(${ctx.workspace},${group.id},${child.id})`;
+    const membership={binding_id:key,group_id:child.id};
+    await secondPost({intent:{...membership,binding_id:secondKey,action:'add_group'}},404);
+    const add=()=>manage({...membership,action:'add_group'});
+    await add();
+    const grantPermission=permission=>sql`INSERT INTO flightdeck_pg_permission_grants
+      (workspace_id,principal_type,principal_group_id,resource_type,resource_channel_id,permission)
+      VALUES(${ctx.workspace},'group',${group.id},'channel',${channel_id},${permission})`;
+    await grantPermission('channel.read');
+    assert.deepEqual((await call('discover',{})).channel_ids,[channel_id]);
+    await sql`UPDATE flightdeck_pg_channels SET archived_at=now() WHERE id=${channel_id}`;
+    assert.deepEqual((await call('discover',{})).channel_ids,[]);
+    await sql`UPDATE flightdeck_pg_channels SET archived_at=NULL WHERE id=${channel_id}`;
+    const privateId=id();
+    await service.mutate(as('owner'),'private_data',privateId,{client_mutation_id:id(),expected_row_version:'0',data:{note:'private'}},'insert');
+    await call('tables/private_data/rows/'+privateId,{},404);
+    assert.deepEqual((await call('tables/private_data/query',{})).rows,[]);
+    const storage=await tower('src/services/storage.ts');
+    storage.enableInMemoryStorageForTest();
+    try {
+      for(const path of ['doc','file']) {
+        const bytes=Buffer.from('Authorised input');
+        const [object]=await sql`INSERT INTO v4_storage_objects(owner_npub,created_by_npub,content_type,size_bytes,sha256_hex,storage_path,completed_at)
+          VALUES(${actors.owner.npub},${actors.owner.npub},'text/plain',${bytes.length},${hash(bytes)},${id()},now()) RETURNING *`;
+        await storage.writeAuthorizedStorageBytes(object,bytes);
+        const [entity]=await sql`INSERT INTO ${sql('flightdeck_pg_'+path+'s')}
+          (workspace_id,scope_id,channel_id,storage_object_id,${sql(path==='doc'?'title':'display_name')},created_by_actor_id,updated_by_actor_id)
+          VALUES(${ctx.workspace},${channel.scope_id},${channel_id},${object.id},'Input',${owner},${owner}) RETURNING id`;
+        await sql`INSERT INTO flightdeck_pg_storage_links(workspace_id,scope_id,channel_id,entity_type,entity_id,storage_object_id,created_by_actor_id)
+          VALUES(${ctx.workspace},${channel.scope_id},${channel_id},${path},${entity.id},${object.id},${owner})`;
+        const pin={channel_id,id:entity.id,revision:'1'};
+        await call(path,pin,404);
+        await grantPermission(path+'.read');
+        await call(path,{...pin,revision:'2'},404);
+        await call(path,{...pin,channel_id:other.id},404);
+        assert.equal((await call(path,pin))[path==='doc'?'body':'object'].base64_data,bytes.toString('base64'));
+      }
+    } finally { storage.resetInMemoryStorageForTest(); }
+    const bindingRequest={intent:{channel_id,action:'binding',binding_id:key}};
+    assert.equal((await post('owner',bindingRequest)).executor_id,key);
+    await call('execution',{intent:{...bindingRequest.intent,channel_id:other.id}},404);
+    await call('execution',{intent:{action:'revoke',channel_id,binding_id:key}},404);
+    const scheduled=await assign(key,null,id(),{triggers:[{kind:'schedule',trigger_key:'tick',config_json:'{}'}]});
+    const tick={action:'admit',subject_id:scheduled.subject_id,channel_id,version_id:scheduled.version_id,
+      source_id:id(),trigger_key:'tick',inputs:{}};
+    await call('execution/admission',tick,404);
+    await grantPermission('channel.write');
+    const {occurrence_id}=await call('execution/admission',tick);
+    const intent={...scheduled,occurrence_id};
+    await call('execution',signIntent(intent,wrong),404);
+    const lease=await call('execution',signIntent(intent));
+    const renew={...intent,action:'renew',previous_id:lease.id};
+    const snapshot=await call('sync',{limit:1});
+    await manage({...membership,action:'remove_group'});
+    assert.equal((await call('sync',{limit:1,cursor:snapshot.cursor})).reset_required,true);
+    await call('execution',signIntent({...renew,action:'complete',result_sha256:hash('result')}),404);
+    await call('execution',signIntent(renew),404);
+    await add();
+    await closeAppData();
+    const next=await call('execution',signIntent(renew));
+    const result={steps:['agent','fx']};
+    const done={...intent,action:'complete',previous_id:next.id,result_sha256:digest(result)};
+    await call('execution',{...signIntent(done),result});
+    assert.deepEqual((await call('execution/admission',{action:'history',channel_id})).items[0].result,result);
+    const second=await call('execution/admission',{...tick,source_id:id()});
+    const latest=(await call('execution',{intent:{action:'inspect',channel_id,subject_id:intent.subject_id}})).head;
+    let active={...intent,previous_id:latest.id,occurrence_id:second.occurrence_id};
+    let running=await call('execution',signIntent(active));
+    if(testPort) {
+      const bytes=randomBytes(8388609);
+      const pins={...active,action:'complete',previous_id:running.id,result_sha256:hash(bytes),size_bytes:bytes.length};
+      const storageCall=(body,status)=>call('execution/storage',body,status);
+      const {object_id}=await storageCall({action:'create',intent:pins,input:{file_name:'device.bin',
+        content_type:'application/octet-stream',client_mutation_id:id()}});
+      const target={...pins,object_id};
+      for(const [i,part] of [bytes.subarray(0,8388608),bytes.subarray(8388608)].entries()) {
+        const {url,headers}=await storageCall({action:'sign',intent:target,input:{
+          part_number:i+1,sha256_hex:hash(part),size_bytes:part.length}});
+        assert.equal(new URL(url).host,'127.0.0.1:'+testPort);
+        assert.equal((await fetch(url.replace('https://','http://'),{method:'PUT',headers,body:part,redirect:'error'})).status,200);
+      }
+      const finish={action:'complete',...signIntent(target)};
+      assert.equal((await storageCall(finish)).state,'completed');
+      await manage({...membership,action:'remove_group'});
+      await storageCall(finish,404);
+      await add();
+      assert.equal((await storageCall(finish)).state,'completed');
+      const {head}=await call('execution',{intent:{action:'inspect',channel_id,subject_id:intent.subject_id}});
+      const nextTick=await call('execution/admission',{...tick,source_id:id()});
+      active={...intent,previous_id:head.id,occurrence_id:nextTick.occurrence_id};
+      running=await call('execution',signIntent(active));
+      console.log('Device multipart receipt replay checks passed');
+    }
+    await manage({action:'revoke',binding_id:key});
+    await call('execution',signIntent({...active,action:'renew',previous_id:running.id}),404);
+    await call('discover',{},404);
+    await discoverSecond();
+    await call('execution',signIntent({...active,action:'complete',previous_id:running.id,result_sha256:hash('result')}),404);
+    await call('execution/storage',{action:'status',intent:{...active,action:'complete',previous_id:running.id,
+      result_sha256:hash('result'),size_bytes:8388609,object_id:id()}},404);
+    assert.notEqual(await enrollDevice(),key);
+    await post('owner',bindingRequest,404);
+    await post('owner',lookup);
+    console.log('Workspace device enrolment, ACL, schedule, restart, history, revoke and reenrol passed');
   }
   const request = worker(claim);
   await post('reader',{intent:claim},404);

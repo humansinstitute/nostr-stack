@@ -93,7 +93,7 @@ export async function executionStorage(ctx:Context,body:ExecutionStorageRequest,
          !await permission(sql,ctx,w,'channel.write',d.channel_id)) return deny();
       // A committed receipt can be replayed after the head moves. No new
       // publication can pass transition() with an already spent predecessor.
-      const verified=action==='complete'?await receiptProof(sql,ctx,w.tower_service_npub,actor.id,request):null;
+      const verified=action==='complete'?await receiptProof(sql,ctx,{tower_service_npub:w.tower_service_npub,app_npub:w.app_npub},actor.id,request):null;
       const [receipt]=verified?await sql`SELECT intent
         FROM nstack_app.execution_events e
         WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND channel_id=${d.channel_id}

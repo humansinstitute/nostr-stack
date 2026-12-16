@@ -154,6 +154,9 @@ export function createApp(options: CreateAppOptions = {}) {
     const encryptedWorkspaceCreate = c.req.method === 'POST' && c.req.path === '/api/v4/flightdeck-pg/workspaces/encrypted';
     if (!['GET','HEAD','OPTIONS'].includes(c.req.method) && !appRowsRead && !appDataRead && !encryptedWorkspaceCreate) {
       if (!/^[0-9a-f-]{36}$/i.test(c.req.param('workspaceId')!)) return c.json({error:'Invalid workspace UUID'},400);
+      // The device router applies this same billing check after authenticating
+      // its signed envelope, so strangers cannot probe workspace balances.
+      if (c.req.method === 'POST' && /^\/api\/v5\/workspaces\/[^/]+\/apps\/[^/]+\/execution\/device$/.test(c.req.path)) return next();
       const auth = await requireNip98AuthResolved(c);
       if (auth instanceof Response) return auth;
       const block = await hostingWriteBlock(c.req.param('workspaceId')!);

@@ -1,3 +1,4 @@
+import { workspaceBinding } from './device-authority';
 import { boundedObject, checkAdmission } from './execution-admission';
 import { nativeCanonicalJson } from '../services/app-db-native';
 import { createHash, ECDH, verify } from 'node:crypto';
@@ -127,15 +128,16 @@ export function authenticate(ctx:Context,tower:string,body:ExecutionRequest,bind
 
 // Historical verification may read a revoked enrollment. Only transition can
 // authorize a new publication, with a live binding and unspent predecessor.
-export async function receiptProof(sql:Db,ctx:Context,tower:string,actorId:string,body:ExecutionRequest) {
+export async function receiptProof(sql:Db,ctx:Context,w:{tower_service_npub:string;app_npub:string},actorId:string,body:ExecutionRequest) {
   validate(body);
   const d=body.intent;
   if(d.action!=='complete') return deny();
-  const [binding]=await sql`SELECT intent FROM nstack_app.execution_events
+  const [legacy]=await sql`SELECT intent FROM nstack_app.execution_events
     WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND channel_id=${d.channel_id}
     AND action='enroll' AND id=${d.binding_id}`;
+  const binding=ctx.device ? await workspaceBinding(sql,ctx,w,d.binding_id,d.channel_id) : legacy;
   if(binding?.intent.executor_id!==actorId) return deny();
-  return authenticate(ctx,tower,body,binding.intent);
+  return authenticate(ctx,w.tower_service_npub,body,binding.intent);
 }
 
 export async function checkDecision(sql:Db,ctx:Context,w:any,d:Pin & {channel_id:string}) {
@@ -159,7 +161,7 @@ export async function checkDecision(sql:Db,ctx:Context,w:any,d:Pin & {channel_id
   const [reviewer] = await sql`SELECT a.npub FROM flightdeck_pg_actors a
     JOIN flightdeck_pg_workspace_memberships m ON m.actor_id=a.id
     WHERE m.workspace_id=${ctx.workspace} AND a.id=${grant.grantee_id}`;
-  if(!reviewer || !await permission(sql,{...ctx,actor:reviewer.npub},w,'channel.read',d.channel_id)) deny();
+  if(!reviewer || !await permission(sql,{...ctx,device:undefined,actor:reviewer.npub},w,'channel.read',d.channel_id)) deny();
   return edition.payload;
 }
 
@@ -181,6 +183,8 @@ export async function transition(sql:Db,ctx:Context,w:any,actor:any,body:Executi
   if(publish && d.action!=='complete') return fail('completion_required');
     if(!w.app_npub || !await permission(sql,ctx,w,'channel.read',channel)) return deny();
     const admin = ['enroll','revoke','assign','cancel'].includes(d.action);
+    if(ctx.device && (admin || (!['binding','inspect'].includes(d.action) &&
+       !await permission(sql,ctx,w,'channel.write',channel)))) return deny();
     if(admin && !await permission(sql,ctx,w,'channel.grants.manage',channel)) return deny();
     let head;
     let verified:ReturnType<typeof authenticate>|undefined;
@@ -199,11 +203,13 @@ export async function transition(sql:Db,ctx:Context,w:any,actor:any,body:Executi
       if(!member || shared || actor.id===d.executor_id || fingerprint!==d.verified_fingerprint) return deny();
       verified=authenticate(ctx,w.tower_service_npub,body,d);
     } else if(d.action!=='cancel') {
-      const [binding] = await sql`SELECT intent FROM nstack_app.execution_events
+      const [legacy] = await sql`SELECT intent FROM nstack_app.execution_events
         WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND channel_id=${channel}
         AND action='enroll' AND id=${d.binding_id} AND NOT EXISTS
           (SELECT FROM nstack_app.execution_events WHERE action='revoke' AND binding_id=${d.binding_id})`;
-      if(!binding) return deny();
+      if(!legacy && d.action==='revoke') return deny();
+      const binding=legacy??await workspaceBinding(sql,ctx,w,d.binding_id,channel);
+      if(!legacy && d.action==='assign' && actor.kind!=='human') return deny();
       if(d.action==='binding') return {binding_id:d.binding_id,...binding.intent};
       if(d.action!=='revoke') {
         const payload=await checkDecision(sql,ctx,w,d);
@@ -218,7 +224,8 @@ export async function transition(sql:Db,ctx:Context,w:any,actor:any,body:Executi
             const [live] = await sql`SELECT 1 FROM nstack_app.execution_events lease
               WHERE lease.id=${head.id} AND lease.expires_at>clock_timestamp()
               AND NOT EXISTS (SELECT FROM nstack_app.execution_events revoked
-                WHERE revoked.action='revoke' AND revoked.binding_id=lease.binding_id)`;
+                WHERE revoked.action='revoke' AND revoked.binding_id=lease.binding_id)
+              AND NOT EXISTS (SELECT FROM nstack_app.device_changes WHERE device_id=lease.binding_id AND action='revoke')`;
             if(live) return stale();
           }
           // First assignment fixes the subject mapping for this decision family.

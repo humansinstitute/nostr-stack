@@ -377,3 +377,93 @@ object and digest in the completion intent.
 Run `bash scripts/test-execution-storage.sh` to exercise signed requests,
 concurrent replay, scoped history, direct claim denial, cancellation,
 cycles and private storage against disposable services.
+
+## Workspace installation principals
+
+The two POSTs below are relative to `/api/v5/workspaces/{workspaceId}/apps/{appNpub}`.
+They extend the execution ledger for unattended installations such as report
+generators and invoice processors. App Data, org data, napplet and storage
+records alone cannot authenticate an installation or fence its lease.
+The app retains its own payloads, schedules, local consent and agent policy.
+These operations require a standard Flight Deck workspace, an enabled app,
+an approved App Data manifest and the updated `scripts/app-data-install.ts`
+installation. Run that installer with the reviewed target's installation
+role before activating the API. Retain the existing runtime and provisioner
+roles. No channel binding, device record or extra platform actor is required.
+Device access fails closed when E1 status cannot be determined.
+
+### Human management
+
+POST `execution/devices` with NIP-98 including the payload hash. Send
+`{"intent":{"action":"list"}}` as a human workspace member. All other actions
+require a human with `workspace.manage`. Use a unique NIP-98 event per change.
+
+* `challenge` returns `{nonce}`, 32 random bytes in lowercase hex. It expires
+  in 120 seconds and is bound to this manager, workspace and app.
+* `enroll` takes exactly `action,name,nonce,device_suite,public_key,verified_fingerprint`
+  in the intent, plus a sibling `proof`. Name is trimmed, 1–80 UTF-16 units,
+  with no control or format characters. Use `nostr-v1`, a 32-byte x-only
+  lowercase hex key and SHA-256 of the raw key bytes in lowercase hex.
+  Confirm the fingerprint locally. The device signs the existing kind 27236
+  execution digest with the human signer npub in the actor position.
+  The challenge is consumed once. An active installation returns its existing
+  binding. A key belonging to a platform actor cannot enrol or execute.
+* `add_group` and `remove_group` take `binding_id,group_id`. Select actual
+  groups in this workspace. The membership is specific to this app.
+* `revoke` takes `binding_id`. It permanently disables that ID, including
+  outstanding leases, without deleting history or affecting other workspaces.
+  A fresh human authorisation and proof may explicitly enrol the same key
+  again with a new ID, no groups and no assignments. Rotate a compromised
+  key before authorising its replacement.
+
+Except for challenge the response is `{devices:[...]}`. Each entry has
+`binding_id,executor_id,name,public_key,verified_fingerprint,device_suite,signer_npub,group_ids,revoked`.
+Both IDs are the same UUID. Members can select named devices and verify keys.
+Only managers see direct group IDs. Revoked entries have empty group lists.
+The device directory is separate from platform actor memberships, member
+counts, access review and SSE. Refresh it after changes. Deleted groups
+confer no authority. Other clients need explicit directory support.
+
+### Signed device requests
+
+POST `execution/device` with JSON `{intent,proof}`. The proof authenticates
+this body without a NIP-98 header. Use the exact intent fields
+`binding_id,manifest_sha256,nonce,path,body`. The nonce is a fresh 32-byte
+random lowercase hex value per attempt. The proof is a kind 27236 event
+with empty tags, device pubkey, Unix seconds within 60 seconds and content
+equal to the lowercase SHA-256 of canonical UTF-8 JSON for
+
+```json
+["nstack.device.v1", "tower_npub", "workspace_uuid", "app_npub", "device_npub", {"binding_id":"...","manifest_sha256":"...","nonce":"...","path":"discover","body":{}}]
+```
+
+Use the existing execution canonicalisation and lowercase UUIDs. The checksum
+must match the latest verified, approved manifest and any app release pins in
+`src/apps/execution-profiles.ts`. The server selects this profile. A retry
+needs a new envelope even when the inner operation is idempotent.
+
+| Path | Body and result |
+| --- | --- |
+| `discover` | Empty object returns `{channel_ids:[...]}` for readable live channels. |
+| `tables/{table}/query`, `sync` | Existing App Data POST bodies and results, container policies only. Reset local snapshots when access changes. |
+| `tables/{table}/rows/{uuid}` | Empty object returns the existing row response. |
+| `doc`, `file` | `{channel_id,id,revision}` with current decimal row version as a string. Requires the corresponding doc.read or file.read grant. Returns `{doc,body}` or `{file,object}` with object_id, content_type, size_bytes, sha256_hex, encoding base64 and base64_data. Maximum 32 KiB. |
+| `execution` | Existing binding, inspect, claim, renew and complete requests. Claim, renew and complete still require their own signed execution proof with device npub in the actor position. |
+| `execution/admission`, `execution/storage` | Existing admission and multipart bodies and results. The device must match the assigned executor to admit or poll. |
+
+Every channel operation requires current `channel.read` through direct
+or nested groups. Admission and lease/publication writes also require
+`channel.write`. Discovery grants no durable authority. Device principals
+cannot administer, grant, approve, assign, edit tables or inherit actor
+delegations. Human assignment uses the existing `assign` intent with the
+workspace binding ID and the same reviewed edition digest. Existing
+separation of reviewer, author and grantor remains. Execution is fenced by
+the same admission, occurrence, predecessor, proof and expiry rules.
+Recheck agent identity and output limits locally before invoking an agent
+with its own credentials. The server does not run the agent or Fx.
+
+A denied device request returns neutral 404. Invalid fields can return 400,
+stale ledger operations 409, and reused management events 422. Read back
+uncertain outcomes before retrying. Existing channel bindings, proofs and
+history stay independent. For explicit migration, stop the old producer,
+settle in-flight effects, revoke the old binding and approve a new edition.

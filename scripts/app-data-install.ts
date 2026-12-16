@@ -25,6 +25,14 @@ try {
    await tx.unsafe(`CREATE INDEX IF NOT EXISTS ${t}_app_data ON ${t}(workspace_id,app_npub,${t.endsWith('journal')?'position':'logical_table,id'}) WHERE app_npub IS NOT NULL`);
   }
   await tx.unsafe(`CREATE SCHEMA IF NOT EXISTS nstack_app AUTHORIZATION nstack_app_owner;
+   CREATE OR REPLACE FUNCTION nstack_app.standard_execution_workspace(w uuid) RETURNS boolean
+   LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
+   BEGIN
+     IF to_regclass('public.flightdeck_pg_e1_workspace_state') IS NULL THEN RETURN false; END IF;
+     RETURN NOT EXISTS (SELECT FROM public.flightdeck_pg_e1_workspace_state WHERE workspace_id=w);
+   END $fn$;
+   REVOKE ALL ON FUNCTION nstack_app.standard_execution_workspace(uuid) FROM PUBLIC;
+   GRANT EXECUTE ON FUNCTION nstack_app.standard_execution_workspace(uuid) TO nstack_app_owner,nstack_app_runtime;
    CREATE OR REPLACE FUNCTION nstack_app.lock_authority() RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $fn$ BEGIN LOCK TABLE ${authority.map(t=>'public.'+t).join(',')} IN SHARE MODE; END $fn$;
    REVOKE ALL ON FUNCTION nstack_app.lock_authority() FROM PUBLIC;
    GRANT EXECUTE ON FUNCTION nstack_app.lock_authority() TO nstack_app_owner,nstack_app_runtime`);

@@ -1,3 +1,4 @@
+import { workspaceBinding } from './device-authority';
 import { nativeCanonicalJson } from '../services/app-db-native';
 import { digest, fail, fields } from './manifest';
 import { permission, transaction, type Context } from './service';
@@ -29,10 +30,11 @@ async function current(sql:Db,ctx:Context,w:any,d:Scope) {
     WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND channel_id=${d.channel_id}
     AND subject_id=${d.subject_id} ORDER BY seq DESC LIMIT 1`;
   if(!head || head.intent.action==='cancel') return deny();
-  const [binding]=await sql`SELECT intent FROM nstack_app.execution_events
+  const [legacy]=await sql`SELECT intent FROM nstack_app.execution_events
     WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND channel_id=${d.channel_id}
     AND id=${head.intent.binding_id} AND action='enroll'
     AND NOT EXISTS (SELECT FROM nstack_app.execution_events WHERE action='revoke' AND binding_id=${head.intent.binding_id})`;
+  const binding=legacy??await workspaceBinding(sql,ctx,w,head.intent.binding_id,d.channel_id);
   if(!binding || !supportsAdmission(binding.intent.device_suite)) return deny();
   const payload=await checkDecision(sql,ctx,w,head.intent);
   return {head,payload,executor:binding.intent.executor_id};
@@ -97,7 +99,8 @@ export async function checkAdmission(sql:Db,ctx:Context,w:any,d:Scope & {occurre
   const [origin]=await sql`SELECT a.npub FROM flightdeck_pg_actors a
     JOIN flightdeck_pg_workspace_memberships m ON m.actor_id=a.id
     WHERE m.workspace_id=${ctx.workspace} AND a.id=${row.actor_id}`;
-  if(!origin || !await permission(sql,{...ctx,actor:origin.npub},w,'channel.read',d.channel_id)) return deny();
+  if(row.actor_id!==ctx.device?.id &&
+    (!origin || !await permission(sql,{...ctx,device:undefined,actor:origin.npub},w,'channel.read',d.channel_id))) return deny();
   if(row.kind==='routine') await ancestors(sql,ctx,w,row,new Set([d.subject_id]));
 }
 
@@ -190,7 +193,9 @@ export async function executionAdmission(ctx:Context,d:ExecutionAdmissionRequest
   return transaction(ctx,false,async(sql,w,actor)=>{
     if(!w.app_npub || !await permission(sql,ctx,w,'channel.read',d.channel_id)) return deny();
     if(d.action==='read'||d.action==='history') return history(sql,ctx,d);
+    if(ctx.device && d.action==='admit' && !await permission(sql,ctx,w,'channel.write',d.channel_id)) return deny();
     const target=await current(sql,ctx,w,d);
+    if(ctx.device && target.executor!==ctx.device.id) return deny();
     const decision=target.head.intent.decision_id;
     const pending=(countOnly=false)=>sql`SELECT ${countOnly?sql`a.occurrence_id`:sql`to_jsonb(a)-'seq' AS admission`} FROM nstack_app.execution_admissions a
       WHERE a.workspace_id=${ctx.workspace} AND a.app_npub=${ctx.app} AND a.channel_id=${d.channel_id}

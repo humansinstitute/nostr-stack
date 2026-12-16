@@ -237,8 +237,7 @@ export async function getStorageUploadOwner(objectId: string, authNpub: string):
   return row;
 }
 
-export async function getStorageObject(objectId: string): Promise<V4StorageObject | null> {
-  const sql = getDb();
+export async function getStorageObject(objectId: string, sql=getDb()): Promise<V4StorageObject | null> {
   const [row] = await sql<V4StorageObject[]>`
     SELECT *
     FROM v4_storage_objects
@@ -385,8 +384,8 @@ export async function writeAuthorizedStorageBytes(row: V4StorageObject, bytes: U
   return row;
 }
 
-export async function getStorageObjectContent(objectId: string): Promise<{ row: V4StorageObject; bytes: Uint8Array; size: number } | null> {
-  const row = await getStorageObject(objectId);
+export async function getStorageObjectContent(objectId: string, sql=getDb(), maxBytes=Infinity): Promise<{ row: V4StorageObject; bytes: Uint8Array; size: number } | null> {
+  const row = await getStorageObject(objectId,sql);
   // Large bound objects must never enter a legacy whole-buffer consumer.
   if (!row || (row.core_resource_bound && Number(row.size_bytes) > 8388608)) return null;
 
@@ -398,7 +397,7 @@ export async function getStorageObjectContent(objectId: string): Promise<{ row: 
 
   try {
     const stat = await storageBucket.stat(row.storage_path);
-    if (row.core_resource_bound && stat.size > 8388608) return null;
+    if (stat.size > maxBytes || (row.core_resource_bound && stat.size > 8388608)) return null;
     const file = storageBucket.file(row.storage_path);
     const bytes = new Uint8Array(await file.arrayBuffer());
     return { row, bytes, size: stat.size };
