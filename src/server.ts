@@ -1,4 +1,5 @@
 import { appDataRouter } from './routes/app-data';
+import { registerGenericViewStateEvents } from './services/generic-view-state-events';
 import { coreWorkspacesRouter } from './routes/core-workspaces';
 import { appResourcesRouter } from './routes/app-resources';
 import { appResourceStorageRouter } from './routes/app-resource-storage';
@@ -56,6 +57,8 @@ export type CreateAppOptions = {
 
 export function createApp(options: CreateAppOptions = {}) {
   const app = new Hono();
+  // Native App Data read-state writes notify the viewer's other devices with the typed view-state event.
+  registerGenericViewStateEvents();
   const legacyDomainInstalled = options.legacyDomainInstalled ?? true;
   app.onError((error, c) => {
     if (String(error.message).includes('managed_content_fenced')) return c.json({error:'This content is managed by a registered application',code:'managed_content_fenced'},409);

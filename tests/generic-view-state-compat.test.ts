@@ -15,6 +15,8 @@ import { resolveOrCreateFlightDeckPgActor } from '../src/services/flightdeck-pg-
 import { activateGenericFamily, GenericFamilyActivationError, viewStateRowId } from '../src/services/generic-family-compat';
 import { createFlightDeckPgFile, replaceFlightDeckPgFileContent, advanceFlightDeckPgResourceActivity, moveFlightDeckPgDoc, moveFlightDeckPgTask, resolveFlightDeckPgResourceActivity } from '../src/services/flightdeck-pg-api';
 import { readFlightDeckRecordPage } from '../src/services/flightdeck-record-delta';
+import { encodeFlightDeckPgEventCursor } from '../src/services/flightdeck-pg-api';
+import { publishGenericViewStateWrites } from '../src/services/generic-view-state-events';
 import { getCounts, sweepRecipient } from '../src/services/notification-inbox';
 import { markGenericViewed, readGenericViewedVersion, resolveGenericFamilyAuthority, relocateGenericViewStates } from '../src/services/generic-family-compat';
 import { processIntakeBatch } from '../src/services/notification-projector';
@@ -883,6 +885,156 @@ describe.skipIf(!url)('resource_view_state compatibility gate (typed API over Ap
       const q=await http(v5()+'/tables/resource_view_states/query','POST',{limit:1},'alice');
       expect(q.body.after).toBeTruthy();
       expect((await http(v5()+'/tables/resource_view_states/query','POST',{limit:1,after:q.body.after},'alice',2)).status).toBe(409);
+    });
+  });
+
+  describe('native App Data read state notifies the viewer\'s other devices', () => {
+    const v5 = (ws: Ws) => `/api/v5/workspaces/${ws.id}/apps/${appNpub}`;
+    const rowPath = (ws: Ws, table: string, type: string, id: string) => `${v5(ws)}/tables/${table}/rows/${viewStateRowId(type, id)}`;
+    const tableFor = (type: string) => type === 'file' ? 'file_resource_view_states' : 'resource_view_states';
+    const headVersion = async () => Number((await sql`SELECT COALESCE(max(row_version),0)::bigint AS v FROM flightdeck_pg_outbox_events`)[0]!.v);
+    /** The live feed a connected client polls, as that actor sees it. */
+    const feed = async (ws: Ws, who: string, after: number) => {
+      const response = await http(`${base(ws)}/events?cursor=${encodeFlightDeckPgEventCursor(after)}&limit=200`, 'GET', undefined, who);
+      expect(response.status).toBe(200);
+      return (response.body.events as any[]).filter((e) => e.entity_type === 'resource_view_state');
+    };
+    /** Mac (LiveEvents.swift) applies a targeted delta only when every one of these holds; otherwise it drops to a refresh. */
+    const macDelta = (e: any) => {
+      const p = e.payload ?? {}, n = (v: unknown) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+      return e.operation === 'updated' && typeof e.cursor === 'string' && !!e.channel_id && p.resource_id === e.entity_id
+        && e.entity_row_version > 0 && p.row_version === e.entity_row_version && ['thread', 'task', 'document', 'file'].includes(p.resource_type)
+        && n(p.activity_version) && n(p.viewed_activity_version) && n(p.attention_activity_version) && n(p.inbox_version)
+        && ['inbox_dismissed_activity_version', 'inbox_unread_activity_version'].every((k) => p[k] === null || n(p[k]))
+        && typeof p.inbox_dismissed === 'boolean' && typeof p.inbox_unread === 'boolean'
+        && e.actor_id === p.viewer_actor_id && typeof e.created_at === 'string';
+    };
+    const nativeWrite = async (ws: Ws, who: string, type: string, id: string, data: Record<string, unknown>, profile?: number) => {
+      const path = rowPath(ws, tableFor(type), type, id);
+      const current = await http(path, 'GET', undefined, who, profile);
+      const mutation = current.status === 200
+        ? { client_mutation_id: randomUUID(), expected_row_version: current.body.row.row_version, data }
+        : { client_mutation_id: randomUUID(), expected_row_version: '0', data: { resource_type: type, resource_id: id, scope_id: ws.scope, channel_id: ws.channel, ...data } };
+      const method = current.status === 200 ? 'PATCH' : 'POST';
+      const response = await http(path, method, mutation, who, profile);
+      return { ...response, mutation, path, method };
+    };
+
+    test('legacy-profile mark read (Android/Mac manifest 1) reaches only the viewer, once, in both client shapes', async () => {
+      const t = await createTask(win, 'bob', 'Native read');
+      await comment(win, 'bob', t.id);
+      const after = await headVersion();
+      const read = await nativeWrite(win, 'alice', 'task', t.id, { viewed_activity_version: '2' });
+      expect(read.status).toBe(200);
+      const mine = await feed(win, 'alice', after);
+      expect(mine).toHaveLength(1);
+      const [event] = mine;
+      expect(event).toMatchObject({ event_type: 'flightdeck_pg.resource_view_state.updated', entity_id: t.id, operation: 'updated', actor_id: actors.alice.id, scope_id: win.scope, channel_id: win.channel });
+      expect(event.payload).toMatchObject({ viewer_actor_id: actors.alice.id, resource_type: 'task', resource_id: t.id, viewed_activity_version: 2, activity_version: 2, row_version: Number(read.body.row.row_version) });
+      expect(macDelta(event)).toBe(true); // Mac: targeted delta; Android: any resource_view_state event refreshes its inbox.
+      // Private to the viewer: another member and the author see nothing.
+      expect(await feed(win, 'bob', after)).toHaveLength(0);
+      // A receipt replay commits nothing new and announces nothing new.
+      expect((await http(read.path, read.method, read.mutation, 'alice')).body.replayed).toBe(true);
+      expect(await feed(win, 'alice', after)).toHaveLength(1);
+      // A stale CAS conflicts and announces nothing.
+      expect((await http(read.path, read.method, { ...read.mutation, client_mutation_id: randomUUID() }, 'alice')).status).toBe(409);
+      expect(await feed(win, 'alice', after)).toHaveLength(1);
+    });
+
+    test('latest-profile manual unread and read again each emit the inbox projection the typed route would', async () => {
+      const t = await createTask(win, 'bob', 'Native unread');
+      await mark(win, 'alice', 'task', t.id, 1);
+      const after = await headVersion();
+      const current = await http(rowPath(win, 'resource_view_states', 'task', t.id), 'GET', undefined, 'alice', 2);
+      const unread = await nativeWrite(win, 'alice', 'task', t.id, { inbox_unread_activity_version: '1', inbox_version: Number(current.body.row.inbox_version) + 1 }, 2);
+      expect(unread.status).toBe(200);
+      let mine = await feed(win, 'alice', after);
+      expect(mine).toHaveLength(1);
+      expect(mine[0].payload).toMatchObject({ inbox_unread: true, inbox_unread_activity_version: 1, viewed_activity_version: 1 });
+      expect(macDelta(mine[0])).toBe(true);
+      // The typed list agrees with what the event told the other device.
+      expect(await stateFor(win, 'alice', t.id)).toMatchObject({ inbox_unread: true, row_version: mine[0].payload.row_version });
+      const reread = await nativeWrite(win, 'alice', 'task', t.id, { inbox_unread_activity_version: null, inbox_version: Number(current.body.row.inbox_version) + 2 }, 2);
+      expect(reread.status).toBe(200);
+      mine = await feed(win, 'alice', after);
+      expect(mine.map((e) => e.payload.inbox_unread)).toEqual([true, false]);
+      expect(mine.map((e) => e.payload.row_version)).toEqual([mine[0].payload.row_version, mine[0].payload.row_version + 1]);
+      expect(await feed(win, 'bob', after)).toHaveLength(0);
+    });
+
+    test('file partition writes notify the viewer with resource_type file', async () => {
+      const [storage] = await sql`INSERT INTO v4_storage_objects(owner_npub,created_by_npub,file_name,content_type,storage_path) VALUES(${npub('owner')},${npub('owner')},'native.txt','text/plain',${randomUUID()}) RETURNING id`;
+      const file = await sql.begin(async tx => createFlightDeckPgFile({ workspaceId: win.id, channel: { id: win.channel, scope_id: win.scope } as any, storageObjectId: storage!.id, actorId: actors.bob.id }, tx as never));
+      const after = await headVersion();
+      const read = await nativeWrite(win, 'alice', 'file', file.id, { viewed_activity_version: '1' }, 2);
+      expect(read.status).toBe(200);
+      const mine = await feed(win, 'alice', after);
+      expect(mine).toHaveLength(1);
+      expect(mine[0]).toMatchObject({ entity_id: file.id, channel_id: win.channel, payload: { resource_type: 'file', viewer_actor_id: actors.alice.id, viewed_activity_version: 1 } });
+      expect(macDelta(mine[0])).toBe(true);
+      expect(await feed(win, 'bob', after)).toHaveLength(0);
+    });
+
+    test('batch writes announce each committed row; a conflicting batch announces none', async () => {
+      const a = await createTask(win, 'bob', 'Batch A'), b = await createTask(win, 'bob', 'Batch B');
+      const after = await headVersion();
+      const op = (id: string) => ({ table: 'resource_view_states', key: viewStateRowId('task', id), kind: 'insert', expected_row_version: '0', data: { resource_type: 'task', resource_id: id, scope_id: win.scope, channel_id: win.channel, viewed_activity_version: '1' } });
+      // Alice has no rows yet for fresh tasks only if no baseline wrote them; use update when one exists.
+      const ops = [];
+      for (const t of [a, b]) {
+        const existing = await http(rowPath(win, 'resource_view_states', 'task', t.id), 'GET', undefined, 'alice');
+        ops.push(existing.status === 200 ? { ...op(t.id), kind: 'update', expected_row_version: existing.body.row.row_version, data: { viewed_activity_version: '1' } } : op(t.id));
+      }
+      const conflicting = await http(`${v5(win)}/batch`, 'POST', { client_mutation_id: randomUUID(), ops: [ops[0], { ...ops[1], expected_row_version: '99' }] }, 'alice');
+      expect(conflicting.body.conflict).toBe(true);
+      expect(await feed(win, 'alice', after)).toHaveLength(0);
+      const committed = await http(`${v5(win)}/batch`, 'POST', { client_mutation_id: randomUUID(), ops }, 'alice');
+      expect(committed.status).toBe(200);
+      const mine = await feed(win, 'alice', after);
+      expect(mine.map((e) => e.entity_id).sort()).toEqual([a.id, b.id].sort());
+      expect(mine.every(macDelta)).toBe(true);
+    });
+
+    test('no forged, unrelated or leaking events: missing resource, unreadable channel, forged location, other app, typed workspace, stale image', async () => {
+      const after = await headVersion();
+      // A row naming no live resource is stored (App Data is schema-light) but announces nothing.
+      expect((await nativeWrite(win, 'alice', 'task', randomUUID(), { viewed_activity_version: '1' })).status).toBe(200);
+      expect(await feed(win, 'alice', after)).toHaveLength(0);
+      // Location columns are client-written; the event carries the resource's real scope and channel.
+      const t = await createTask(win, 'bob', 'Forged location');
+      const forged = await nativeWrite(win, 'alice', 'task', t.id, { viewed_activity_version: '1', scope_id: randomUUID(), channel_id: win.other });
+      expect(forged.status).toBe(200);
+      const [located] = await feed(win, 'alice', after);
+      expect(located).toMatchObject({ entity_id: t.id, scope_id: win.scope, channel_id: win.channel });
+      // A viewer who can no longer read the resource learns nothing about its activity.
+      const hidden = await createTask(win, 'bob', 'Revoked');
+      await sql`UPDATE flightdeck_pg_permission_grants SET revoked_at=now() WHERE workspace_id=${win.id} AND principal_actor_id=${actors.alice.id} AND resource_channel_id=${win.channel}`;
+      try {
+        const before = (await feed(win, 'alice', after)).length;
+        const w = await nativeWrite(win, 'alice', 'task', hidden.id, { viewed_activity_version: '1' });
+        expect(w.status).toBe(200);
+        expect(await sql`SELECT 1 FROM flightdeck_pg_outbox_events WHERE entity_id=${hidden.id} AND event_type='flightdeck_pg.resource_view_state.updated' AND payload->>'viewer_actor_id'=${actors.alice.id}`).toHaveLength(0);
+        expect((await feed(win, 'alice', after)).length).toBe(before);
+      } finally {
+        await sql`UPDATE flightdeck_pg_permission_grants SET revoked_at=NULL WHERE workspace_id=${win.id} AND principal_actor_id=${actors.alice.id} AND resource_channel_id=${win.channel}`;
+      }
+      // Only the activation record's app, only its family tables, only owner rows and never devices.
+      const row = (await http(rowPath(win, 'resource_view_states', 'task', t.id), 'GET', undefined, 'alice')).body.row;
+      const committed = [{ table: 'resource_view_states', key: row.id, row: { ...row, created_by_actor_id: actors.alice.id } }];
+      expect(await publishGenericViewStateWrites({ workspace: win.id, app: npub('other-app') }, { id: actors.alice.id }, committed)).toBe(0);
+      expect(await publishGenericViewStateWrites({ workspace: win.id, app: appNpub }, { id: actors.alice.id, kind: 'device' }, committed)).toBe(0);
+      expect(await publishGenericViewStateWrites({ workspace: win.id, app: appNpub }, { id: actors.bob.id }, committed)).toBe(0);
+      expect(await publishGenericViewStateWrites({ workspace: win.id, app: appNpub }, { id: actors.alice.id }, [{ ...committed[0]!, table: 'private_preferences' }])).toBe(0);
+      // The current image was already announced; a superseded (stale) image is never announced.
+      expect(await publishGenericViewStateWrites({ workspace: win.id, app: appNpub }, { id: actors.alice.id }, committed)).toBe(0);
+      const stale = [{ ...committed[0]!, row: { ...committed[0]!.row, row_version: String(Number(row.row_version) - 1) } }];
+      expect(await publishGenericViewStateWrites({ workspace: win.id, app: appNpub }, { id: actors.alice.id }, stale)).toBe(0);
+      // A workspace with the manifest but no activation record stays purely typed: native writes announce nothing.
+      const trapTask = await createTask(trap, 'bob', 'Trap native');
+      const trapAfter = await headVersion();
+      expect((await nativeWrite(trap, 'alice', 'task', trapTask.id, { viewed_activity_version: '1' })).status).toBe(200);
+      expect(await feed(trap, 'alice', trapAfter)).toHaveLength(0);
     });
   });
 

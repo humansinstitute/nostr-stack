@@ -42,6 +42,7 @@ outbox events are unchanged.
 | notification born-read decision (`projector.viewedVersion`) | Reads the App Data watermark. |
 | inbox derived-read (`subject_viewed`) | The typed trigger fired by watermark advance is shared as `flightdeck_pg_notification_subject_viewed`; the adapter calls it after its own writes, and `sweepRecipient` (run before every inbox read) folds in watermarks a native client wrote. |
 | typed record sync (`resource_view_state` family) | `flightdeck_pg_record_emit` is silent for the family in that workspace (deletes still pass). Activation retires existing typed sync rows. The App Data stream is the only one. |
+| native App Data write (`/api/v5/.../tables/resource_view_states` or `file_resource_view_states`: row write or batch) | After the App Data transaction commits, the platform emits the existing typed `flightdeck_pg.resource_view_state.updated` event for each committed row (see below). |
 
 Row ids for adapter-created rows use the same derivation native clients use
 (`sha256(["resource_view_state",type,resource_id])`, uuid-shaped), so one natural key never gets
@@ -133,11 +134,32 @@ therefore "no later than the recipient's next inbox read or alert dispatch"; bet
 and that read the item still shows unread. Born-read decisions for newly projected items read the App
 Data watermark directly. Tests cover both paths.
 
+## Live updates for native writes
+
+Native clients (Android, Mac) read, mark read and mark unread by writing their own row through the v5
+routes. Their other devices learn about it from the same viewer-private event the typed routes emit,
+`flightdeck_pg.resource_view_state.updated`, with the same payload, serializer and projection
+(`src/services/generic-view-state-events.ts`). The App Data engine only reports committed rows to a
+registered platform observer (`onCommittedRows`); it has no Flight Deck knowledge. An event is emitted only when:
+
+- the workspace has an activation record whose app is the writing app, and the table is the family's
+  table (`resource_view_states`, or `file_resource_view_states` once approved) with a matching resource type;
+- the row is the writer's own live row (not a device, delete, receipt replay or conflict);
+- the named resource exists and the viewer may still read it (the typed PUT's checks: channel/task/doc
+  read, file storage read, bot thread participation). Otherwise nothing is emitted, so no activity leaks;
+- the stored row still has the committed `row_version` and no event exists for that viewer, resource and
+  row version (so superseded images and duplicates are never announced).
+
+Scope, channel and activity come from the live resource, never from client-written columns. Delivery is
+viewer-only (`payload.viewer_actor_id`). The App Data runtime role cannot write platform tables, so the
+event is written post-commit on the platform connection: at most once. If the process stops between the
+commit and the event, the other device converges on its next list or foreground catch-up.
+
 ## Known limits
 
-- Writes that arrive through the v5 routes emit no typed outbox event, so a **typed** client on
-  another device converges on its next list rather than by SSE. Adapter-originated writes still
-  emit the existing `flightdeck_pg.resource_view_state.updated` event.
+- Native-write events are post-commit and at most once (above); adapter-originated writes emit inside
+  their own transaction as before. Deleting a view-state row through v5 emits nothing: the typed
+  contract has no view-state delete event.
 - The convergence bound above is a lag, not a guarantee of immediacy, for native-originated marks.
 - Baselining a new viewer writes one App Data row per visible resource in the request transaction
   (500 rows per statement). First request for a viewer of a very large workspace is slower than the

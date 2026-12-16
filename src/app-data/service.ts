@@ -448,11 +448,30 @@ async function apply(sql:Db,ctx:Context,w:any,actor:any,r:any,op:Op) {
   :sql`SELECT nstack_app.write_row(${ctx.workspace},${ctx.app},${name},${key},${sql.json(d)},${String(input.expected_row_version)}::bigint,${actor.id},${scope.container_id},${kind==='delete'}) AS row`);
  return {row:written.row};
 }
+/** A row a request committed: the engine's serialized image, never a replay or a conflict. */
+export type CommittedRow={table:string;key:string;row:Record<string,any>};
+export type CommitObserver=(ctx:Context,actor:{id:string;kind?:string},rows:CommittedRow[])=>Promise<void>;
+const commitObservers=new Set<CommitObserver>();
+/**
+ * Registers a platform observer of committed App Data writes. It runs after the write transaction committed, once per
+ * request, and only for rows that request wrote (receipt replays and conflicts never notify). The engine stays
+ * app-agnostic: observers decide what, if anything, a row means. A failing observer is logged and never changes the
+ * committed result.
+ */
+export function onCommittedRows(fn:CommitObserver){commitObservers.add(fn);return ()=>{commitObservers.delete(fn);};}
+async function notifyCommitted(ctx:Context,actor:any,rows:CommittedRow[]) {
+ if(!rows.length||!actor) return;
+ for(const fn of commitObservers) {
+  try{await fn(ctx,{id:actor.id,kind:actor.kind},rows);}
+  catch(e:any){console.error('[app-data] commit observer',e?.code??e?.name);}
+ }
+}
 export async function mutate(ctx:Context,name:string,key:string,input:any,kind:'insert'|'update'|'delete') {
  fields(input,['client_mutation_id','expected_row_version','data','container_id','edit_session']);
  if(!mutationId(input.client_mutation_id)||!expectedVersion(input.expected_row_version)) fail('bad_mutation');
  if(!keyPattern.test(key)) fail('bad_key');
- return transaction(ctx,false,async(sql,w,actor)=>{
+ let committed:CommittedRow[]=[],writer:any;
+ const response=await transaction(ctx,false,async(sql,w,actor)=>{
   const r=await active(sql,ctx),t=table(r.manifest,name);validateReaderInput(r,name,input);await verifyBinding(sql,ctx,r,name);
   const h=digest([ctx.workspace,ctx.app,kind,name,key,input]);
   const [receipt]=await sql`SELECT * FROM nstack_app.receipts WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND actor_id=${actor.id} AND client_mutation_id=${input.client_mutation_id}`;
@@ -466,8 +485,11 @@ export async function mutate(ctx:Context,name:string,key:string,input:any,kind:'
   if(done.conflict) return projectMutation(r,name,{conflict:true,row_version:done.row_version,row:done.row});
   const result={status:'committed',client_mutation_id:input.client_mutation_id,row:done.row,replayed:false};
   await sql`SELECT nstack_app.save_receipt(${ctx.workspace},${ctx.app},${actor.id},${input.client_mutation_id},${h},${sql.json(result)})`;
+  committed=[{table:name,key,row:done.row}];writer=actor;
   return projectMutation(r,name,result);
  });
+ await notifyCommitted(ctx,writer,committed);
+ return response;
 }
 const maxBatch=100;
 /** Atomic multi-row write: every operation commits with one receipt, or none does. */
@@ -481,8 +503,9 @@ export async function batch(ctx:Context,input:any) {
  });
  // A repeated row would make a reported conflict version transient; one operation per row keeps every reported version canonical.
  if(new Set(ops.map(o=>o.table+'\0'+o.key)).size!==ops.length) fail('duplicate_batch_key');
+ let committed:CommittedRow[]=[],writer:any;
  try {
-  return await transaction(ctx,false,async(sql,w,actor)=>{
+  const response=await transaction(ctx,false,async(sql,w,actor)=>{
    const r=await active(sql,ctx);
    for(const op of ops)validateReaderInput(r,op.table,op.input);
    const h=digest([ctx.workspace,ctx.app,'batch',input]);
@@ -505,8 +528,11 @@ export async function batch(ctx:Context,input:any) {
    }
    const result={status:'committed',client_mutation_id:input.client_mutation_id,results,replayed:false};
    await sql`SELECT nstack_app.save_receipt(${ctx.workspace},${ctx.app},${actor.id},${input.client_mutation_id},${h},${sql.json(result as any)})`;
+   committed=results;writer=actor;
    return {...result,results:result.results.map(res=>projectMutation(r,res.table,res))};
   });
+  await notifyCommitted(ctx,writer,committed);
+  return response;
  } catch(e) {if(e instanceof BatchConflict) return e.payload;throw e;}
 }
 type Visibility=(ref:(column:string)=>string,bind:(value:any)=>string)=>string;

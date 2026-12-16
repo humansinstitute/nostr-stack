@@ -187,6 +187,19 @@ async function readRow(sql: Sql, authority: GenericFamilyAuthority, actorId: str
   }
 }
 
+/** The viewer's live row for one resource in the authority's partition, shaped like the typed state, or null. */
+export async function readGenericViewState(sql: Sql, authority: GenericFamilyAuthority, actorId: string, resourceType: ViewStateResource['resource_type'], resourceId: string): Promise<ViewStateRecord | null> {
+  const row = await readRow(sql, authority, actorId, resourceType, resourceId);
+  return row ? toRecord(authority.workspaceId, row) : null;
+}
+
+/** The logical tables that hold this family under `authority` (the file partition only once it is approved). */
+export function genericViewStateTables(authority: GenericFamilyAuthority): Map<string, ReadonlyArray<ViewStateResource['resource_type']>> {
+  const tables = new Map<string, ReadonlyArray<ViewStateResource['resource_type']>>([[authority.logicalTable, ['thread', 'task', 'document']]]);
+  if (authority.fileAuthority) tables.set(authority.fileAuthority.logicalTable, ['file']);
+  return tables;
+}
+
 /** The viewer's stored watermark, or null when they have no row (the same "unknown" the typed read returned). */
 export async function readGenericViewedVersion(sql: Sql, authority: GenericFamilyAuthority, actorId: string, resourceType: string, resourceId: string): Promise<number | null> {
   const row = await readRow(sql, authority, actorId, resourceType, resourceId);
