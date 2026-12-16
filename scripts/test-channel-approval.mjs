@@ -240,7 +240,7 @@ async function exercise(sql) {
     }};
   };
   const apps = [];
-  for (const [slug,field] of [['publishing','article'],['expenses','invoice']]) {
+  for (const [slug,field] of [['publishing','article'],['expenses','invoice'],['reports','report']]) {
     const namespace = nip19.npubEncode(randomBytes(32).toString('hex'));
     await sql`INSERT INTO workspace_apps(workspace_owner_npub,app_npub,app_name,created_by_npub)
       VALUES(${key('owner')},${namespace},${slug},${key('owner')})`;
@@ -360,6 +360,7 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
   const hash = bytes => createHash('sha256').update(bytes).digest('hex');
   const v2 = field==='invoice';
   const suite = 'p256-sha256-v2';
+  const deviceSuite = v2?suite:field==='report'?'nostr-v1':undefined;
   const order = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n;
   const scalar = n=>n.toString(16).padStart(64,'0');
   const generate = ()=>v2?generateKeyPairSync('ec',{namedCurve:'prime256v1'}):generateSecretKey();
@@ -404,7 +405,7 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
     return {...result,status:response.status};
   }
   const enrollment = key => ({channel_id,action:'enroll',executor_id:actors.reader.id,
-    ...(v2?{device_suite:suite}:{}),public_key:publicHex(key),verified_fingerprint:hash(Buffer.from(publicHex(key),'hex'))});
+    ...(deviceSuite?{device_suite:deviceSuite}:{}),public_key:publicHex(key),verified_fingerprint:hash(Buffer.from(publicHex(key),'hex'))});
   const enroll = signed('owner',enrollment(device),device);
   await post('owner',enroll,401,as('owner'),true);
   await post('reader',signed('reader',enrollment(device),device),404);
@@ -420,12 +421,16 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
         verified_fingerprint:hash(Buffer.from(public_key,'hex'))}},404);
     }
   } else await post('owner',{...enroll,proof:{...enroll.proof,device_suite:suite}},404);
+  if(!v2) {
+    const {device_suite,...base}=enroll.intent;
+    await post('owner',{...enroll,intent:device_suite?base:{...base,device_suite:'nostr-v1'}},404);
+  }
   const {id:binding_id} = await post('owner',enroll);
   await post('owner',enroll,422);
   const lookup = {intent:{channel_id,action:'binding',binding_id}};
   const binding=await post('approver',lookup);
   assert.equal(binding.public_key,publicHex(device));
-  assert.equal(binding.device_suite,v2?suite:undefined);
+  assert.equal(binding.device_suite,deviceSuite);
   await post('approver',{intent:{...lookup.intent,channel_id:other.id}},404);
   async function assign(binding_id,previous_id,subject=subject_id,extra={}) {
     const payload = {[field]:'Reviewed',assigned_device_id:binding_id,subject_id:subject,...extra};
@@ -441,7 +446,13 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
   }
   const claim = await assign(binding_id,null);
   const worker = (intent,key=device,age=0) => signed('reader',intent,key,age);
-  if(v2) {
+  if(!deviceSuite) {
+    const legacy = await assign(binding_id,null,id(),{triggers:[{kind:'api',trigger_key:'api',
+      config_json:JSON.stringify({actor_id:actors.writer.id})}]});
+    await post('writer',{action:'admit',channel_id,subject_id:legacy.subject_id,version_id:legacy.version_id,
+      trigger_key:'api',source_id:id(),inputs:{}},404);
+    await post('reader',worker(legacy),404);
+  } else {
     const parent=id(), child=id(), listener=id();
     const trigger=(kind,config)=>({kind,trigger_key:kind,config_json:JSON.stringify(config)});
     const b=await assign(binding_id,null,child,{triggers:[trigger('routine',{subject_id:parent})]});
@@ -510,7 +521,22 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
     const cyclic=await assign(binding_id,cancelledHead.id,parent,
       {triggers:[trigger('nstack_event',{subject_id:child,version_id:b.version_id})]});
     await post('reader',{...notification,subject_id:parent,version_id:cyclic.version_id,source_id:event.id},404);
-    console.log('Admission, deduplication, parent renewal, child output and scoped event checks passed');
+    if(deviceSuite==='nostr-v1') {
+      const scheduled=await assign(binding_id,null,id(),{triggers:[trigger('schedule',{})]});
+      const tick={...input,subject_id:scheduled.subject_id,version_id:scheduled.version_id,
+        trigger_key:'schedule',source_id:id(),inputs:{}};
+      await post('writer',tick,404);
+      const {occurrence_id}=await post('reader',tick);
+      assert.equal((await post('reader',tick)).occurrence_id,occurrence_id);
+      const intent={...scheduled,occurrence_id};
+      await post('reader',worker(intent,wrong),404);
+      const attempts=await Promise.all([intent,intent].map(d=>post('reader',worker(d),0)));
+      assert.deepEqual(attempts.map(x=>x.status).sort(),[200,409]);
+      const previous_id=attempts.find(x=>x.status===200).id;
+      await post('reader',{...worker({...intent,previous_id,action:'complete',result_sha256:digest(result)}),result});
+      assert.deepEqual((await post('reader',history)).items[0].result,result);
+    }
+    console.log(deviceSuite,'admission, deduplication, parent renewal, child output and scoped event checks passed');
   }
   const request = worker(claim);
   await post('reader',{intent:claim},404);

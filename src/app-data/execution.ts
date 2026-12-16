@@ -7,10 +7,14 @@ import { digest, fail, fields } from './manifest';
 import type { Db } from './connections';
 
 const suite = 'p256-sha256-v2';
+export type ExecutionDeviceSuite = typeof suite | 'nostr-v1';
+export function supportsAdmission(value:unknown):value is ExecutionDeviceSuite {
+  return value===suite || value==='nostr-v1';
+}
 export type P256Proof = {device_suite:typeof suite; created_at:number; nonce:string; sig:string};
 export type ExecutionProof = Event | P256Proof;
 type Enrollment = {action:'enroll'; executor_id:string; public_key:string; verified_fingerprint:string}
-  & ({device_suite?:never} | {device_suite:typeof suite});
+  & {device_suite?:ExecutionDeviceSuite};
 
 type Pin = {
   subject_id:string; subject_field:string; binding_id:string; family:string; decision_id:string;
@@ -45,7 +49,7 @@ function validate(body:ExecutionRequest) {
     case 'enroll':
       keys.push('public_key','verified_fingerprint','executor_id');
       if('device_suite' in d) {
-        if(d.device_suite!==suite) return fail('invalid_execution');
+        if(!supportsAdmission(d.device_suite)) return fail('invalid_execution');
         keys.push('device_suite');
       }
       break;
@@ -66,7 +70,7 @@ function validate(body:ExecutionRequest) {
   for(const key of keys) {
     const v = (d as any)[key];
     if(key==='device_suite') continue;
-    if(key==='public_key' && 'device_suite' in d) {
+    if(key==='public_key' && 'device_suite' in d && d.device_suite===suite) {
       if(typeof v!=='string'||!/^04[0-9a-f]{128}$/.test(v)) fail('invalid_execution');
       continue;
     }
@@ -94,7 +98,7 @@ export function authenticate(ctx:Context,tower:string,body:ExecutionRequest,bind
   const proof = body.proof;
   if(!proof || typeof proof!=='object' || !Number.isSafeInteger(proof.created_at)) return deny();
   try {
-    if('device_suite' in binding) {
+    if('device_suite' in binding && binding.device_suite!=='nostr-v1') {
       if(binding.device_suite!==suite || !('device_suite' in proof) || proof.device_suite!==suite ||
          Object.keys(proof).length!==4 || typeof proof.nonce!=='string' || !hex.test(proof.nonce) ||
          typeof proof.sig!=='string' || !/^[0-9a-f]{128}$/.test(proof.sig) || !/^04[0-9a-f]{128}$/.test(key))
@@ -204,7 +208,7 @@ export async function transition(sql:Db,ctx:Context,w:any,actor:any,body:Executi
       if(d.action!=='revoke') {
         const payload=await checkDecision(sql,ctx,w,d);
         if('triggers' in payload && d.action!=='assign') {
-          if(binding.intent.device_suite!==suite) return deny();
+          if(!supportsAdmission(binding.intent.device_suite)) return deny();
           await checkAdmission(sql,ctx,w,d);
         }
         if(d.action==='assign') {

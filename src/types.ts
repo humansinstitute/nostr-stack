@@ -4187,6 +4187,6 @@ export interface PrivateRecordItem {
   ciphertext: string;
   updated_at: Date;
 }
-export type { ExecutionIntent, ExecutionRequest, ExecutionProof, P256Proof } from './app-data/execution';
+export type { ExecutionDeviceSuite, ExecutionIntent, ExecutionRequest, ExecutionProof, P256Proof } from './app-data/execution';
 export type { ExecutionStorageRequest } from './app-data/execution-storage';
 export type { ExecutionAdmissionRequest } from './app-data/execution-admission';

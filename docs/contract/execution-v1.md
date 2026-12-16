@@ -30,7 +30,7 @@ membership and channel.read. Every intent includes action and channel_id.
 IDs are canonical lowercase UUIDs, digests lowercase SHA-256 hex. No extra
 intent fields. See ExecutionIntent and scripts/test-channel-approval.mjs.
 
-1. Generate a separate P-256 or legacy secp256k1 key on the installation using device-only
+1. Generate a separate P-256 or secp256k1 key on the installation using device-only
    protected storage and a non-exporting signer. Never sync, reuse an actor key
    or trust advertised metadata. The custodian verifies the SHA-256 fingerprint
    of the raw public key, suite, executor and scope independently. The
@@ -105,10 +105,23 @@ Hardware-required deployments must restrict assignments through trusted
 policy and independent key-bound attestation. Suite choice alone cannot
 establish hardware provenance.
 
-### Legacy v1
+### Nostr v1 and legacy bindings
 
-Omit device_suite entirely and use a 32-byte x-only secp256k1 public key.
-Explicit null and unknown suites fail. Legacy operations require a Nostr event signed by
+For trigger execution, include `device_suite: "nostr-v1"` in the enrollment
+intent. Encode the x-only secp256k1 public key as 64 lowercase hex characters.
+Hash the raw 32 bytes for verified_fingerprint. The custodian signs the outer
+enrollment request. For unattended execution a scoped executor signs NIP-98
+and the installation key signs the proof. Keep owner credentials off the runner.
+
+Omitting device_suite retains legacy behavior without trigger eligibility.
+Explicit null and unknown suites fail. The signed enrollment covers the suite.
+Never retry without it. Deploy server support first and verify the returned
+binding before assignment. To migrate, stop the producer, reconcile effects,
+revoke its binding and enroll a fresh installation key. Approve a new edition
+with the new binding and reassign using the current head. Keep previous
+editions and run history. Stop new producers before rolling back the server.
+
+Both Nostr variants require a Nostr event signed by
 the installation, kind 27236, empty tags, created_at within 60 seconds of
 database time. Its content is the App Data canonical digest of this array
 
@@ -299,7 +312,8 @@ execution.sql. No new manifest version or proof suite is required.
 Use NIP-98 POST on the same app URL with suffix `/execution/admission`.
 The existing namespace, channel and actor checks apply. The approved edition
 must contain a top-level `triggers` array for admission. Presence of that
-field also requires an admitted occurrence and P-256 for every claim,
+field also requires an admitted occurrence and an explicit `p256-sha256-v2`
+or `nostr-v1` binding for every claim,
 renewal and completion. Editions without that field retain the original
 ledger contract. Stop producers before downgrading to a server without these
 checks. Never run mixed writers.

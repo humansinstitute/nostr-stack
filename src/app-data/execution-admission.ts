@@ -1,7 +1,7 @@
 import { nativeCanonicalJson } from '../services/app-db-native';
 import { digest, fail, fields } from './manifest';
 import { permission, transaction, type Context } from './service';
-import { checkDecision, requireLiveFence } from './execution';
+import { checkDecision, requireLiveFence, supportsAdmission } from './execution';
 import type { Db } from './connections';
 
 type Scope = {channel_id:string; subject_id:string};
@@ -33,7 +33,7 @@ async function current(sql:Db,ctx:Context,w:any,d:Scope) {
     WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND channel_id=${d.channel_id}
     AND id=${head.intent.binding_id} AND action='enroll'
     AND NOT EXISTS (SELECT FROM nstack_app.execution_events WHERE action='revoke' AND binding_id=${head.intent.binding_id})`;
-  if(!binding || binding.intent.device_suite!=='p256-sha256-v2') return deny();
+  if(!binding || !supportsAdmission(binding.intent.device_suite)) return deny();
   const payload=await checkDecision(sql,ctx,w,head.intent);
   return {head,payload,executor:binding.intent.executor_id};
 }
