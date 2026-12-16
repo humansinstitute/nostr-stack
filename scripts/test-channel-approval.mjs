@@ -432,7 +432,7 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
   assert.equal(binding.public_key,publicHex(device));
   assert.equal(binding.device_suite,deviceSuite);
   await post('approver',{intent:{...lookup.intent,channel_id:other.id}},404);
-  async function assign(binding_id,previous_id,subject=subject_id,extra={}) {
+  async function assignmentIntent(binding_id,previous_id,subject=subject_id,extra={}) {
     const payload = {[field]:'Reviewed',assigned_device_id:binding_id,subject_id:subject,...extra};
     const version_id = id(), decision_id = id();
     const data = {version_id,grant_id:grant,payload_sha256:digest(payload)};
@@ -441,8 +441,12 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
     const pin = {channel_id,subject_id:subject,binding_id,family:'decisions',subject_field:'subject_id',decision_id,...data};
     const intent = {...pin,action:'assign',previous_id};
     await post('writer',{intent},404);
+    return intent;
+  }
+  async function assign(...args) {
+    const intent = await assignmentIntent(...args);
     const assigned = await post('owner',{intent});
-    return {...pin,action:'claim',previous_id:assigned.id,occurrence_id:id()};
+    return {...intent,action:'claim',previous_id:assigned.id,occurrence_id:id()};
   }
   const claim = await assign(binding_id,null);
   const worker = (intent,key=device,age=0) => signed('reader',intent,key,age);
@@ -585,9 +589,14 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
     assert.equal(row.proof_id,'p256-v2.'+hash(bytes));
     await post('reader',{intent:claim,proof:{...request.proof,sig:signMessage(bytes)}},409);
   }
+  // A fast client may already think the deadline passed. Use the exact current head.
+  const replacement = await assignmentIntent(binding_id,winner.id);
+  await post('owner',{intent:replacement},409);
   const renew = {...claim,action:'renew',previous_id:winner.id};
   await post('reader',worker(renew,wrong),404);
   const renewed = await post('reader',worker(renew));
+  await post('owner',{intent:replacement},409);
+  await post('owner',{intent:{...replacement,previous_id:renewed.id}},409);
   await post('reader',worker(renew),409);
   const complete = {...renew,action:'complete',result_sha256:hash('result'),previous_id:renewed.id};
   await post('reader',worker(complete,wrong),404);
@@ -636,7 +645,14 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
   await post('approver',{intent:{...lookup.intent,binding_id:second}},404);
   const previous_id = concurrent.id??active.id;
   await post('reader',worker({...moved,previous_id,action:'complete',result_sha256:hash('result')},wrong),404);
-  const beforeCancel = await assign(binding_id,previous_id);
+  const afterRevoke = await assign(binding_id,previous_id);
+  const fresh = await post('reader',worker(afterRevoke));
+  const extended = await post('reader',worker({...afterRevoke,action:'renew',previous_id:fresh.id}));
+  const retry = await assignmentIntent(binding_id,extended.id);
+  await post('owner',{intent:retry},409);
+  await sql`UPDATE nstack_app.execution_events SET expires_at=clock_timestamp() WHERE id=${extended.id}`;
+  const reassigned = await post('owner',{intent:retry});
+  const beforeCancel = await assign(binding_id,reassigned.id);
   const running = await post('reader',worker(beforeCancel));
   const cancelled = await post('owner',{intent:{action:'cancel',channel_id,subject_id,previous_id:running.id}});
   await post('reader',worker({...beforeCancel,action:'renew',previous_id:running.id}),409);

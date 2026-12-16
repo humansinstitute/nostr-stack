@@ -212,6 +212,15 @@ export async function transition(sql:Db,ctx:Context,w:any,actor:any,body:Executi
           await checkAdmission(sql,ctx,w,d);
         }
         if(d.action==='assign') {
+          // The transaction locks keep the head and binding stable through append.
+          // Revocation ends a lease immediately, even before its server deadline.
+          if(head && ['claim','renew'].includes(head.intent.action)) {
+            const [live] = await sql`SELECT 1 FROM nstack_app.execution_events lease
+              WHERE lease.id=${head.id} AND lease.expires_at>clock_timestamp()
+              AND NOT EXISTS (SELECT FROM nstack_app.execution_events revoked
+                WHERE revoked.action='revoke' AND revoked.binding_id=lease.binding_id)`;
+            if(live) return stale();
+          }
           // First assignment fixes the subject mapping for this decision family.
           // Later assignments cannot create a parallel stream via a different field.
           const [mapping] = await sql`SELECT intent->>'subject_field' AS field

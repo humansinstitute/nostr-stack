@@ -150,6 +150,8 @@ The outer actor signature covers the proof as well.
   The enrolled actor must sign. Each transition checks the current assignment,
   installation, edition, digest, decision, reviewer membership, channel read
   and grant. A lease lasts 120 seconds from claim or renewal by server time.
+  Assign returns 409 while that lease is live, even with the current previous_id.
+  Cancellation or binding revocation ends the lease immediately.
 - complete also includes result_sha256. The digest is the producer's commitment.
   Ordinary completion does not verify object bytes. Only the storage endpoint
   below accepts a completion containing object_id and size_bytes.
