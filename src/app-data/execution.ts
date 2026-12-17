@@ -1,3 +1,4 @@
+import { executionSubject } from '../apps/execution-profiles';
 import { workspaceBinding } from './device-authority';
 import { boundedObject, checkAdmission } from './execution-admission';
 import { nativeCanonicalJson } from '../services/app-db-native';
@@ -140,7 +141,7 @@ export async function receiptProof(sql:Db,ctx:Context,w:{tower_service_npub:stri
   return authenticate(ctx,w.tower_service_npub,body,binding.intent);
 }
 
-export async function checkDecision(sql:Db,ctx:Context,w:any,d:Pin & {channel_id:string}) {
+export async function checkDecision(sql:Db,ctx:Context,w:any,d:Pin & {channel_id:string},action='admit') {
   const r = await active(sql,ctx);
   const policy = r.manifest.tables[d.family]?.policy?.approval;
   if(policy?.kind!=='decision') return deny();
@@ -150,14 +151,26 @@ export async function checkDecision(sql:Db,ctx:Context,w:any,d:Pin & {channel_id
     if(!row || row.deleted_at || row.container_id!==d.channel_id) return deny();
     return row;
   }
+  const edition = await live(policy.versions,d.version_id);
+  if(digest(edition.payload)!==d.payload_sha256 || edition.payload.assigned_device_id!==d.binding_id ||
+     d.subject_field==='assigned_device_id' || edition.payload[d.subject_field]!==d.subject_id) return deny();
+
+  const subject=executionSubject(r.manifest.app_slug,r.manifest.version,digest(r.manifest),d.family);
+  if(subject) {
+    if(d.subject_field!==subject.field || edition.payload[subject.versionField]!==d.version_id ||
+       !subject.eligible(await live(subject.table,d.subject_id),action)) return deny();
+    // A direct assignment uses a fresh execution generation, never a stored
+    // decision. A coincident legacy grant/version UUID must still honor revocation.
+    if(d.grant_id===d.version_id) {
+      await verifyBinding(sql,ctx,r,d.family);
+      if(!await readPhysical(sql,r,d.family,d.decision_id)) return edition.payload;
+    }
+  }
   const decision = await live(d.family,d.decision_id);
   const grant = await live(policy.grants,d.grant_id);
-  const edition = await live(policy.versions,d.version_id);
   if(decision.grant_id!==grant.id || decision.version_id!==edition.id ||
      grant.grantee_id!==decision.created_by_actor_id || edition.created_by_actor_id===grant.grantee_id ||
-     decision.payload_sha256!==d.payload_sha256 || digest(edition.payload)!==d.payload_sha256 ||
-     edition.payload.assigned_device_id!==d.binding_id || d.subject_field==='assigned_device_id' || edition.payload[d.subject_field]!==d.subject_id)
-    return deny();
+     decision.payload_sha256!==d.payload_sha256) return deny();
   const [reviewer] = await sql`SELECT a.npub FROM flightdeck_pg_actors a
     JOIN flightdeck_pg_workspace_memberships m ON m.actor_id=a.id
     WHERE m.workspace_id=${ctx.workspace} AND a.id=${grant.grantee_id}`;
@@ -212,7 +225,7 @@ export async function transition(sql:Db,ctx:Context,w:any,actor:any,body:Executi
       if(!legacy && d.action==='assign' && actor.kind!=='human') return deny();
       if(d.action==='binding') return {binding_id:d.binding_id,...binding.intent};
       if(d.action!=='revoke') {
-        const payload=await checkDecision(sql,ctx,w,d);
+        const payload=await checkDecision(sql,ctx,w,d,d.action);
         if('triggers' in payload && d.action!=='assign') {
           if(!supportsAdmission(binding.intent.device_suite)) return deny();
           await checkAdmission(sql,ctx,w,d);

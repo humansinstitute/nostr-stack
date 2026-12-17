@@ -15,6 +15,35 @@ storage reference cannot advance it. Treat app job/run rows as projections.
 The DB owner, server code and internal SQL function credentials remain trusted.
 Never distribute those credentials to clients.
 
+## Ambulando v6 Routine assignments
+
+The pinned Ambulando v6 release supports direct assignment for
+`family=routine_decisions` and `subject_field=routine_id`. The review rules
+below still apply to other families and to pins backed by a stored decision.
+
+1. Save the immutable edition under normal channel write permissions. Human
+   and agent authors use the same path. Saving or editing never assigns,
+   activates or migrates a schedule.
+2. For explicit assignment use the existing management permission, enrolled
+   binding, subject, matching edition row and payload version UUID, digest and head
+   fence. Set `grant_id=version_id` and generate a fresh UUID for `decision_id`
+   on every assignment. This UUID identifies the assignment and isolates its
+   pending admissions. Do not create grant or decision rows. Keep all pins
+   unchanged for claim, renewal and completion.
+3. Only an active Routine can admit, claim or renew work. A paused Routine may
+   retain its assignment. Resume only on explicit request. Cancel the head
+   when retiring an assignment. Delete by archiving the Routine and cancelling
+   the head. The v6 manifest does not grant row deletion. A still-valid lease
+   can record completion after pause or archive until cancellation. Set state
+   explicitly to paused when creating a dormant schedule because v6 defaults
+   to active. A replacement requires a new assignment ID
+   and the current predecessor. Existing pending editions can be explicitly
+   assigned without rewriting them.
+
+The ledger retains earlier assignments and results. Old reviewed pins continue
+to honor decision and grant revocation. No installation migration or preference
+is needed. Deploy server support before using direct pins on clients.
+
 ## Installation and trust
 
 The explicit App Data installer adds execution.sql. Apply separately under

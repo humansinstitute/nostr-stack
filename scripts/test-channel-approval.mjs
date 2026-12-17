@@ -1,4 +1,5 @@
 // Run with Bun and PostgreSQL 16 binaries on PATH. Never accepts a DB URL.
+// Pass the native TypedInbox directory as argument 1 to include the pinned v6 Routine tests.
 // Exercise service checks and signed execution requests with disposable identities.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -219,6 +220,12 @@ async function exercise(sql) {
   await corrupt(pin(storage).version);
   console.log('Read 1 / read 2 replay, stale CAS and digest checks passed on storage',pin(storage).version);
 
+  if(typed) {
+    const manifest=await Bun.file(resolve(typed,'Resources/ambulando-routines-v6.json')).json();
+    await publish({manifest,checksum:'687eda7ca74f4dc323fb5510400b199b7c4d39afc58ce043bd33050fa91e724c'});
+    await checkExecution({sql,as:role=>ctx(role,6),actors,secrets,channel,other,field:'routine'});
+  }
+
   // Two independent apps reuse the policy with different immutable payload schemas.
   const build = (slug,field) => {
     const read = slug+'.view', write = slug+'.author';
@@ -361,7 +368,7 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
   const hash = bytes => createHash('sha256').update(bytes).digest('hex');
   const v2 = field==='invoice';
   const suite = 'p256-sha256-v2';
-  const deviceSuite = v2?suite:field==='report'?'nostr-v1':undefined;
+  const deviceSuite = v2?suite:['report','routine'].includes(field)?'nostr-v1':undefined;
   const order = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n;
   const scalar = n=>n.toString(16).padStart(64,'0');
   const generate = ()=>v2?generateKeyPairSync('ec',{namedCurve:'prime256v1'}):generateSecretKey();
@@ -433,6 +440,75 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
   assert.equal(binding.public_key,publicHex(device));
   assert.equal(binding.device_suite,deviceSuite);
   await post('approver',{intent:{...lookup.intent,channel_id:other.id}},404);
+  if(field==='routine') {
+    const routine={channel_id,subject_id};
+    const mutate=(table,key,data,version='0')=>service.mutate(as('writer'),table,key,{
+      client_mutation_id:id(),expected_row_version:version,...(version==='0'?{container_id:channel_id}:{}),data
+    },version==='0'?'insert':'update');
+    const state=(state,version)=>mutate('routines',subject_id,{state},String(version));
+    const name='Security Review';
+    await mutate('routines',subject_id,{name,state:'paused'});
+    const edition=async version_no=>{
+      const version_id=id();
+      const payload={version_id,version_no,routine_id:subject_id,assigned_device_id:binding_id,name,
+        summary:'',permissions:[],inputs_json:'{}',outputs_json:'{}',steps:[],max_concurrent_runs:1,
+        missed_schedule:'skip',triggers:[{kind:'schedule',trigger_key:'tick',config_json:'{}'}]};
+      await mutate('routine_editions',version_id,{payload});
+      return {...routine,binding_id,version_id,grant_id:version_id,decision_id:id(),
+        family:'routine_decisions',subject_field:'routine_id',payload_sha256:digest(payload)};
+    };
+    const pending=await edition(1);
+    const tick=pin=>({...routine,action:'admit',version_id:pin.version_id,source_id:id(),trigger_key:'tick',inputs:{}});
+    await post('reader',tick(pending),404);
+    const assign={...pending,action:'assign',previous_id:null};
+    await post('writer',{intent:assign},404);
+    for(const patch of [{payload_sha256:'0'.repeat(64)},{grant_id:id()},{subject_id:id()},{channel_id:other.id}])
+      await post('owner',{intent:{...assign,...patch}},404);
+    const first=await post('owner',{intent:assign});
+    await post('reader',tick(pending),404);
+    await state('active',1);
+    const claim=async(pin,previous_id)=>signed('reader',{...pin,action:'claim',previous_id,
+      occurrence_id:(await post('reader',tick(pin))).occurrence_id},device);
+    const queued=await claim(pending,first.id);
+    await state('paused',2);
+    await post('reader',queued,404);
+    await post('reader',tick(pending),404);
+    await state('active',3);
+    const lease=await post('reader',queued);
+    await state('paused',4);
+    const running={...queued.intent,previous_id:lease.id};
+    await post('reader',signed('reader',{...running,action:'renew'},device),404);
+    const result={finished:true};
+    const done=await post('reader',{...signed('reader',{...running,action:'complete',result_sha256:digest(result)},device),result});
+    await sql`UPDATE flightdeck_pg_actors SET kind='agent' WHERE id=${actors.writer.id}`;
+    const edit=await edition(2);
+    await sql`UPDATE flightdeck_pg_actors SET kind='human' WHERE id=${actors.writer.id}`;
+    const next=await post('owner',{intent:{...edit,action:'assign',previous_id:done.id}});
+    await post('reader',tick(edit),404);
+    await state('active',5);
+    await post('reader',tick(pending),404);
+    const edited=await claim(edit,next.id);
+    const started=await post('reader',edited);
+    const finished=await post('reader',{...signed('reader',{...edited.intent,previous_id:started.id,
+      action:'complete',result_sha256:digest(result)},device),result});
+    const beforeCancel=await claim(edit,finished.id);
+    const cancelled=await post('owner',{intent:{...routine,action:'cancel',previous_id:finished.id}});
+    await post('reader',tick(edit),404);
+    const resumed={...edit,decision_id:id()};
+    const restored=await post('owner',{intent:{...resumed,action:'assign',previous_id:cancelled.id}});
+    assert.deepEqual((await post('reader',{...routine,action:'pending'})).pending,[]);
+    await post('reader',signed('reader',{...resumed,action:'claim',previous_id:restored.id,
+      occurrence_id:beforeCancel.intent.occurrence_id},device),404);
+    const waiting=await claim(resumed,restored.id);
+    await state('archived',6);
+    await post('reader',tick(edit),404);
+    await post('reader',waiting,404);
+    await post('owner',{intent:{...routine,action:'cancel',previous_id:restored.id}});
+    await post('reader',tick(edit),404);
+    assert.deepEqual((await post('reader',{channel_id,action:'history'})).items.find(x=>x.completion===done.id).result,result);
+    console.log('Routine direct assignment, paused and archived fences, agent edit and history passed');
+    return;
+  }
   async function assignmentIntent(binding_id,previous_id,subject=subject_id,extra={}) {
     const payload = {[field]:'Reviewed',assigned_device_id:binding_id,subject_id:subject,...extra};
     const version_id = id(), decision_id = id();
