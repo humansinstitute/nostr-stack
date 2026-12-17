@@ -103,7 +103,7 @@ async function fixture() {
     await assert.rejects(sql`SELECT prepared_id FROM nstack_resource_uploads`,/does not exist/);
     await sql.unsafe(migration);
     await sql.unsafe(migration);
-    execFileSync('bun', ['--no-env-file', 'scripts/app-data-install.ts'], {
+    for(let install=0;install<2;install++) execFileSync('bun', ['--no-env-file', 'scripts/app-data-install.ts'], {
       cwd: root, env: { ...process.env, NSTACK_APP_DATA_INSTALL_URL: url },
     });
     await sql.unsafe(`ALTER ROLE nstack_app_owner LOGIN PASSWORD '${password}'; ALTER ROLE nstack_app_runtime LOGIN PASSWORD '${password}'`);
@@ -513,6 +513,36 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
     const admitted=await readAdmission(deliver.occurrence_id);
     assert.equal(admitted.post_to_chat,true);
     assert.equal(admitted.scope_id,channel.scope_id);
+    const {ensureWorkspaceGeneral}=await tower('src/services/flightdeck-pg-general.ts');
+    const checkAccess=async()=>{
+      const general=await ensureWorkspaceGeneral(workspace,actors.owner.npub);
+      const {authorizeFlightDeckPgOperation}=await tower('src/services/flightdeck-pg-authorization.ts');
+      for(const channelId of [channel.id,general.channel.id]) {
+        for(const permission of ['channel.read','channel.write']) {
+          const decision=await authorizeFlightDeckPgOperation({workspaceId:workspace,
+            actorNpub:actors.tower.npub,appNpub:actors.routing.npub,permission,
+            resource:{type:'channel',channelId}},sql);
+          assert.equal(decision.allowed,false);
+        }
+      }
+      const [access]=await sql`SELECT
+        (SELECT count(*) FROM flightdeck_pg_workspace_memberships WHERE actor_id=${actors.tower.id}) AS members,
+        (SELECT count(*) FROM flightdeck_pg_group_memberships WHERE actor_id=${actors.tower.id}) AS groups,
+        (SELECT count(*) FROM flightdeck_pg_permission_grants WHERE principal_actor_id=${actors.tower.id}
+          OR principal_group_id IN (SELECT group_id FROM flightdeck_pg_group_memberships WHERE actor_id=${actors.tower.id})) AS grants`;
+      assert.deepEqual({...access},{members:'0',groups:'0',grants:'0'});
+    };
+    await checkAccess();
+    await sql`UPDATE flightdeck_pg_permission_grants SET revoked_at=now() WHERE id=${permission.id}`;
+    await post('reader',deliver,404);
+    await sql`UPDATE flightdeck_pg_permission_grants SET revoked_at=NULL WHERE id=${permission.id}`;
+    await sql`UPDATE flightdeck_pg_actors SET kind='human' WHERE id=${actors.tower.id}`;
+    await post('reader',deliver,503);
+    await sql`UPDATE flightdeck_pg_actors SET kind='service' WHERE id=${actors.tower.id}`;
+    await assert.rejects(sql.begin(async tx=>{
+      await tx`SET LOCAL ROLE nstack_app_runtime`;
+      await tx`DELETE FROM nstack_app.execution_deliveries`;
+    }),/permission denied/);
     const signer=process.env.SUPERBASED_SERVICE_NSEC;
     process.env.SUPERBASED_SERVICE_NSEC=nip19.nsecEncode(generateSecretKey());
     await post('reader',deliver,503);
@@ -523,7 +553,21 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
     const messages=await sql`SELECT * FROM flightdeck_pg_messages WHERE workspace_id=${workspace}`;
     assert.equal(messages.length,1);
     const [message]=messages;
+    await checkAccess();
+    const events=await sql`SELECT * FROM flightdeck_pg_outbox_events WHERE entity_id=${message.id}
+      AND event_type='flightdeck_pg.message.created'`;
+    assert.equal(events.length,1);
+    const {deriveAgentNotifications}=await tower('src/services/agent-notification-projector.ts');
+    assert.deepEqual(await deriveAgentNotifications(sql,events[0]),{skip:'routine_postback'});
+    assert.deepEqual(events[0].payload.mentions,[]);
+    assert.equal(events[0].payload.actor_npub,actors.tower.npub);
+    for(const marker of [null,actors.tower.id]) {
+      await assert.rejects(sql`INSERT INTO flightdeck_pg_messages
+        (workspace_id,scope_id,channel_id,body,created_by_actor_id,updated_by_actor_id,routine_author_id)
+        VALUES(${workspace},${channel.scope_id},${channel.id},'forged',${actors.tower.id},${actors.tower.id},${marker})`,/foreign key/);
+    }
     assert.equal(message.body,result.delivery.body);
+    console.log('Routine delivery passed with double install, zero service access, revoked ACL, spoof rejection, one refresh and no agent dispatch');
     assert.equal(message.created_by_actor_id,actors.tower.id);
     assert.deepEqual(message.metadata.mentions,[]);
     assert.equal(message.metadata.routine_run.run_id,deliver.occurrence_id);

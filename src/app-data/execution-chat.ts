@@ -1,3 +1,4 @@
+import { createFlightDeckPgChatOutboxEvent } from '../services/flightdeck-pg-api';
 import { createHash } from 'node:crypto';
 import { finalizeEvent, nip19 } from 'nostr-tools';
 import { isE1EncryptedWorkspace } from '../services/workspace-e1-presence';
@@ -63,20 +64,26 @@ export async function publishExecution(sql:Db,ctx:Context,service:string,row:any
     value:{version:1,signer_npub:service,nostr_event:event,body_sha256:hash},
     actorNpub:service,workspaceId:ctx.workspace,channelId:a.channel_id,body,mentions:[]});
   if(!signature) return fail('delivery_signer_unavailable',503);
-  let [author]=await sql`SELECT id,kind FROM flightdeck_pg_actors WHERE npub=${service}`;
+  let [author]=await sql`SELECT id,kind FROM flightdeck_pg_actors WHERE npub=${service} FOR SHARE`;
   if(!author) [author]=await sql`INSERT INTO flightdeck_pg_actors(npub,kind,display_name)
     VALUES(${service},'service','NStack') RETURNING id,kind`;
   if(author.kind!=='service') return fail('delivery_signer_unavailable',503);
-  const [member]=await sql`SELECT 1 FROM flightdeck_pg_workspace_memberships WHERE workspace_id=${ctx.workspace} AND actor_id=${author.id}`;
-  if(!member) await sql`INSERT INTO flightdeck_pg_workspace_memberships(workspace_id,actor_id,role)
-    VALUES(${ctx.workspace},${author.id},'guest')`;
   const metadata={mentions:[],agent_instruction_signature:signature,routine_run:{
     workspace_id:ctx.workspace,scope_id,channel_id:a.channel_id,routine_id:a.subject_id,
     version_id:a.version_id,run_id:a.occurrence_id}};
   const [message]=await sql`INSERT INTO flightdeck_pg_messages
-    (workspace_id,scope_id,channel_id,body,created_by_actor_id,updated_by_actor_id,client_request_id,metadata)
+    (workspace_id,scope_id,channel_id,body,created_by_actor_id,updated_by_actor_id,client_request_id,metadata,routine_author_id)
     VALUES(${ctx.workspace},${scope_id},${a.channel_id},${body},${author.id},${author.id},
-      ${'execution:'+a.occurrence_id},${sql.json(metadata as any)}) RETURNING id`;
-  await sql`INSERT INTO nstack_app.execution_deliveries(occurrence_id,message_id) VALUES(${a.occurrence_id},${message.id})`;
+      ${'execution:'+a.occurrence_id},${sql.json(metadata as any)},${author.id}) RETURNING id,row_version,created_at`;
+  await sql`INSERT INTO nstack_app.execution_deliveries(occurrence_id,message_id,service_actor_id)
+    VALUES(${a.occurrence_id},${message.id},${author.id})`;
+  await createFlightDeckPgChatOutboxEvent({
+    workspaceId:ctx.workspace,scopeId:scope_id,channelId:a.channel_id,actorId:author.id,
+    eventType:'flightdeck_pg.message.created',entityType:'message',entityId:message.id,
+    operation:'created',entityRowVersion:message.row_version,
+    payload:{event_type:'message.created',workspace_id:ctx.workspace,scope_id,channel_id:a.channel_id,
+      thread_id:null,entity_type:'message',entity_id:message.id,actor_id:author.id,
+      routine_postback:true,actor_npub:service,created_at:message.created_at,mentions:[]},
+  },sql);
   return {message_id:message.id};
 }

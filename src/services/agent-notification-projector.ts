@@ -64,6 +64,12 @@ export async function deriveAgentNotifications(tx: Sql, ob: OutboxRow, snapshot:
   const payload = ob.payload ?? {};
   const type = ob.event_type.replace(/^flightdeck_pg\./, '');
 
+  // Routine output refreshes chat but must never trigger a new agent turn,
+  // even in a DM where participants are addressed without mentions.
+  if (type === 'message.created' && payload.routine_postback === true) {
+    return { skip: 'routine_postback' };
+  }
+
   // Encrypted workspaces NEVER project into the legacy agent notification dispatcher:
   // executable agent delivery requires verified signed kind 9339 I envelopes (ENC-04).
   if (payload.e1_encrypted === true) {

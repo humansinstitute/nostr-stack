@@ -521,8 +521,15 @@ take the longest scalar prefix fitting with “… (See Run for the full result.
 Failed runs allow only “Routine failed. Open See Run for details.”
 
 The platform signs a root message as the tower service. First delivery
-creates its service actor and guest membership if absent, without adding
-grants. The signed tags and metadata.routine_run identify workspace_id,
+may create a service actor. A conflicting human or agent identity fails closed.
+Delivery never creates workspace membership, group membership or grants.
+Ordinary messages retain both membership foreign keys through the generated
+member_workspace_id. A service message instead requires matching creator,
+updater and routine_author_id plus a platform receipt for this message and
+actor, enforced at commit. Existing receipts cannot confer authorship.
+One flightdeck_pg.message.created outbox event commits in the same transaction.
+Its platform-set routine_postback flag suppresses agent addressing even in DMs.
+The signed tags and metadata.routine_run identify workspace_id,
 scope_id, channel_id, routine_id, version_id and run_id (occurrence_id).
 No structured mentions or instruction dispatch. A private receipt commits
 with the message and survives deletion. Links confer no read access.
@@ -540,5 +547,20 @@ Before enabling clients, apply the matching App Data installer, including
 schema.sql, edit-sessions.sql and execution.sql, under maintenance authority.
 The platform connection must support SET LOCAL ROLE nstack_app_runtime
 and RESET ROLE on the same database and own the delivery receipt table.
-An image restart alone does not install these changes. Keep additive
-columns and receipts on rollback. Do not run mixed writers.
+An image restart alone does not install these changes. Stop writers and
+verify a restorable backup first. Rehearse on a private clone and budget
+exclusive lock time, table rewrite space and WAL for the generated column
+on flightdeck_pg_messages. Check both ordinary membership constraints,
+routine_delivery_author_fk and the receipt owner after installation.
+Confirm nstack_app_runtime cannot read or write execution_deliveries and
+compare service membership and grants with the preflight snapshot. Investigate
+unexpected historical service access separately. Installation never removes
+existing rights. Verify normal message reads and the outbox consumer before
+enabling clients. Do not run mixed writers.
+
+On failure keep writers paused. A failed installer transaction rolls back
+as a unit. After commit, roll back to the verified pre-postback binary and
+retain the migrated constraints, receipts and columns. Disable postback clients.
+Never restore the old membership-only constraints over service messages or
+activate an intermediate build that creates guest memberships. Coordinate
+any database restoration with the operator to preserve subsequent writes.

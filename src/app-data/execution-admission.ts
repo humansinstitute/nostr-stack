@@ -205,13 +205,12 @@ export async function executionAdmission(ctx:Context,d:ExecutionAdmissionRequest
       const sql=tx as unknown as Db;
       await sql`SET LOCAL ROLE nstack_app_runtime`;
       await verifyRole(sql);
-      // Serialize first-use service membership before taking shared ACL locks.
+      // Serialize first-use service actor creation before taking shared ACL locks.
       // Two concurrent upgrades of those locks would otherwise deadlock.
-      const [member]=await sql`SELECT 1 FROM flightdeck_pg_workspaces w
+      const [serviceActor]=await sql`SELECT 1 FROM flightdeck_pg_workspaces w
         JOIN flightdeck_pg_actors a ON a.npub=w.tower_service_npub
-        JOIN flightdeck_pg_workspace_memberships m ON m.workspace_id=w.id AND m.actor_id=a.id
         WHERE w.id=${ctx.workspace}`;
-      if(!member) await sql`SELECT pg_advisory_xact_lock(hashtextextended('nstack.execution.service',5))`;
+      if(!serviceActor) await sql`SELECT pg_advisory_xact_lock(hashtextextended('nstack.execution.service',5))`;
       const {w,actor}=await lockAppContext(sql,ctx);
       if(!w.app_npub || !await permission(sql,ctx,w,'channel.read',d.channel_id)) return deny();
       const target=await current(sql,ctx,w,d);

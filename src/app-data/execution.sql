@@ -118,3 +118,34 @@ CREATE TABLE IF NOT EXISTS nstack_app.execution_deliveries (
  message_id uuid NOT NULL UNIQUE, delivered_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 REVOKE ALL ON nstack_app.execution_deliveries FROM PUBLIC,nstack_app_runtime;
+
+-- Only a platform receipt for this exact message and actor can stand in for
+-- membership. Historical receipts are never converted to authorizations.
+ALTER TABLE nstack_app.execution_deliveries ADD COLUMN IF NOT EXISTS service_actor_id uuid
+ REFERENCES public.flightdeck_pg_actors(id) ON DELETE RESTRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS execution_delivery_author
+ ON nstack_app.execution_deliveries(message_id,service_actor_id);
+DO $migration$
+BEGIN
+ IF to_regclass('public.flightdeck_pg_messages') IS NULL THEN RETURN; END IF;
+ IF NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid='public.flightdeck_pg_messages'::regclass
+                AND conname='routine_delivery_author_fk') THEN
+  ALTER TABLE public.flightdeck_pg_messages
+   ADD COLUMN routine_author_id uuid,
+   ADD COLUMN member_workspace_id uuid GENERATED ALWAYS AS
+     (CASE WHEN routine_author_id IS NULL THEN workspace_id END) STORED,
+   ADD CONSTRAINT routine_delivery_author_fk FOREIGN KEY (id,routine_author_id)
+     REFERENCES nstack_app.execution_deliveries(message_id,service_actor_id)
+     DEFERRABLE INITIALLY DEFERRED,
+   ADD CONSTRAINT routine_author_matches CHECK (routine_author_id IS NULL OR
+     (routine_author_id=created_by_actor_id AND routine_author_id=updated_by_actor_id)),
+   DROP CONSTRAINT flightdeck_pg_messages_created_by_membership_fkey,
+   DROP CONSTRAINT flightdeck_pg_messages_updated_by_membership_fkey,
+   ADD CONSTRAINT flightdeck_pg_messages_created_by_membership_fkey
+     FOREIGN KEY (member_workspace_id,created_by_actor_id)
+     REFERENCES public.flightdeck_pg_workspace_memberships(workspace_id,actor_id) ON DELETE RESTRICT,
+   ADD CONSTRAINT flightdeck_pg_messages_updated_by_membership_fkey
+     FOREIGN KEY (member_workspace_id,updated_by_actor_id)
+     REFERENCES public.flightdeck_pg_workspace_memberships(workspace_id,actor_id) ON DELETE RESTRICT;
+ END IF;
+END $migration$;

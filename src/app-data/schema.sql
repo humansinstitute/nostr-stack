@@ -149,9 +149,21 @@ LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,nstack_app AS $$ INSERT
 CREATE OR REPLACE FUNCTION nstack_app.save_cursor(w uuid,a text,actor uuid,s jsonb) RETURNS uuid
 LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,nstack_app AS $$ INSERT INTO nstack_app.cursors(workspace_id,app_npub,actor_id,state) VALUES(w,a,actor,s) RETURNING token $$;
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA nstack_app FROM PUBLIC;
-REVOKE ALL ON ALL TABLES IN SCHEMA nstack_app FROM PUBLIC;
+-- Platform-owned delivery receipts share this schema. Reinstall must neither
+-- grant access to them nor attempt DCL as the restricted App Data owner.
+DO $privileges$
+DECLARE obj regclass;
+BEGIN
+ FOR obj IN SELECT oid::regclass FROM pg_class
+   WHERE relnamespace='nstack_app'::regnamespace AND relowner=current_user::regrole
+     AND relkind IN ('r','p','v','m','f')
+ LOOP
+   EXECUTE format('REVOKE ALL ON %s FROM PUBLIC',obj);
+   EXECUTE format('GRANT SELECT ON %s TO nstack_app_runtime',obj);
+ END LOOP;
+END $privileges$;
 GRANT USAGE ON SCHEMA nstack_app TO nstack_app_runtime;
-GRANT SELECT ON ALL TABLES IN SCHEMA nstack_app TO nstack_app_runtime;
+
 GRANT EXECUTE ON FUNCTION nstack_app.write_row(uuid,text,text,text,jsonb,bigint,uuid,uuid,boolean),nstack_app.save_receipt(uuid,text,uuid,text,text,jsonb),nstack_app.save_cursor(uuid,text,uuid,jsonb) TO nstack_app_runtime;
 RESET ROLE;
 
