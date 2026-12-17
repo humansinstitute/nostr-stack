@@ -84,7 +84,7 @@ DECLARE b nstack_app.bindings; q text; r jsonb; names text; values_sql text; upd
    SELECT string_agg(format('%I',key),',' ORDER BY key),string_agg(format('(jsonb_populate_record(NULL::%s,$1)).%I',q,key),',' ORDER BY key) INTO names,values_sql FROM jsonb_object_keys(d) key;
    EXECUTE format('INSERT INTO %s (%s) SELECT %s RETURNING to_jsonb(%I.*)',q,names,values_sql,b.physical_table) USING d INTO r;
  ELSE
-   SELECT string_agg(format('%I=(jsonb_populate_record(NULL::%s,$1)).%I',key,q,key),',' ORDER BY key) INTO updates FROM jsonb_object_keys(d) key WHERE key NOT IN ('id','workspace_id','created_at','created_by_actor_id','container_id');
+   SELECT string_agg(format('%I=(jsonb_populate_record(NULL::%s,$1)).%I',key,q,key),',' ORDER BY key) INTO updates FROM jsonb_object_keys(d) key WHERE key NOT IN ('id','workspace_id','created_at','created_by_actor_id') AND (key<>'container_id' OR t='routines');
    EXECUTE format('UPDATE %s SET %s WHERE id::text=$2 AND workspace_id=$3 AND row_version=$4 AND deleted_at IS NULL AND (%L<>''actor'' OR created_by_actor_id=$5) RETURNING to_jsonb(%I.*)',q,updates,b.key_scope,b.physical_table) USING d,k,w,v,actor INTO r;
    IF r IS NULL THEN RAISE EXCEPTION 'app_data_cas_conflict'; END IF;
  END IF;

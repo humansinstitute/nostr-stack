@@ -1,15 +1,19 @@
+import { getDb } from '../db';
+import { executionSubject } from '../apps/execution-profiles';
+import { normalizeWorkspaceContext } from './workspace-context';
+import { publishExecution } from './execution-chat';
 import { workspaceBinding } from './device-authority';
 import { nativeCanonicalJson } from '../services/app-db-native';
 import { digest, fail, fields } from './manifest';
-import { permission, transaction, type Context } from './service';
+import { active, lockAppContext, permission, transaction, type Context } from './service';
 import { checkDecision, requireLiveFence, supportsAdmission } from './execution';
-import type { Db } from './connections';
+import { verifyRole, type Db } from './connections';
 
 type Scope = {channel_id:string; subject_id:string};
-type Request = Scope & {action:'admit'; version_id:string; trigger_key:string; source_id:string; inputs:Record<string,unknown>};
+type Request = Scope & {action:'admit'; post_to_chat?:boolean; version_id:string; trigger_key:string; source_id:string; inputs:Record<string,unknown>};
 type History = {action:'history'; channel_id:string; limit?:number; cursor?:string};
 export type ExecutionAdmissionRequest = History | Request | (Scope & (
-  {action:'pending'} | {action:'read'; occurrence_id:string}
+  {action:'pending'} | {action:'deliver'; occurrence_id:string} | {action:'read'; occurrence_id:string}
 ));
 const uuid = (v:unknown) => typeof v==='string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(v);
 const deny = ():never => fail('unavailable',404);
@@ -49,7 +53,7 @@ async function admissionFor(sql:Db,ctx:Context,d:Scope & {occurrence_id:string})
     WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND channel_id=${d.channel_id}
       AND subject_id=${d.subject_id} AND occurrence_id=${d.occurrence_id}`;
   if(!row) return deny();
-  return {...row,channel_id:d.channel_id,subject_id:d.subject_id,source_id:row.source_id as string,
+  return {...row,scope_id:row.scope_id as string|null,channel_id:d.channel_id,subject_id:d.subject_id,source_id:row.source_id as string,
     decision_id:row.decision_id as string,kind:row.kind as string,actor_id:row.actor_id as string};
 }
 
@@ -96,6 +100,10 @@ async function ancestors(sql:Db,ctx:Context,w:any,d:Scope & {source_id:string},s
 export async function checkAdmission(sql:Db,ctx:Context,w:any,d:Scope & {occurrence_id:string;decision_id:string}) {
   const row=await admissionFor(sql,ctx,d);
   if(row.decision_id!==d.decision_id) return deny();
+  if(row.scope_id) {
+    const [channel]=await sql`SELECT scope_id FROM flightdeck_pg_channels WHERE workspace_id=${ctx.workspace} AND id=${d.channel_id}`;
+    if(channel?.scope_id!==row.scope_id) return deny();
+  }
   const [origin]=await sql`SELECT a.npub FROM flightdeck_pg_actors a
     JOIN flightdeck_pg_workspace_memberships m ON m.actor_id=a.id
     WHERE m.workspace_id=${ctx.workspace} AND a.id=${row.actor_id}`;
@@ -156,7 +164,7 @@ async function history(sql:Db,ctx:Context,d:History | (Scope & {action:'read';oc
     if(!cursor) return deny();
     filter=sql`AND a.seq < ${cursor.seq}`;
   }
-  const rows=await sql`SELECT to_jsonb(a)-'seq' AS admission, c.id AS claim_id,
+  const rows=await sql`SELECT to_jsonb(a)-'seq' AS admission, c.id AS claim_id,c.recorded_at AS claimed_at,e.recorded_at AS completed_at,
       p.intent->>'occurrence_id' AS parent_occurrence_id, e.id AS completion,e.intent,r.result
     FROM nstack_app.execution_admissions a
     LEFT JOIN nstack_app.execution_events c ON c.workspace_id=a.workspace_id AND c.app_npub=a.app_npub
@@ -183,13 +191,41 @@ export async function executionAdmission(ctx:Context,d:ExecutionAdmissionRequest
        (typeof d.limit!=='number'||!Number.isInteger(d.limit)||d.limit<1||d.limit>20))) return fail('invalid_history');
   } else if(!uuid(d.subject_id)) return fail('invalid_admission');
   if(d.action==='admit') {
-    keys.push('version_id','source_id','trigger_key','inputs');
+    if('post_to_chat' in d && typeof d.post_to_chat!=='boolean') return fail('invalid_admission');
+    keys.push('post_to_chat','version_id','source_id','trigger_key','inputs');
     if(!uuid(d.version_id)||!uuid(d.source_id)||typeof d.trigger_key!=='string'||!d.trigger_key.length||d.trigger_key.length>64)
       return fail('invalid_admission');
     boundedObject(d.inputs);
-  } else if(d.action==='read' && uuid(d.occurrence_id)) keys.push('occurrence_id');
+  } else if((d.action==='read'||d.action==='deliver') && uuid(d.occurrence_id)) keys.push('occurrence_id');
   else if(d.action!=='pending' && d.action!=='history') return fail('invalid_admission');
   if(d.action!=='history') fields(d,keys);
+  if(d.action==='deliver') {
+    normalizeWorkspaceContext(ctx);
+    return getDb().begin(async tx=>{
+      const sql=tx as unknown as Db;
+      await sql`SET LOCAL ROLE nstack_app_runtime`;
+      await verifyRole(sql);
+      // Serialize first-use service membership before taking shared ACL locks.
+      // Two concurrent upgrades of those locks would otherwise deadlock.
+      const [member]=await sql`SELECT 1 FROM flightdeck_pg_workspaces w
+        JOIN flightdeck_pg_actors a ON a.npub=w.tower_service_npub
+        JOIN flightdeck_pg_workspace_memberships m ON m.workspace_id=w.id AND m.actor_id=a.id
+        WHERE w.id=${ctx.workspace}`;
+      if(!member) await sql`SELECT pg_advisory_xact_lock(hashtextextended('nstack.execution.service',5))`;
+      const {w,actor}=await lockAppContext(sql,ctx);
+      if(!w.app_npub || !await permission(sql,ctx,w,'channel.read',d.channel_id)) return deny();
+      const target=await current(sql,ctx,w,d);
+      const decision=target.head.intent.decision_id;
+      if(actor.id!==target.executor || !await permission(sql,ctx,w,'channel.write',d.channel_id)) return deny();
+      const row=await history(sql,ctx,{...d,action:'read'});
+      if(row.admission.decision_id!==decision || row.intent?.binding_id!==target.head.intent.binding_id ||
+         row.admission.version_id!==target.head.intent.version_id) return deny();
+      await checkAdmission(sql,ctx,w,{...d,decision_id:decision});
+      const {manifest}=await active(sql,ctx);
+      if(!executionSubject(manifest.app_slug,manifest.version,digest(manifest),row.intent.family)) return deny();
+      return publishExecution(sql,ctx,w.tower_service_npub,row,target.payload);
+    });
+  }
   return transaction(ctx,false,async(sql,w,actor)=>{
     if(!w.app_npub || !await permission(sql,ctx,w,'channel.read',d.channel_id)) return deny();
     if(d.action==='read'||d.action==='history') return history(sql,ctx,d);
@@ -209,18 +245,30 @@ export async function executionAdmission(ctx:Context,d:ExecutionAdmissionRequest
       return {pending:(await pending()).map(row=>row.admission)};
     }
     const kind=await authorize(sql,ctx,w,actor.id,d,target);
+    let post=false, scope:string|null=null;
+    const {manifest}=await active(sql,ctx);
+    if(executionSubject(manifest.app_slug,manifest.version,digest(manifest),target.head.intent.family)) {
+      const [channel]=await sql`SELECT scope_id FROM flightdeck_pg_channels WHERE workspace_id=${ctx.workspace} AND id=${d.channel_id}`;
+      scope=channel.scope_id;
+      const manual=target.payload.triggers.find((t:any)=>t.kind==='manual');
+      const settings=manual?config(manual):{};
+      if(kind==='manual') post=d.post_to_chat===true;
+      if(kind==='schedule') post=(settings?.post_to_chat??true)===true;
+    }
+    if(d.post_to_chat!==undefined && d.post_to_chat!==post) return conflict();
+    if(post && !await permission(sql,ctx,w,'channel.write',d.channel_id)) return deny();
     const [old]=await sql`SELECT * FROM nstack_app.execution_admissions
       WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND channel_id=${d.channel_id}
       AND subject_id=${d.subject_id} AND trigger_key=${d.trigger_key} AND source_id=${d.source_id}`;
     if(old) {
-      if(old.actor_id!==actor.id || old.decision_id!==decision || digest(old.inputs)!==digest(d.inputs)) return conflict();
+      if(old.scope_id!==scope || old.post_to_chat!==post || old.actor_id!==actor.id || old.decision_id!==decision || digest(old.inputs)!==digest(d.inputs)) return conflict();
       return {occurrence_id:old.occurrence_id};
     }
     if((await pending(true)).length>=500) return fail('queue_full',409);
     const [row]=await sql`INSERT INTO nstack_app.execution_admissions
-      (workspace_id,app_npub,channel_id,subject_id,version_id,decision_id,trigger_key,kind,source_id,actor_id,inputs)
+      (workspace_id,app_npub,channel_id,subject_id,version_id,decision_id,trigger_key,kind,source_id,actor_id,inputs,post_to_chat,scope_id)
       VALUES (${ctx.workspace},${ctx.app},${d.channel_id},${d.subject_id},${d.version_id},${decision},
-        ${d.trigger_key},${kind},${d.source_id},${actor.id},${sql.json(d.inputs as any)}) RETURNING occurrence_id`;
+        ${d.trigger_key},${kind},${d.source_id},${actor.id},${sql.json(d.inputs as any)},${post},${scope}) RETURNING occurrence_id`;
     return row;
   });
 }

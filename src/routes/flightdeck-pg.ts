@@ -6927,7 +6927,7 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/channels/:channelId/messages',
   if (signatureValidation.errors.length || !signatureValidation.signature) {
     return validationError(c, identity, signatureValidation.errors);
   }
-  const { [AGENT_ORIGIN_METADATA_KEY]: _clientOrigin, ...clientMetadata } = metadata ?? {};
+  const { [AGENT_ORIGIN_METADATA_KEY]: _clientOrigin, routine_run: _clientRun, ...clientMetadata } = metadata ?? {};
   const messageMetadata = {
     ...clientMetadata,
     ...(mentionSource !== undefined ? { mentions: canonicalMentions } : {}),
@@ -7380,7 +7380,7 @@ flightDeckPgRouter.patch('/workspaces/:workspaceId/messages/:messageId', async (
   const parsedMentions = parseAgentMentionInputs(effectiveMentionSource, body.mentions !== undefined ? 'mentions' : 'metadata.mentions');
   fields.push(...parsedMentions.errors);
   // The origin is per revision and server-owned: never carried over from an earlier revision or set via metadata.
-  const { [AGENT_ORIGIN_METADATA_KEY]: _previousOrigin, ...mergedMetadata } = { ...message.metadata, ...(metadata ?? {}) };
+  const { [AGENT_ORIGIN_METADATA_KEY]: _previousOrigin, routine_run: _previousRun, ...mergedMetadata } = { ...message.metadata, ...(metadata ?? {}) };
   const originNotificationId = parseOriginNotificationId(body);
   if (originNotificationId === null) fields.push(originValidationError);
   const parsedAttachments = parseFlightDeckPgMessageAttachmentStorageObjectIds(mergedMetadata.attachments);

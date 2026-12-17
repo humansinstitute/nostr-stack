@@ -108,3 +108,13 @@ CREATE OR REPLACE VIEW nstack_app.device_directory AS
  FROM nstack_app.execution_devices d;
 GRANT SELECT ON nstack_app.device_directory TO nstack_app_runtime;
 RESET ROLE;
+
+-- Existing admissions never implicitly opt into publication.
+ALTER TABLE nstack_app.execution_admissions ADD COLUMN IF NOT EXISTS post_to_chat boolean NOT NULL DEFAULT false;
+ALTER TABLE nstack_app.execution_admissions ADD COLUMN IF NOT EXISTS scope_id uuid;
+-- Platform transaction only. Survives chat deletion and service key changes.
+CREATE TABLE IF NOT EXISTS nstack_app.execution_deliveries (
+ occurrence_id uuid PRIMARY KEY REFERENCES nstack_app.execution_admissions,
+ message_id uuid NOT NULL UNIQUE, delivered_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+REVOKE ALL ON nstack_app.execution_deliveries FROM PUBLIC,nstack_app_runtime;

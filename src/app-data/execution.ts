@@ -159,6 +159,17 @@ export async function checkDecision(sql:Db,ctx:Context,w:any,d:Pin & {channel_id
   if(subject) {
     if(d.subject_field!==subject.field || edition.payload[subject.versionField]!==d.version_id ||
        !subject.eligible(await live(subject.table,d.subject_id),action)) return deny();
+    const manual=edition.payload.triggers.filter((item:any)=>item.kind==='manual');
+    if(manual.length>1) return deny();
+    let settings;
+    try {settings=manual.length?JSON.parse(manual[0].config_json):{};} catch {return deny();}
+    const [channel]=await sql`SELECT c.scope_id FROM flightdeck_pg_channels c
+      JOIN flightdeck_pg_scopes s ON c.workspace_id=s.workspace_id AND c.scope_id=s.id
+      WHERE c.workspace_id=${ctx.workspace} AND c.id=${d.channel_id} AND c.archived_at IS NULL AND s.archived_at IS NULL`;
+    if(!channel || !settings || typeof settings!=='object' || Array.isArray(settings) ||
+       (settings.channel_id!=null && settings.channel_id!==d.channel_id) ||
+       (settings.scope_id!=null && settings.scope_id!==channel.scope_id) ||
+       (settings.post_to_chat!==undefined && typeof settings.post_to_chat!=='boolean')) return deny();
     // A direct assignment uses a fresh execution generation, never a stored
     // decision. A coincident legacy grant/version UUID must still honor revocation.
     if(d.grant_id===d.version_id) {

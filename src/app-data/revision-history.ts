@@ -17,14 +17,14 @@ export function validateRevisionHistoryInput(input: unknown): Required<RevisionH
  * Project snapshots with the caller's selected read profile before returning them.
  * This helper neither grants historical authority nor performs a fallback read. */
 export async function readRevisionHistory(sql: Db, ctx: CoreAuthorityContext, table: string, key: string,
-  ownerActorId: string | undefined, input: unknown) {
+  ownerActorId: string | undefined, input: unknown, container?:string) {
   const options = validateRevisionHistoryInput(input);
   if (!/^[a-z][a-z0-9_]{0,62}$/.test(table) || !/^[A-Za-z0-9._:-]{1,128}$/.test(key)) fail('bad_history_key');
   if (ownerActorId !== undefined && !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(ownerActorId)) fail('bad_history_key');
   const canonical = ownerActorId === undefined ? key : ownerActorId.toLowerCase() + '/' + key;
   const rows = await sql`SELECT row_version::text,manifest_version,capture_kind,actor_id,saved_at,row
     FROM nstack_app.row_revisions WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app}
-      AND logical_table=${table} AND canonical_key=${canonical} AND row_version>${options.after_version}::bigint
+      AND (${container??null}::uuid IS NULL OR row->>'container_id'=${container??null}) AND logical_table=${table} AND canonical_key=${canonical} AND row_version>${options.after_version}::bigint
     ORDER BY row_version LIMIT ${options.limit + 1}`;
   const page = rows.slice(0, options.limit);
   return { revisions: page, has_more: rows.length > options.limit,

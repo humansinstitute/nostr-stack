@@ -124,6 +124,8 @@ async function exercise(sql) {
     [actors[label]] = await sql`INSERT INTO flightdeck_pg_actors(npub,kind) VALUES(${key},'human') RETURNING id,npub`;
   }
   const key = label => actors[label].npub;
+  process.env.SUPERBASED_SERVICE_NSEC=nip19.nsecEncode(secrets.tower);
+  await sql`UPDATE flightdeck_pg_actors SET kind='service' WHERE id=${actors.tower.id}`;
   const app = key('app');
   const [legacy] = await sql`INSERT INTO flightdeck_pg_workspaces(tower_service_npub,workspace_service_npub,workspace_owner_npub,app_npub,name,created_by_actor_id)
       VALUES(${key('tower')},${key('service')},${key('owner')},${key('routing')},'Channel fixture',${actors.owner.id}) RETURNING id`;
@@ -441,7 +443,9 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
   assert.equal(binding.device_suite,deviceSuite);
   await post('approver',{intent:{...lookup.intent,channel_id:other.id}},404);
   if(field==='routine') {
-    const routine={channel_id,subject_id};
+    const {workspace}=as('owner'); const routine={channel_id,subject_id};
+    const [permission]=await sql`INSERT INTO flightdeck_pg_permission_grants(workspace_id,principal_type,principal_actor_id,resource_type,resource_channel_id,permission,created_by_actor_id)
+      VALUES(${workspace},'actor',${actors.reader.id},'channel',${channel_id},'channel.write',${actors.owner.id}) RETURNING id`;
     const mutate=(table,key,data,version='0')=>service.mutate(as('writer'),table,key,{
       client_mutation_id:id(),expected_row_version:version,...(version==='0'?{container_id:channel_id}:{}),data
     },version==='0'?'insert':'update');
@@ -451,8 +455,9 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
     const edition=async version_no=>{
       const version_id=id();
       const payload={version_id,version_no,routine_id:subject_id,assigned_device_id:binding_id,name,
-        summary:'',permissions:[],inputs_json:'{}',outputs_json:'{}',steps:[],max_concurrent_runs:1,
-        missed_schedule:'skip',triggers:[{kind:'schedule',trigger_key:'tick',config_json:'{}'}]};
+        summary:'',permissions:[],inputs_json:'{}',outputs_json:'{}',steps:[{step_key:'end',title:'End',depends_on:[],permissions:[],kind:'agent',config_json:'{}',function_source:''}],max_concurrent_runs:1,
+        missed_schedule:'skip',triggers:[{kind:'manual',trigger_key:'manual',config_json:JSON.stringify({
+          scope_id:channel.scope_id,channel_id,...(version_no===1?{post_to_chat:false}:{})})},{kind:'schedule',trigger_key:'tick',config_json:'{}'}]};
       await mutate('routine_editions',version_id,{payload});
       return {...routine,binding_id,version_id,grant_id:version_id,decision_id:id(),
         family:'routine_decisions',subject_field:'routine_id',payload_sha256:digest(payload)};
@@ -469,7 +474,18 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
     await state('active',1);
     const claim=async(pin,previous_id)=>signed('reader',{...pin,action:'claim',previous_id,
       occurrence_id:(await post('reader',tick(pin))).occurrence_id},device);
+    await assert.rejects(service.mutate(as('writer'),'routines',subject_id,{
+      client_mutation_id:id(),expected_row_version:'2',container_id:other.id,data:{name,state:'paused'}
+    },'update'),/cancel_assignment_before_move/);
+    const manual={...tick(pending),trigger_key:'manual'};
+    const silent=await post('reader',manual);
+    const readAdmission=async occurrence_id=>(await post('reader',{...routine,action:'read',occurrence_id})).admission;
+    assert.equal((await readAdmission(silent.occurrence_id)).post_to_chat,false);
+    await post('reader',{...manual,post_to_chat:true},409);
+    const explicit=await post('reader',{...manual,source_id:id(),post_to_chat:true});
+    assert.equal((await readAdmission(explicit.occurrence_id)).post_to_chat,true);
     const queued=await claim(pending,first.id);
+    assert.equal((await readAdmission(queued.intent.occurrence_id)).post_to_chat,false);
     await state('paused',2);
     await post('reader',queued,404);
     await post('reader',tick(pending),404);
@@ -478,7 +494,7 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
     await state('paused',4);
     const running={...queued.intent,previous_id:lease.id};
     await post('reader',signed('reader',{...running,action:'renew'},device),404);
-    const result={finished:true};
+    const result={state:'succeeded',post_to_chat:true,scope_id:channel.scope_id,output_step_id:'end',steps:{end:{state:'succeeded',result:'Final @agent'}},delivery:{scope_id:channel.scope_id,body:'Final @agent'}};
     const done=await post('reader',{...signed('reader',{...running,action:'complete',result_sha256:digest(result)},device),result});
     await sql`UPDATE flightdeck_pg_actors SET kind='agent' WHERE id=${actors.writer.id}`;
     const edit=await edition(2);
@@ -491,6 +507,30 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
     const started=await post('reader',edited);
     const finished=await post('reader',{...signed('reader',{...edited.intent,previous_id:started.id,
       action:'complete',result_sha256:digest(result)},device),result});
+    const deliver={...routine,action:'deliver',occurrence_id:edited.intent.occurrence_id};
+    await post('writer',deliver,404);
+    await post('reader',{...deliver,channel_id:other.id},404);
+    const admitted=await readAdmission(deliver.occurrence_id);
+    assert.equal(admitted.post_to_chat,true);
+    assert.equal(admitted.scope_id,channel.scope_id);
+    const signer=process.env.SUPERBASED_SERVICE_NSEC;
+    process.env.SUPERBASED_SERVICE_NSEC=nip19.nsecEncode(generateSecretKey());
+    await post('reader',deliver,503);
+    process.env.SUPERBASED_SERVICE_NSEC=signer;
+    const receipts=await Promise.all([post('reader',deliver),post('reader',deliver)]);
+    assert.ok(receipts[0].message_id);
+    assert.equal(receipts[0].message_id,receipts[1].message_id);
+    const messages=await sql`SELECT * FROM flightdeck_pg_messages WHERE workspace_id=${workspace}`;
+    assert.equal(messages.length,1);
+    const [message]=messages;
+    assert.equal(message.body,result.delivery.body);
+    assert.equal(message.created_by_actor_id,actors.tower.id);
+    assert.deepEqual(message.metadata.mentions,[]);
+    assert.equal(message.metadata.routine_run.run_id,deliver.occurrence_id);
+    assert.ok((await import('nostr-tools')).verifyEvent(message.metadata.agent_instruction_signature.nostr_event));
+    await sql`UPDATE flightdeck_pg_permission_grants SET revoked_at=now() WHERE id=${permission.id}`;
+    await post('reader',deliver,404);
+    await sql`UPDATE flightdeck_pg_permission_grants SET revoked_at=NULL WHERE id=${permission.id}`;
     const beforeCancel=await claim(edit,finished.id);
     const cancelled=await post('owner',{intent:{...routine,action:'cancel',previous_id:finished.id}});
     await post('reader',tick(edit),404);
@@ -506,6 +546,28 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
     await post('owner',{intent:{...routine,action:'cancel',previous_id:restored.id}});
     await post('reader',tick(edit),404);
     assert.deepEqual((await post('reader',{channel_id,action:'history'})).items.find(x=>x.completion===done.id).result,result);
+    const move={client_mutation_id:id(),ops:[{table:'routines',key:subject_id,kind:'update',
+      expected_row_version:'7',container_id:other.id,data:{name,state:'paused'}}]};
+    await assert.rejects(service.batch(as('reader'),move),/unavailable/);
+    const [destination]=await sql`INSERT INTO flightdeck_pg_scopes(workspace_id,name,kind,created_by_actor_id)
+      VALUES(${workspace},'Separate','project',${actors.owner.id}) RETURNING id`;
+    await sql`UPDATE flightdeck_pg_channels SET scope_id=${destination.id} WHERE id=${other.id}`;
+    await sql`UPDATE flightdeck_pg_permission_grants SET revoked_at=now() WHERE resource_channel_id=${other.id}
+      AND principal_actor_id=${actors.writer.id} AND permission='channel.write'`;
+    await assert.rejects(service.batch(as('writer'),move),/unavailable/);
+    await sql`UPDATE flightdeck_pg_permission_grants SET revoked_at=NULL WHERE resource_channel_id=${other.id}
+      AND principal_actor_id=${actors.writer.id} AND permission='channel.write'`;
+    const oldPayload=(await service.read(as('writer'),'routine_editions',edit.version_id)).row.payload;
+    const newVersion=id();
+    move.ops.push({table:'routine_editions',kind:'insert',key:newVersion,container_id:other.id,
+      expected_row_version:'0',data:{payload:{...oldPayload,version_id:newVersion,version_no:3,
+        triggers:[{kind:'manual',trigger_key:'manual',config_json:JSON.stringify({channel_id:other.id,scope_id:destination.id})}]}}});
+    await service.batch(as('writer'),move);
+    assert.equal((await service.read(as('writer'),'routine_editions',newVersion)).row.container_id,other.id);
+    assert.equal((await service.read(as('writer'),'routines',subject_id)).row.container_id,other.id);
+    assert.equal((await service.read(as('writer'),'routine_editions',edit.version_id)).row.container_id,channel_id);
+    await post('reader',deliver,404);
+    await sql`DELETE FROM flightdeck_pg_permission_grants WHERE id=${permission.id}`;
     console.log('Routine direct assignment, paused and archived fences, agent edit and history passed');
     return;
   }

@@ -496,3 +496,49 @@ stale ledger operations 409, and reused management events 422. Read back
 uncertain outcomes before retrying. Existing channel bindings, proofs and
 history stay independent. For explicit migration, stop the old producer,
 settle in-flight effects, revoke the old binding and approve a new edition.
+
+### Routine context and chat delivery (Ambulando release 6)
+
+The manual trigger config_json may pin scope_id, channel_id, post_to_chat
+(the schedule default, true when omitted) and output_step_id (terminal step
+key, required for multiple leaves when posting). The original executor is
+still required. Manual admit accepts a boolean post_to_chat, default false.
+Schedule admission must match the edition setting. Reuse source_id for
+reconciliation. Changing the posting choice on replay conflicts. Read returns
+admission.scope_id, admission.post_to_chat, claimed_at and completed_at.
+Pre-upgrade admissions remain silent. Step inputs, outputs, timestamps and
+errors travel in the signed inline result, limited to 65536 canonical bytes.
+
+After confirming completion the executor retries execution/admission with
+`{action:"deliver",channel_id,subject_id,occurrence_id}` through its usual
+authenticated transport. Persist that locator until message_id returns.
+Do not retry execution. Delivery requires the current assignment, binding,
+read/write rights, matching scope and a signed result containing post_to_chat
+true, scope_id, output_step_id and delivery {scope_id,body}. For succeeded
+runs body must match the trimmed steps[output_step_id].result. Empty text
+becomes “Routine completed without text output.” Over 8000 UTF-8 bytes,
+take the longest scalar prefix fitting with “… (See Run for the full result.)”.
+Failed runs allow only “Routine failed. Open See Run for details.”
+
+The platform signs a root message as the tower service. First delivery
+creates its service actor and guest membership if absent, without adding
+grants. The signed tags and metadata.routine_run identify workspace_id,
+scope_id, channel_id, routine_id, version_id and run_id (occurrence_id).
+No structured mentions or instruction dispatch. A private receipt commits
+with the message and survives deletion. Links confer no read access.
+
+To move a parent, explicitly cancel the existing assignment first. Confirm
+this separately because the destination write can fail. Update routines
+with the same key, expected_row_version, target container_id, name and
+paused state. Supply description to carry it over. The update may share a
+batch with new editions. Old and new channels require read and edit/create
+respectively. Sync resets and the parent device clears. Historical editions
+and runs stay in the original channel. Assign a new edition before activation.
+Legacy foreign key constraints can prevent moves of linked records.
+
+Before enabling clients, apply the matching App Data installer, including
+schema.sql, edit-sessions.sql and execution.sql, under maintenance authority.
+The platform connection must support SET LOCAL ROLE nstack_app_runtime
+and RESET ROLE on the same database and own the delivery receipt table.
+An image restart alone does not install these changes. Keep additive
+columns and receipts on rollback. Do not run mixed writers.
