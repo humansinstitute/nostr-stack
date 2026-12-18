@@ -568,16 +568,25 @@ describe('fail closed and storage', () => {
     const marker = `SYNCMARK-DOC-${randomUUID()}`;
     const base = `${P}/workspaces/${ws.workspaceId}`;
     const attempts: Array<[string, string, object]> = [
-      ['POST', `${base}/channels/${ws.channelId}/docs`, { title: marker, body: marker }],
-      ['POST', `${base}/channels/${ws.channelId}/tasks`, { title: marker }],
-      ['POST', `${base}/channels/${ws.channelId}/threads`, { title: marker }],
-      ['POST', `${base}/reactions`, { emoji: marker }],
       ['PATCH', `${base}/me`, { display_name: marker }],
       ['POST', `${base}/groups`, { name: marker }],
       ['POST', `${base}/canvases`, { title: marker }],
       ['PATCH', `${base}`, { name: marker }],
       ['POST', `/api/v5/workspaces/${ws.workspaceId}/apps/${alice.npub}/tables/x/rows/y`, { values: { a: marker } }],
     ];
+    // Content surfaces are supported only as ciphertext: clear text is rejected, never stored.
+    const clearText: Array<[string, string, object]> = [
+      ['POST', `${base}/channels/${ws.channelId}/docs`, { title: marker, body: marker }],
+      ['POST', `${base}/channels/${ws.channelId}/tasks`, { title: marker }],
+      ['POST', `${base}/channels/${ws.channelId}/threads`, { title: marker }],
+      ['POST', `${base}/reactions`, { emoji: marker }],
+    ];
+    for (const [method, path, body] of clearText) {
+      const res = await api(path, method, alice, body);
+      expect([400, 422]).toContain(res.status);
+      expect(res.status).not.toBe(201);
+      expect((await api(path, method, outsider, body)).status).not.toBe(422);
+    }
     for (const [method, path, body] of attempts) {
       const res = await api(path, method, alice, body);
       expect([409, 404, 405]).toContain(res.status);

@@ -1686,7 +1686,8 @@ export function serializeFlightDeckPgAudioNote(audioNote: FlightDeckPgAudioNoteR
 }
 
 export function serializeFlightDeckPgReaction(reaction: FlightDeckPgReactionRow) {
-  const extended = reaction as FlightDeckPgReactionRow & { reactor_npub?: string | null };
+  const extended = reaction as FlightDeckPgReactionRow & { reactor_npub?: string | null; sync_enc?: Record<string, unknown> | null };
+  const syncEnc = extended.sync_enc ?? null;
   return {
     id: reaction.id,
     workspace_id: reaction.workspace_id,
@@ -1695,8 +1696,9 @@ export function serializeFlightDeckPgReaction(reaction: FlightDeckPgReactionRow)
     thread_id: reaction.thread_id,
     target_type: reaction.target_type,
     target_id: reaction.target_id,
-    emoji: reaction.emoji,
-    emoji_shortcode: reaction.emoji_shortcode,
+    emoji: syncEnc ? '[encrypted]' : reaction.emoji,
+    emoji_shortcode: syncEnc ? '[encrypted]' : reaction.emoji_shortcode,
+    ...(syncEnc ? { sync_enc: syncEnc, metadata: { sync_enc: syncEnc } } : {}),
     reactor_actor_id: reaction.reactor_actor_id,
     reactor_npub: extended.reactor_npub ?? null,
     record_state: reaction.deleted_at ? 'deleted' : 'active',
@@ -4896,6 +4898,7 @@ export async function resolveFlightDeckPgFileFolder(
 
 export async function createFlightDeckPgFileFolder(
   input: {
+    id?: string | null;
     workspaceId: string;
     channel: FlightDeckPgChannelRow;
     title: string;
@@ -4907,6 +4910,7 @@ export async function createFlightDeckPgFileFolder(
 ): Promise<FlightDeckPgFileFolderRow> {
   const [folder] = await sql<FlightDeckPgFileFolderRow[]>`
     INSERT INTO flightdeck_pg_file_folders (
+      id,
       workspace_id,
       scope_id,
       channel_id,
@@ -4917,6 +4921,7 @@ export async function createFlightDeckPgFileFolder(
       updated_by_actor_id
     )
     VALUES (
+      COALESCE(${input.id ?? null}::uuid, gen_random_uuid()),
       ${input.workspaceId},
       ${input.channel.scope_id},
       ${input.channel.id},
@@ -5091,6 +5096,7 @@ export async function lockAndFindTextLineageFile(
 
 export async function createFlightDeckPgFile(
   input: {
+    id?: string | null;
     workspaceId: string;
     channel: FlightDeckPgChannelRow;
     storageObjectId: string;
@@ -5105,6 +5111,7 @@ export async function createFlightDeckPgFile(
 ): Promise<FlightDeckPgFileRow> {
   const [file] = await sql<FlightDeckPgFileRow[]>`
     INSERT INTO flightdeck_pg_files (
+      id,
       workspace_id,
       scope_id,
       channel_id,
@@ -5117,6 +5124,7 @@ export async function createFlightDeckPgFile(
       updated_by_actor_id
     )
     VALUES (
+      COALESCE(${input.id ?? null}::uuid, gen_random_uuid()),
       ${input.workspaceId},
       ${input.channel.scope_id},
       ${input.channel.id},
@@ -5577,11 +5585,14 @@ export async function resolveFlightDeckPgReaction(
 
 export async function createFlightDeckPgReaction(
   input: {
+    id?: string | null;
     workspaceId: string;
     target: FlightDeckPgReactionTarget;
     emoji: FlightDeckPgReactionEmoji;
     emojiShortcode?: string;
     metadata?: Record<string, unknown>;
+    /** Sync-encryption envelope: the real emoji is inside it; the stored emoji column is a fixed placeholder. */
+    syncEnc?: Record<string, unknown> | null;
     actorId?: string;
     reactorActorId?: string;
   },
@@ -5597,7 +5608,8 @@ export async function createFlightDeckPgReaction(
     party: ':party:',
     white_check_mark: ':white_check_mark:',
   } satisfies Record<FlightDeckPgReactionEmoji, string>)[input.emoji];
-  const [existing] = await sql<FlightDeckPgReactionRow[]>`
+  // The server cannot compare encrypted emoji, so encrypted reactions never dedupe: a client deletes by id to toggle.
+  const [existing] = input.syncEnc ? [undefined] : await sql<FlightDeckPgReactionRow[]>`
     SELECT *
     FROM flightdeck_pg_reactions
     WHERE workspace_id = ${input.workspaceId}
@@ -5606,12 +5618,14 @@ export async function createFlightDeckPgReaction(
       AND emoji = ${input.emoji}
       AND reactor_actor_id = ${reactorActorId}
       AND deleted_at IS NULL
+      AND sync_enc IS NULL
     LIMIT 1
   `;
   if (existing) return existing;
 
   const [reaction] = await sql<FlightDeckPgReactionRow[]>`
     INSERT INTO flightdeck_pg_reactions (
+      id,
       workspace_id,
       scope_id,
       channel_id,
@@ -5622,9 +5636,11 @@ export async function createFlightDeckPgReaction(
       emoji_shortcode,
       reactor_actor_id,
       created_by_actor_id,
-      updated_by_actor_id
+      updated_by_actor_id,
+      sync_enc
     )
     VALUES (
+      COALESCE(${input.id ?? null}::uuid, gen_random_uuid()),
       ${input.workspaceId},
       ${input.target.scopeId},
       ${input.target.channelId},
@@ -5635,7 +5651,8 @@ export async function createFlightDeckPgReaction(
       ${emojiShortcode},
       ${reactorActorId},
       ${reactorActorId},
-      ${reactorActorId}
+      ${reactorActorId},
+      ${input.syncEnc ? sql.json(asDbJson(input.syncEnc)) : null}
     )
     RETURNING *
   `;
@@ -8161,6 +8178,7 @@ export async function deleteFlightDeckPgTask(
 
 export async function createFlightDeckPgTaskComment(
   input: {
+    id?: string | null;
     workspaceId: string;
     task: FlightDeckPgTaskRow;
     body: string;
@@ -8172,6 +8190,7 @@ export async function createFlightDeckPgTaskComment(
 ): Promise<FlightDeckPgTaskCommentRow> {
   const [comment] = await sql<FlightDeckPgTaskCommentRow[]>`
     INSERT INTO flightdeck_pg_task_comments (
+      id,
       workspace_id,
       scope_id,
       channel_id,
@@ -8183,6 +8202,7 @@ export async function createFlightDeckPgTaskComment(
       updated_by_actor_id
     )
     VALUES (
+      COALESCE(${input.id ?? null}::uuid, gen_random_uuid()),
       ${input.workspaceId},
       ${input.task.scope_id},
       ${input.task.channel_id},
@@ -8220,6 +8240,7 @@ export async function listFlightDeckPgTaskComments(
 
 export async function createFlightDeckPgDocComment(
   input: {
+    id?: string | null;
     workspaceId: string;
     doc: FlightDeckPgDocRow;
     body: string;
@@ -8231,6 +8252,7 @@ export async function createFlightDeckPgDocComment(
 ): Promise<FlightDeckPgDocCommentRow> {
   const [comment] = await sql<FlightDeckPgDocCommentRow[]>`
     INSERT INTO flightdeck_pg_doc_comments (
+      id,
       workspace_id,
       scope_id,
       channel_id,
@@ -8242,6 +8264,7 @@ export async function createFlightDeckPgDocComment(
       updated_by_actor_id
     )
     VALUES (
+      COALESCE(${input.id ?? null}::uuid, gen_random_uuid()),
       ${input.workspaceId},
       ${input.doc.scope_id},
       ${input.doc.channel_id},

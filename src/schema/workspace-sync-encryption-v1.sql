@@ -58,3 +58,50 @@ DROP TRIGGER IF EXISTS flightdeck_pg_sync_enc_member_removed ON flightdeck_pg_wo
 CREATE TRIGGER flightdeck_pg_sync_enc_member_removed
   AFTER DELETE ON flightdeck_pg_workspace_memberships
   FOR EACH ROW EXECUTE FUNCTION flightdeck_pg_sync_enc_member_removed();
+
+-- Reactions in a sync-encrypted workspace keep the real emoji inside this envelope; the emoji column holds a placeholder.
+ALTER TABLE flightdeck_pg_reactions ADD COLUMN IF NOT EXISTS sync_enc JSONB;
+
+-- Encrypted member display names (per workspace; the global actor display name is never written for these).
+CREATE TABLE IF NOT EXISTS flightdeck_pg_sync_enc_profiles (
+  workspace_id UUID NOT NULL REFERENCES flightdeck_pg_workspaces(id) ON DELETE CASCADE,
+  actor_id UUID NOT NULL REFERENCES flightdeck_pg_actors(id) ON DELETE CASCADE,
+  enc JSONB NOT NULL,
+  row_version INTEGER NOT NULL DEFAULT 1 CHECK (row_version >= 1),
+  updated_by_actor_id UUID NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (workspace_id, actor_id)
+);
+
+-- Confidential out-of-band invitation bindings. The invite secret never reaches the server: it stores two
+-- derived PUBLIC keys (wrap, proof) and the workspace keys NIP-44-wrapped to the wrap public key.
+CREATE TABLE IF NOT EXISTS flightdeck_pg_sync_enc_invites (
+  workspace_id UUID NOT NULL REFERENCES flightdeck_pg_workspaces(id) ON DELETE CASCADE,
+  invite_id UUID NOT NULL,
+  issuer_actor_id UUID NOT NULL REFERENCES flightdeck_pg_actors(id) ON DELETE CASCADE,
+  issuer_npub TEXT NOT NULL,
+  wrap_pubkey TEXT NOT NULL,
+  proof_pubkey TEXT NOT NULL,
+  role TEXT NOT NULL DEFAULT 'member',
+  kind TEXT NOT NULL DEFAULT 'human',
+  wraps JSONB NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  redeemed_by_npub TEXT,
+  redeemed_at TIMESTAMPTZ,
+  revoked_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (workspace_id, invite_id)
+);
+
+-- Legacy reactions stay unique per (target, emoji, reactor). Encrypted reactions hide the emoji, so the server
+-- cannot dedupe them; the unique index excludes rows that carry an envelope. Idempotent: only rebuilt once.
+DO $$ BEGIN
+  IF EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'idx_flightdeck_pg_reactions_active_target_actor_unique'
+             AND indexdef NOT LIKE '%sync_enc IS NULL%') THEN
+    DROP INDEX idx_flightdeck_pg_reactions_active_target_actor_unique;
+    CREATE UNIQUE INDEX idx_flightdeck_pg_reactions_active_target_actor_unique
+      ON flightdeck_pg_reactions(workspace_id, target_type, target_id, emoji, reactor_actor_id)
+      WHERE deleted_at IS NULL AND sync_enc IS NULL;
+  END IF;
+END $$;

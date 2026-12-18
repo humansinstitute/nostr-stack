@@ -1,6 +1,7 @@
 import { adoptFlightDeckPgThreadSource, ThreadAdoptionError } from '../services/flightdeck-pg-thread-adoption';
 import { isE1EncryptedWorkspace } from '../services/workspace-e1-presence';
 import { SYNC_ENC_PLACEHOLDER, SYNC_ENC_STORAGE_CONTENT_TYPE, SYNC_ENC_STORAGE_FILE_NAME, SyncEncError, isLowerUuid as isSyncLowerUuid, syncSignedBody, type SyncEnvelope } from '../crypto/sync-encryption';
+import { getSyncRewrite } from './workspace-sync-encryption';
 import { assertSyncEncWriteAllowed, rejectSyncPlaintextFields, requireSyncEnvelope, resolveSyncEncState } from '../services/workspace-sync-encryption';
 import { readWorkspaceStorage } from '../services/flightdeck-pg-workspace-storage';
 import { validateFlightDeckPgThreadUpdate } from '../services/flightdeck-pg-thread-update';
@@ -1291,6 +1292,10 @@ function encodeSseComment(comment: string): Uint8Array {
 }
 
 async function readJsonBody(c: Context) {
+  // Sync-encrypted workspaces: the route guard has already validated the body and rewritten it to placeholders
+  // plus metadata.sync_enc, so the handler never sees client plaintext.
+  const syncRewrite = getSyncRewrite(c);
+  if (syncRewrite) return syncRewrite.body;
   try {
     return await c.req.json<Record<string, unknown>>();
   } catch {
@@ -6063,6 +6068,7 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/channels/:channelId/threads', 
   const payload = await getDb().begin(async (tx) => {
     const sql = asDbClient(tx);
     const thread = await createFlightDeckPgThread({
+      ...(getSyncRewrite(c)?.recordId ? { id: getSyncRewrite(c)!.recordId } : {}),
       workspaceId: context.workspace.id,
       channel,
       title,
@@ -8038,6 +8044,7 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/channels/:channelId/docs', asy
     const payload = await getDb().begin(async (tx) => {
       const sql = asDbClient(tx);
       const doc = await createFlightDeckPgDoc({
+        ...(getSyncRewrite(c)?.recordId ? { id: getSyncRewrite(c)!.recordId } : {}),
         workspaceId: context.workspace.id,
         channel,
         storageObjectId,
@@ -9409,6 +9416,7 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/docs/:docId/comments', async (
     const payload = await getDb().begin(async (tx) => {
       const sql = asDbClient(tx);
       const comment = await createFlightDeckPgDocComment({
+        ...(getSyncRewrite(c)?.recordId ? { id: getSyncRewrite(c)!.recordId } : {}),
         workspaceId: context.workspace.id,
         doc,
         body: commentBody,
@@ -9690,6 +9698,7 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/channels/:channelId/file-folde
   const payload = await getDb().begin(async (tx) => {
     const sql = asDbClient(tx);
     const folder = await createFlightDeckPgFileFolder({
+      ...(getSyncRewrite(c)?.recordId ? { id: getSyncRewrite(c)!.recordId } : {}),
       workspaceId: context.workspace.id,
       channel,
       title,
@@ -10076,6 +10085,7 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/channels/:channelId/files', as
         }
       }
       const file = await createFlightDeckPgFile({
+        ...(getSyncRewrite(c)?.recordId ? { id: getSyncRewrite(c)!.recordId } : {}),
         workspaceId: context.workspace.id,
         channel,
         storageObjectId,
@@ -10892,6 +10902,7 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/files/:fileId/comments', async
     const payload = await getDb().begin(async (tx) => {
       const sql = asDbClient(tx);
       const created = await createFlightDeckPgFileComment({
+        ...(getSyncRewrite(c)?.recordId ? { id: getSyncRewrite(c)!.recordId } : {}),
         workspaceId: context.workspace.id,
         file,
         fileVersionId,
@@ -11700,6 +11711,7 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/reactions', async (c) => {
   const payload = await getDb().begin(async (tx) => {
     const sql = asDbClient(tx);
     const reaction = await createFlightDeckPgReaction({
+      ...(getSyncRewrite(c)?.envelope ? { syncEnc: getSyncRewrite(c)!.envelope as unknown as Record<string, unknown>, ...(getSyncRewrite(c)!.recordId ? { id: getSyncRewrite(c)!.recordId } : {}) } : {}),
       workspaceId: context.workspace.id,
       target,
       emoji: emoji as FlightDeckPgReactionEmoji,
@@ -14689,7 +14701,8 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/channels/:channelId/tasks', as
   }
 
   const requestId = body.client_request_id === undefined ? '' : String(body.client_request_id).trim();
-  const creationId = requestId ? taskRequestIdentity(context.workspace.id, context.actor.id, requestId) : crypto.randomUUID();
+  const syncCreate = getSyncRewrite(c);
+  const creationId = syncCreate?.recordId ?? (requestId ? taskRequestIdentity(context.workspace.id, context.actor.id, requestId) : crypto.randomUUID());
   const requestHash = taskRequestHash({channel_id:channelId,body});
   const title = String(body.title || '').trim();
   const state = String(body.state || 'new').trim() as FlightDeckPgTaskState;
@@ -15131,7 +15144,8 @@ flightDeckPgRouter.patch('/workspaces/:workspaceId/tasks/:taskId', async (c) => 
       workspaceId: context.workspace.id,
       taskId,
       actorId: context.actor.id,
-      rowVersion: hasTaskRelationships(taskMetadata) || taskMetadata && Object.prototype.hasOwnProperty.call(taskMetadata, 'assigned_to_npub') ? rowVersion : null,
+      // Encrypted content is ciphertext: every sync-encrypted edit is compare-and-set on row_version.
+      rowVersion: getSyncRewrite(c) || hasTaskRelationships(taskMetadata) || taskMetadata && Object.prototype.hasOwnProperty.call(taskMetadata, 'assigned_to_npub') ? rowVersion : null,
       patch: {
         title: body.title === undefined ? undefined : String(body.title).trim(),
         description: body.description === undefined ? undefined : (body.description === null ? null : String(body.description)),
@@ -15456,6 +15470,7 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/tasks/:taskId/comments', async
   const payload = await getDb().begin(async (tx) => {
     const sql = asDbClient(tx);
     const comment = await createFlightDeckPgTaskComment({
+      ...(getSyncRewrite(c)?.recordId ? { id: getSyncRewrite(c)!.recordId } : {}),
       workspaceId: context.workspace.id,
       task,
       body: commentBody,

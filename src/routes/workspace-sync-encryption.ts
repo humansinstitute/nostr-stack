@@ -20,12 +20,20 @@ import {
   serializeSyncEncSummary,
   validateSyncNeutralName,
 } from '../services/workspace-sync-encryption';
+import { matchSyncContentRule, rewriteSyncContentBody, SYNC_STRUCTURAL_WRITES, type SyncRewrite } from '../services/sync-enc-content';
+import { assertSyncEncWriteAllowed } from '../services/workspace-sync-encryption';
 import type { FlightDeckPgPermission } from '../types';
 
 // Routes and fail-closed guard for workspace sync encryption v1.
 // Contract: docs/contract/workspace-sync-encryption-v1.md. Independent of the frozen E1 routes.
 
 export const workspaceSyncEncryptionRouter = new Hono();
+
+/** Context key under which the guard stores the validated rewrite for the typed handler (see readJsonBody). */
+export const SYNC_REWRITE_KEY = 'syncRewrite';
+export function getSyncRewrite(c: Context): SyncRewrite | null {
+  return ((c as unknown as { get: (key: string) => unknown }).get(SYNC_REWRITE_KEY) as SyncRewrite | undefined) ?? null;
+}
 
 const UUID_ANY_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -224,7 +232,9 @@ export function isSyncAllowedWorkspaceRoute(surface: SyncRouteSurface, method: s
     return m === 'OPTIONS' || surface !== 'flightdeck-pg' || !FLIGHT_DECK_SYNC_READ_DENYLIST.some((pattern) => pattern.test(relPath));
   }
   if (surface !== 'flightdeck-pg') return false;
-  return FLIGHT_DECK_SYNC_WRITE_ALLOWLIST.some(([allowedMethod, pattern]) => allowedMethod === m && pattern.test(relPath));
+  if (FLIGHT_DECK_SYNC_WRITE_ALLOWLIST.some(([allowedMethod, pattern]) => allowedMethod === m && pattern.test(relPath))) return true;
+  if (matchSyncContentRule(m, relPath)) return true;
+  return SYNC_STRUCTURAL_WRITES.some(([allowedMethod, pattern]) => allowedMethod === m && pattern.test(relPath));
 }
 
 function isEmptyValue(value: unknown): boolean {
@@ -325,6 +335,13 @@ export function syncEncryptionRouteGuard(surface: SyncRouteSurface, marker: stri
     }
     try {
       checkSyncStructuralBody(method, relPath, parsed);
+      const contentRule = matchSyncContentRule(method, relPath);
+      if (contentRule) {
+        const rewrite = rewriteSyncContentBody(contentRule, parsed);
+        // Stale-epoch and rotation checks run before the handler; envelope-bearing writes only.
+        if (rewrite.envelope) await assertSyncEncWriteAllowed(id!, rewrite.envelope.epoch, getDb());
+        c.set(SYNC_REWRITE_KEY as never, rewrite as never);
+      }
     } catch (error) {
       const mapped = syncEncErrorBody(error);
       if (!mapped) throw error;

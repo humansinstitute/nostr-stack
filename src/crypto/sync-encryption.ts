@@ -22,8 +22,8 @@ export const SYNC_ENC_BLOB_MAGIC = Buffer.from('NSSYNC1\0', 'latin1');
 export const SYNC_ENC_BLOB_HEADER_BYTES = SYNC_ENC_BLOB_MAGIC.length + 4 + SYNC_ENC_NONCE_BYTES;
 export const SYNC_ENC_MAX_EPOCH = 2147483647;
 
-export type SyncEncType = 'message' | 'doc' | 'task' | 'file';
-export const SYNC_ENC_TYPES: readonly SyncEncType[] = ['message', 'doc', 'task', 'file'];
+export type SyncEncType = 'message' | 'doc' | 'task' | 'file' | 'comment' | 'thread' | 'reaction' | 'profile' | 'filemeta' | 'folder';
+export const SYNC_ENC_TYPES: readonly SyncEncType[] = ['message', 'doc', 'task', 'file', 'comment', 'thread', 'reaction', 'profile', 'filemeta', 'folder'];
 
 export type SyncEnvelope = { v: 1; alg: typeof SYNC_ENC_ALG; epoch: number; nonce: string; ct: string };
 
@@ -104,6 +104,12 @@ export function syncAad(input: { workspaceId: string; epoch: number; type: SyncE
   if (!Number.isInteger(input.epoch) || input.epoch < 1) throw new SyncEncError(422, 'invalid_sync_context', 'epoch must be a positive integer');
   if (!input.context || /[\n\r\0]/.test(input.context)) throw new SyncEncError(422, 'invalid_sync_context', 'context is empty or contains control characters');
   return Buffer.from(`${SYNC_ENC_PROTOCOL}\n${input.workspaceId}\n${input.epoch}\n${input.type}\n${input.context}`, 'utf8');
+}
+
+/** Context for records without a channel of their own: comments (parent:comment), reactions (target:reaction), profiles (actor). */
+export function syncPairContext(firstId: string, secondId: string): string {
+  if (!isLowerUuid(firstId) || !isLowerUuid(secondId)) throw new SyncEncError(422, 'invalid_sync_context', 'ids must be lowercase UUIDs');
+  return `${firstId}:${secondId}`;
 }
 
 export function syncRecordContext(channelId: string, recordId: string): string {

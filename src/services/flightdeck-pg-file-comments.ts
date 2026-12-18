@@ -352,6 +352,7 @@ export type CreateFileCommentResult =
 
 export async function createFlightDeckPgFileComment(
   input: {
+    id?: string | null;
     workspaceId: string;
     file: FlightDeckPgFile;
     fileVersionId?: string | null;
@@ -398,6 +399,7 @@ export async function createFlightDeckPgFileComment(
   // Atomic idempotent insert: simultaneous retries with the same client_request_id never abort the transaction.
   const [inserted] = await sql<FlightDeckPgFileCommentRow[]>`
     INSERT INTO flightdeck_pg_file_comments (
+      id,
       workspace_id,
       scope_id,
       channel_id,
@@ -413,6 +415,7 @@ export async function createFlightDeckPgFileComment(
       updated_by_actor_id
     )
     VALUES (
+      COALESCE(${input.id ?? null}::uuid, gen_random_uuid()),
       ${input.workspaceId},
       ${input.file.scope_id},
       ${input.file.channel_id},
