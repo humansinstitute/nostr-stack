@@ -159,3 +159,26 @@ export async function tablesContaining(marker: string): Promise<string[]> {
   return rows.map((row) => row.table_name);
 }
 export { randomUUID };
+
+export async function readStreamFor(path: string, user: TestUser, during: () => Promise<void>, settleMs: number) {
+  const controller = new AbortController();
+  const res = await app.request(`${BASE_URL}${path}`, { headers: { Authorization: authHeader(path, 'GET', user.secret) }, signal: controller.signal });
+  if (res.status !== 200) throw new Error(`stream status ${res.status}`);
+  const reader = res.body!.getReader();
+  const decoder = new TextDecoder();
+  let text = '';
+  const pump = (async () => {
+    for (;;) {
+      const { done, value } = await reader.read().catch(() => ({ done: true, value: undefined }));
+      if (done) return;
+      text += decoder.decode(value);
+    }
+  })();
+  await Bun.sleep(1200);
+  await during();
+  await Bun.sleep(settleMs);
+  controller.abort();
+  await reader.cancel().catch(() => undefined);
+  await Promise.race([pump, Bun.sleep(200)]);
+  return text;
+}

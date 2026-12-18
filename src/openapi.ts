@@ -4997,6 +4997,61 @@ export function buildOpenApiDocument(origin: string) {
           responses: { '200': { description: 'Stored' }, '403': { description: 'permission_denied' }, '409': { description: 'stale_encryption_epoch (epoch is newer than current) or unsupported_crypto_capability' }, '422': { description: 'recipient_not_member, invalid_wrapped_key or validation_error' } },
         },
       },
+      '/api/v4/flightdeck-pg/workspaces/{workspaceId}/sync-encryption/profiles': {
+        get: {
+          tags: ['Flight Deck PG'],
+          security: [{ nip98: [] }],
+          summary: 'List encrypted member display-name envelopes (nstack-sync-v1)',
+          parameters: [{ name: 'workspaceId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+          responses: { '200': { description: '{profiles:[{actor_id,npub,enc,row_version,updated_at}]}; enc is an AAD type=profile envelope, context=<workspace_id>:<actor_id>' }, '409': { description: 'unsupported_crypto_capability (plaintext workspace)' } },
+        },
+      },
+      '/api/v4/flightdeck-pg/workspaces/{workspaceId}/sync-encryption/profiles/{actorId}': {
+        put: {
+          tags: ['Flight Deck PG'],
+          security: [{ nip98: [] }],
+          summary: 'Set a member\'s encrypted display name (compare-and-set on row_version)',
+          description: 'Self, or workspace.manage for others. Creating omits row_version; replacing requires the current row_version (row_version or expected_row_version). The global actor display name is never written. Any clear field is 422 plaintext_write_rejected.',
+          parameters: [{ name: 'workspaceId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }, { name: 'actorId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+          requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['enc'], additionalProperties: false, properties: { enc: { type: 'object' }, row_version: { type: 'integer', minimum: 1 }, expected_row_version: { type: 'integer', minimum: 1 } } } } } },
+          responses: { '200': { description: 'Stored' }, '403': { description: 'permission_denied' }, '409': { description: 'stale_row_version, stale_encryption_epoch, encryption_rotation_required or unsupported_crypto_capability' }, '422': { description: 'plaintext_write_rejected or invalid_sync_envelope' } },
+        },
+      },
+      '/api/v4/flightdeck-pg/workspaces/{workspaceId}/sync-encryption/invites': {
+        post: {
+          tags: ['Flight Deck PG'],
+          security: [{ nip98: [] }],
+          summary: 'Create a confidential out-of-band invitation binding (the invite secret never reaches the server)',
+          description: 'Requires workspace.invite. The client derives wrap and proof key pairs from a random 32-byte secret (see contract 4.10) and sends only the two public keys and the workspace keys NIP-44 wrapped to the wrap public key for every retained epoch 1..current. Rejected while rotation is pending.',
+          parameters: [{ name: 'workspaceId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+          requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['invite_id', 'wrap_pubkey', 'proof_pubkey', 'wraps'], additionalProperties: false, properties: {
+            invite_id: { type: 'string', format: 'uuid' }, wrap_pubkey: { type: 'string', pattern: '^[0-9a-f]{64}$' }, proof_pubkey: { type: 'string', pattern: '^[0-9a-f]{64}$' },
+            wraps: { type: 'array', items: { type: 'object', required: ['epoch', 'wrapped_key'], additionalProperties: false, properties: { epoch: { type: 'integer', minimum: 1 }, wrapped_key: { type: 'string' } } } },
+            expires_at: { type: 'string', format: 'date-time', description: 'Within 14 days; default 7 days' },
+          } } } } },
+          responses: { '201': { description: 'Created' }, '403': { description: 'permission_denied' }, '409': { description: 'invite_id_conflict or encryption_rotation_required' }, '422': { description: 'validation_error or plaintext_write_rejected' } },
+        },
+      },
+      '/api/v4/flightdeck-pg/workspaces/{workspaceId}/sync-encryption/invites/{inviteId}/redeem': {
+        post: {
+          tags: ['Flight Deck PG'],
+          security: [{ nip98: [] }],
+          summary: 'Redeem an invitation with a proof signed by the secret-derived proof key',
+          description: 'The redeemer is authenticated by NIP-98 and need not be a member yet. The body carries a kind 33361 event signed by the derived proof key naming workspace, invite and the redeemer npub. On success the redeemer is enrolled as an ordinary member of the People group under the issuer\'s CURRENT invite authority and receives the wrapped keys. Unknown, expired, revoked, spent-by-another and bad-proof requests all return the same 404 invite_not_found.',
+          parameters: [{ name: 'workspaceId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }, { name: 'inviteId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+          requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['proof'], additionalProperties: false, properties: { proof: { type: 'object' } } } } } },
+          responses: { '200': { description: '{redemption:{wrapper_npub,wrap_pubkey,wraps[],member_created,actor_id}}' }, '404': { description: 'invite_not_found' }, '409': { description: 'encryption_rotation_required' } },
+        },
+      },
+      '/api/v4/flightdeck-pg/workspaces/{workspaceId}/sync-encryption/invites/{inviteId}/revoke': {
+        post: {
+          tags: ['Flight Deck PG'],
+          security: [{ nip98: [] }],
+          summary: 'Revoke an invitation (issuer or workspace.manage)',
+          parameters: [{ name: 'workspaceId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }, { name: 'inviteId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+          responses: { '200': { description: 'Revoked' }, '404': { description: 'invite_not_found' } },
+        },
+      },
       '/api/v4/flightdeck-pg/workspaces/{workspaceId}/sync-encryption/rotate': {
         post: {
           tags: ['Flight Deck PG'],

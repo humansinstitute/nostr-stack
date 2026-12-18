@@ -74,8 +74,6 @@ export const SYNC_CONTENT_RULES: readonly Rule[] = [
     allowed: ['enc', 'row_version', 'expected_row_version', 'parent_folder_id'], pass: ['row_version', 'parent_folder_id'] },
   { surface: 'thread.create', method: 'POST', re: new RegExp(`^/channels/${ID}/threads$`), create: true, column: 'title',
     allowed: ['id', 'enc', 'source_message_id'], pass: ['source_message_id'] },
-  { surface: 'thread.branch', method: 'POST', re: new RegExp(`^/channels/${ID}/threads/${ID}/branches$`), create: true, column: 'title',
-    allowed: ['id', 'enc', 'branch_point_message_id', 'client_request_id'], pass: ['branch_point_message_id', 'client_request_id'] },
   { surface: 'thread.update', method: 'PATCH', re: new RegExp(`^/threads/${ID}$`), create: false, column: 'title',
     allowed: ['enc', 'row_version', 'expected_row_version'], pass: ['row_version'] },
   { surface: 'reaction.create', method: 'POST', re: /^\/reactions$/, create: true, column: 'emoji',

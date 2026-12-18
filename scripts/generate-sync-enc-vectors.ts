@@ -3,7 +3,7 @@
 import { getPublicKey, nip19 } from 'nostr-tools';
 import {
   b64urlEncode, canonicalEnvelopeJson, envelopeDigest, sealBlob, syncAad, syncEncryptWithNonce,
-  syncSignedBody, wrapWorkspaceKey, unwrapWorkspaceKey, type SyncEnvelope,
+  syncSignedBody, wrapWorkspaceKey, unwrapWorkspaceKey, deriveSyncInviteKeys, signSyncInviteProof, type SyncEncType, type SyncEnvelope,
 } from '../src/crypto/sync-encryption';
 import { writeFileSync } from 'node:fs';
 
@@ -37,6 +37,21 @@ const wrapped = wrapWorkspaceKey({ wrapperSecretKey: aliceSk, recipientNpub: bob
 const roundtrip = unwrapWorkspaceKey({ recipientSecretKey: bobSk, wrapperNpub: alice, workspaceId, epoch: 1, wrappedKey: wrapped });
 if (!roundtrip.equals(key)) throw new Error('wrap roundtrip failed');
 
+// Additional record types (same fixed key and nonce; every type has its own AAD so ct differs).
+const taskId = 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff', commentId = 'cccccccc-dddd-4eee-8fff-000000000000';
+const actorId = 'dddddddd-eeee-4fff-8000-111111111111', reactionId = 'eeeeeeee-ffff-4000-8111-222222222222';
+const typed = (type: SyncEncType, context: string, plain: object) => {
+  const plaintext_utf8 = JSON.stringify(plain);
+  const typedAad = syncAad({ workspaceId, epoch: 1, type, context });
+  const sealed = syncEncryptWithNonce(key, Buffer.from(plaintext_utf8, 'utf8'), typedAad, nonce);
+  const env: SyncEnvelope = { v: 1, alg: 'A256GCM', epoch: 1, nonce: b64urlEncode(nonce), ct: b64urlEncode(sealed.ct) };
+  return { type, epoch: 1, context, aad_utf8: typedAad.toString('utf8'), plaintext_utf8, envelope: env };
+};
+const inviteSecret = hex(0x33);
+const inviteId = 'ffffffff-0000-4111-8222-333333333333';
+const inviteKeys = deriveSyncInviteKeys(inviteSecret, workspaceId, inviteId);
+const proof = signSyncInviteProof({ proofSecret: inviteKeys.proofSecret, workspaceId, inviteId, actorNpub: bob, createdAt: 1790000000 });
+
 const out = {
   contract: 'workspace-sync-encryption-v1',
   note: 'Test-only keys and nonces. Never use these values outside tests.',
@@ -60,6 +75,22 @@ const out = {
     plaintext_utf8: `nstack-sync-v1-key\n${workspaceId}\n1\n${b64urlEncode(key)}`,
     nip44_nonce_hex: wrapNonce.toString('hex'), wrapped_key: wrapped,
     note: 'Bob decrypts with his secret key and alice npub; the workspace id and epoch inside must match the route.',
+  },
+  record_types: [
+    typed('task', `${channelId}:${taskId}`, { v: 1, title: 'VECTOR-MARKER task', description: 'VECTOR-MARKER description', metadata: {} }),
+    typed('comment', `${taskId}:${commentId}`, { v: 1, body: 'VECTOR-MARKER comment', metadata: {} }),
+    typed('reaction', `${taskId}:${reactionId}`, { v: 1, emoji: 'party' }),
+    typed('profile', `${workspaceId}:${actorId}`, { v: 1, display_name: 'VECTOR-MARKER name' }),
+    typed('filemeta', `${channelId}:${taskId}`, { v: 1, display_name: 'VECTOR-MARKER.txt', description: null, mime: 'text/plain', size: 24 }),
+    typed('thread', `${channelId}:${commentId}`, { v: 1, title: 'VECTOR-MARKER thread' }),
+    typed('folder', `${channelId}:${actorId}`, { v: 1, title: 'VECTOR-MARKER folder' }),
+    typed('doc', `${channelId}:${reactionId}`, { v: 1, title: 'VECTOR-MARKER doc' }),
+  ],
+  invite: {
+    note: 'Test-only. secret -> HMAC-SHA256(secret, "nstack-sync-v1-invite-<wrap|proof>\\n<workspace_id>\\n<invite_id>") -> secp256k1 secret keys. The proof event is a kind 33361 event signed by the proof key (Schnorr signatures are randomised per library; verify, do not compare bytes).',
+    invite_id: inviteId, secret_hex: inviteSecret.toString('hex'), redeemer_npub: bob,
+    wrap_pubkey: inviteKeys.wrapPubkey, proof_pubkey: inviteKeys.proofPubkey,
+    proof_event_tags: proof.tags, proof_event_kind: proof.kind,
   },
   negative: {
     wrong_epoch_aad_hex: syncAad({ workspaceId, epoch: 2, type: 'message', context: `${channelId}:${messageId}` }).toString('hex'),

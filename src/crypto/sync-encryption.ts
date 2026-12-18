@@ -1,5 +1,5 @@
-import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
-import { nip19, nip44 } from 'nostr-tools';
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes } from 'node:crypto';
+import { finalizeEvent, getPublicKey, nip19, nip44, verifyEvent, type Event as NostrEvent } from 'nostr-tools';
 
 // Workspace sync encryption v1 (contract: docs/contract/workspace-sync-encryption-v1.md).
 //
@@ -264,4 +264,49 @@ export function assertNip44V2Payload(value: unknown, label = 'wrapped_key'): str
 
 export function hexKeyBytes(hex: string): Uint8Array {
   return hexToBytes(hex);
+}
+
+
+// ---------------------------------------------------------------------------
+// Confidential out-of-band invitations
+// ---------------------------------------------------------------------------
+// The inviter generates a 32 byte random secret and shares it out of band (a private message or a URL
+// fragment). Two independent key pairs are derived from it with HMAC-SHA256 under distinct labels: a wrap
+// pair (workspace keys are NIP-44 wrapped to its public key) and a proof pair (its signature proves the
+// redeemer holds the secret). The server stores only the two public keys and the wrapped keys; it never
+// receives the secret, and neither derived key is an account or workspace signer.
+
+export const SYNC_ENC_INVITE_PROOF_KIND = 33361;
+export const SYNC_ENC_INVITE_PROOF_PROTOCOL = 'nstack-sync-v1-invite';
+
+export function deriveSyncInviteKeys(secret: Uint8Array, workspaceId: string, inviteId: string) {
+  if (secret.length !== 32) throw new SyncEncError(422, 'invalid_invite_secret', 'invite secret must be 32 bytes');
+  if (!isLowerUuid(workspaceId) || !isLowerUuid(inviteId)) throw new SyncEncError(422, 'invalid_sync_context', 'workspace and invite ids must be lowercase UUIDs');
+  const derive = (label: string) => new Uint8Array(createHmac('sha256', secret).update(`nstack-sync-v1-invite-${label}\n${workspaceId}\n${inviteId}`).digest());
+  const wrapSecret = derive('wrap');
+  const proofSecret = derive('proof');
+  return { wrapSecret, wrapPubkey: getPublicKey(wrapSecret), proofSecret, proofPubkey: getPublicKey(proofSecret) };
+}
+
+export function signSyncInviteProof(input: { proofSecret: Uint8Array; workspaceId: string; inviteId: string; actorNpub: string; createdAt?: number }): NostrEvent {
+  return finalizeEvent({
+    kind: SYNC_ENC_INVITE_PROOF_KIND,
+    created_at: input.createdAt ?? Math.floor(Date.now() / 1000),
+    tags: [['protocol', SYNC_ENC_INVITE_PROOF_PROTOCOL], ['workspace_id', input.workspaceId], ['invite_id', input.inviteId], ['actor_npub', input.actorNpub]],
+    content: '',
+  }, input.proofSecret);
+}
+
+/** Server-side check of a redemption proof. Returns normally only when it was signed by the invite proof key for this exact actor. */
+export function verifySyncInviteProof(value: unknown, expected: { proofPubkey: string; workspaceId: string; inviteId: string; actorNpub: string; nowSeconds: number }): void {
+  const fail = () => { throw new SyncEncError(403, 'invalid_invite_proof', 'invite proof is invalid'); };
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return fail();
+  const event = value as NostrEvent;
+  let valid = false;
+  try { valid = verifyEvent(event); } catch { valid = false; }
+  if (!valid || event.kind !== SYNC_ENC_INVITE_PROOF_KIND || event.pubkey !== expected.proofPubkey || event.content !== '') return fail();
+  if (Math.abs(expected.nowSeconds - event.created_at) > 600) return fail();
+  const tag = (name: string) => event.tags.find((entry) => entry[0] === name)?.[1];
+  if (tag('protocol') !== SYNC_ENC_INVITE_PROOF_PROTOCOL || tag('workspace_id') !== expected.workspaceId
+    || tag('invite_id') !== expected.inviteId || tag('actor_npub') !== expected.actorNpub) return fail();
 }

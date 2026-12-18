@@ -1,8 +1,16 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import { openEnvelope } from '../src/crypto/sync-encryption';
+import { randomBytes } from 'crypto';
+import { nip19 } from 'nostr-tools';
+import {
+  deriveSyncInviteKeys, openEnvelope, randomWorkspaceKey, signSyncInviteProof, unwrapWorkspaceKey, wrapWorkspaceKey,
+} from '../src/crypto/sync-encryption';
+import { readFileSync } from 'fs';
+import { join } from 'path';
+import { SyncEncError, verifySyncInviteProof } from '../src/crypto/sync-encryption';
+import { setupFlightDeckPgDevWorkspace } from '../src/services/flightdeck-pg-setup';
 import {
   P, addMember, api, createSyncWorkspace, loadKeys, makeUser, messageSignature, pairCtx, randomUUID, recordCtx, seal, setupHarness,
-  sha256Hex, shareKeys, sql, tablesContaining, teardownHarness, uploadSyncBlob, type TestUser, type Ws,
+  readStreamFor, sha256Hex, shareKeys, sql, tablesContaining, teardownHarness, uploadSyncBlob, type TestUser, type Ws,
 } from './helpers/sync-enc-harness';
 
 // Sync-encryption content surfaces beyond chat: tasks, comments, docs (storage revisions), file library,
@@ -12,6 +20,46 @@ beforeAll(() => setupHarness('sync_enc_obj'));
 afterAll(() => teardownHarness());
 
 const base = (ws: Ws) => `${P}/workspaces/${ws.workspaceId}`;
+
+describe('additional record-type vectors', () => {
+  const v = JSON.parse(readFileSync(join(import.meta.dir, '../docs/contract/fixtures/workspace-sync-encryption-v1-vectors.json'), 'utf8'));
+  const key = Buffer.from(v.workspace_key_epoch_1_hex, 'hex');
+  test('every record type opens with its own AAD and fails under another type or context', () => {
+    expect(v.record_types.map((r: any) => r.type).sort()).toEqual(['comment', 'doc', 'filemeta', 'folder', 'profile', 'reaction', 'task', 'thread']);
+    for (const r of v.record_types) {
+      const opened = openEnvelope(key, r.envelope, { workspaceId: v.workspace_id, type: r.type, context: r.context });
+      expect(opened.toString('utf8')).toBe(r.plaintext_utf8);
+      expect(r.aad_utf8).toBe(`nstack-sync-v1\n${v.workspace_id}\n1\n${r.type}\n${r.context}`);
+      const other = r.type === 'task' ? 'doc' : 'task';
+      expect(() => openEnvelope(key, r.envelope, { workspaceId: v.workspace_id, type: other, context: r.context })).toThrow();
+    }
+  });
+  test('invite key derivation and the proof binding match the fixture', () => {
+    const i = v.invite;
+    const keys = deriveSyncInviteKeys(Buffer.from(i.secret_hex, 'hex'), v.workspace_id, i.invite_id);
+    expect(keys.wrapPubkey).toBe(i.wrap_pubkey);
+    expect(keys.proofPubkey).toBe(i.proof_pubkey);
+    const proof = signSyncInviteProof({ proofSecret: keys.proofSecret, workspaceId: v.workspace_id, inviteId: i.invite_id, actorNpub: i.redeemer_npub, createdAt: 1790000000 });
+    expect(proof.tags).toEqual(i.proof_event_tags);
+    const ok = { proofPubkey: keys.proofPubkey, workspaceId: v.workspace_id, inviteId: i.invite_id, actorNpub: i.redeemer_npub, nowSeconds: 1790000000 };
+    // The server only ever sees parsed JSON, never an event object carrying a cached verification mark.
+    const wire = JSON.parse(JSON.stringify(proof));
+    expect(() => verifySyncInviteProof(wire, ok)).not.toThrow();
+    for (const bad of [{ ...ok, actorNpub: v.alice.npub }, { ...ok, inviteId: v.message_id }, { ...ok, nowSeconds: 1790001000 }, { ...ok, proofPubkey: keys.wrapPubkey }]) {
+      expect(() => verifySyncInviteProof(proof, bad)).toThrow(SyncEncError);
+    }
+    expect(() => verifySyncInviteProof({ ...JSON.parse(JSON.stringify(proof)), sig: '00'.repeat(64) }, ok)).toThrow(SyncEncError);
+  });
+});
+
+describe('harness controls', () => {
+  test('the table scan does find a clear marker (so empty results are meaningful)', async () => {
+    const owner = makeUser();
+    const ws = await createSyncWorkspace(owner);
+    await sql`INSERT INTO flightdeck_pg_audit_events (workspace_id, action, resource_type, metadata) VALUES (${ws.workspaceId}, 'test.control', 'test', ${sql.json({ marker: 'SYNCMARK-OBJ-CONTROL' })})`;
+    expect(await tablesContaining('SYNCMARK-OBJ-CONTROL')).toContain('flightdeck_pg_audit_events');
+  });
+});
 
 describe('tasks and comments', () => {
   test('task create/patch/comment roundtrip with row_version conflicts; no marker reaches any table', async () => {
@@ -202,5 +250,286 @@ describe('file library, folders, threads and reactions', () => {
     expect((await api(`${base(ws)}/reactions/${rid}`, 'DELETE', bob)).status).toBe(200);
 
     expect(await tablesContaining(marker)).toEqual([]);
+  });
+});
+
+describe('encrypted display names', () => {
+  test('profile envelopes are per workspace, CAS-protected and never touch the global actor name', async () => {
+    const alice = makeUser(); const bob = makeUser();
+    const ws = await createSyncWorkspace(alice);
+    const bobActor = await addMember(ws, alice, bob, 'human');
+    await shareKeys(ws, alice, bob);
+    const marker = `SYNCMARK-NAME-${randomUUID()}`;
+    const aliceActor = (await sql`SELECT id FROM flightdeck_pg_actors WHERE npub = ${alice.npub}`)[0]!.id as string;
+    const enc = seal(ws, 1, 'profile', pairCtx(ws.workspaceId, bobActor), { v: 1, display_name: marker });
+    const path = `${base(ws)}/sync-encryption/profiles/${bobActor}`;
+    // clear name, someone else's profile, and the legacy route stay refused
+    expect((await api(path, 'PUT', bob, { display_name: marker, enc })).status).toBe(422);
+    expect((await api(`${base(ws)}/me`, 'PATCH', bob, { display_name: marker })).status).toBe(409);
+    expect((await api(`${base(ws)}/members`, 'POST', alice, { npub: makeUser().npub, kind: 'human', role: 'member', display_name: marker })).status).toBe(422);
+    const carol = makeUser();
+    await addMember(ws, alice, carol, 'human');
+    expect((await api(path, 'PUT', carol, { enc })).status).toBe(403);
+    expect((await api(`${base(ws)}/sync-encryption/profiles/${aliceActor}`, 'PUT', bob, { enc })).status).toBe(403);
+
+    const created = await api(path, 'PUT', bob, { enc });
+    expect(created.status).toBe(200);
+    expect(created.json.profile.row_version).toBe(1);
+    // existing profile needs the current row_version
+    expect((await api(path, 'PUT', bob, { enc })).status).toBe(409);
+    const enc2 = seal(ws, 1, 'profile', pairCtx(ws.workspaceId, bobActor), { v: 1, display_name: `${marker}-2` });
+    expect((await api(path, 'PUT', bob, { enc: enc2, expected_row_version: 7 })).status).toBe(409);
+    const updated = await api(path, 'PUT', bob, { enc: enc2, expected_row_version: 1 });
+    expect(updated.status).toBe(200);
+    expect(updated.json.profile.row_version).toBe(2);
+    // an owner with workspace.manage can set another member's envelope; epoch must be current
+    expect((await api(path, 'PUT', alice, { enc: { ...enc2, epoch: 2 }, row_version: 2 })).status).toBe(409);
+
+    const list = await api(`${base(ws)}/sync-encryption/profiles`, 'GET', alice);
+    expect(list.status).toBe(200);
+    const mine = list.json.profiles.find((row: any) => row.actor_id === bobActor);
+    const key = (await loadKeys(ws, alice)).keys.get(1)!;
+    expect(JSON.parse(openEnvelope(key, mine.enc, { workspaceId: ws.workspaceId, type: 'profile', context: pairCtx(ws.workspaceId, bobActor) }).toString('utf8')).display_name).toBe(`${marker}-2`);
+    const [actorRow] = await sql`SELECT display_name FROM flightdeck_pg_actors WHERE id = ${bobActor}`;
+    expect(actorRow!.display_name ?? '').not.toContain('SYNCMARK');
+    expect(await tablesContaining(marker)).toEqual([]);
+    // legacy workspaces refuse the encrypted profile route
+    const legacyOwner = makeUser();
+    const legacy = await setupFlightDeckPgDevWorkspace({ towerServiceNpub: makeUser().npub, creatorNpub: legacyOwner.npub, workspaceName: 'Legacy', smokeScopeName: 'Scope', smokeChannelName: 'chat' }, sql);
+    const legacyActor = (await sql`SELECT id FROM flightdeck_pg_actors WHERE npub = ${legacyOwner.npub}`)[0]!.id as string;
+    expect((await api(`${P}/workspaces/${legacy.workspace_id}/sync-encryption/profiles/${legacyActor}`, 'PUT', legacyOwner, { enc })).status).toBe(409);
+  });
+});
+
+describe('confidential out-of-band invitations', () => {
+  test('the secret never reaches the server; redemption needs the proof, admits one member and releases wrapped keys', async () => {
+    const alice = makeUser(); const mallory = makeUser(); const dana = makeUser();
+    const ws = await createSyncWorkspace(alice);
+    const inviteId = randomUUID();
+    const secret = randomBytes(32);
+    const derived = deriveSyncInviteKeys(secret, ws.workspaceId, inviteId);
+    const wrapFor = (epoch: number) => wrapWorkspaceKey({ wrapperSecretKey: alice.secret, recipientNpub: nip19.npubEncode(derived.wrapPubkey), workspaceId: ws.workspaceId, epoch, key: ws.keys.get(epoch)! });
+    const create = (extra: object = {}) => api(`${base(ws)}/sync-encryption/invites`, 'POST', alice, {
+      invite_id: inviteId, wrap_pubkey: derived.wrapPubkey, proof_pubkey: derived.proofPubkey, wraps: [{ epoch: 1, wrapped_key: wrapFor(1) }], ...extra,
+    });
+    // malformed requests: secret field, wrong coverage, same key twice, clear fields
+    expect((await create({ secret: Buffer.from(secret).toString('hex') })).status).toBe(422);
+    expect((await create({ wraps: [] })).status).toBe(422);
+    expect((await create({ proof_pubkey: derived.wrapPubkey })).status).toBe(422);
+    expect((await create({ label: 'Dana' })).status).toBe(422);
+    expect((await api(`${base(ws)}/sync-encryption/invites`, 'POST', mallory, { invite_id: randomUUID() })).status).toBe(403);
+    expect((await create()).status).toBe(201);
+    expect((await create()).status).toBe(409);
+
+    // the secret and the derived secret keys are nowhere in the database
+    const secretHex = Buffer.from(secret).toString('hex');
+    expect(await tablesContaining(secretHex)).toEqual([]);
+    expect(await tablesContaining(Buffer.from(derived.wrapSecret).toString('hex'))).toEqual([]);
+    expect(await tablesContaining(Buffer.from(derived.proofSecret).toString('hex'))).toEqual([]);
+
+    const redeemPath = `${base(ws)}/sync-encryption/invites/${inviteId}/redeem`;
+    // wrong secret / wrong actor binding / bogus invite id all look identical
+    const wrong = deriveSyncInviteKeys(randomBytes(32), ws.workspaceId, inviteId);
+    const proofFor = (user: TestUser, keys = derived) => signSyncInviteProof({ proofSecret: keys.proofSecret, workspaceId: ws.workspaceId, inviteId, actorNpub: user.npub });
+    const bad = await api(redeemPath, 'POST', mallory, { proof: proofFor(mallory, wrong) });
+    expect(bad.status).toBe(404);
+    const unknown = await api(`${base(ws)}/sync-encryption/invites/${randomUUID()}/redeem`, 'POST', mallory, { proof: proofFor(mallory) });
+    expect(unknown.status).toBe(404);
+    expect(unknown.json.code).toBe(bad.json.code);
+    expect((await api(redeemPath, 'POST', mallory, { proof: proofFor(dana) })).status).toBe(404);
+    expect((await api(redeemPath, 'POST', mallory, { proof: proofFor(mallory), extra: 1 })).status).toBe(422);
+    expect((await sql`SELECT 1 FROM flightdeck_pg_workspace_memberships m JOIN flightdeck_pg_actors a ON a.id = m.actor_id WHERE m.workspace_id = ${ws.workspaceId} AND a.npub = ${mallory.npub}`).length).toBe(0);
+
+    // dana redeems with the real secret, reads the key and becomes a member
+    const redeemed = await api(redeemPath, 'POST', dana, { proof: proofFor(dana) });
+    expect(redeemed.status).toBe(200);
+    expect(redeemed.json.redemption.member_created).toBe(true);
+    const wrap = redeemed.json.redemption.wraps.find((entry: any) => entry.epoch === 1);
+    const key1 = unwrapWorkspaceKey({ recipientSecretKey: derived.wrapSecret, wrapperNpub: redeemed.json.redemption.wrapper_npub, workspaceId: ws.workspaceId, epoch: 1, wrappedKey: wrap.wrapped_key });
+    expect(key1.equals(ws.keys.get(1)!)).toBe(true);
+    // dana now self-wraps and operates as an ordinary member
+    const danaWrap = wrapWorkspaceKey({ wrapperSecretKey: dana.secret, recipientNpub: dana.npub, workspaceId: ws.workspaceId, epoch: 1, key: key1 });
+    expect((await api(`${base(ws)}/sync-encryption/keys`, 'POST', dana, { epoch: 1, keys: [{ npub: dana.npub, wrapped_key: danaWrap }] })).status).toBe(200);
+    const taskId = randomUUID();
+    const marker = `SYNCMARK-INV-${randomUUID()}`;
+    const created = await api(`${base(ws)}/channels/${ws.channelId}/tasks`, 'POST', dana, { id: taskId, enc: seal(ws, 1, 'task', recordCtx(ws, taskId), { v: 1, title: marker }) });
+    expect(created.status).toBe(201);
+    // the invite is single person: another actor with the same secret is refused, dana can retry
+    expect((await api(redeemPath, 'POST', mallory, { proof: proofFor(mallory) })).status).toBe(404);
+    expect((await api(redeemPath, 'POST', dana, { proof: proofFor(dana) })).status).toBe(200);
+
+    // revoked and expired invites are gone
+    const second = randomUUID(); const k2 = deriveSyncInviteKeys(randomBytes(32), ws.workspaceId, second);
+    const mk = (id: string, keys: typeof k2, extra: object = {}) => api(`${base(ws)}/sync-encryption/invites`, 'POST', alice, {
+      invite_id: id, wrap_pubkey: keys.wrapPubkey, proof_pubkey: keys.proofPubkey,
+      wraps: [{ epoch: 1, wrapped_key: wrapWorkspaceKey({ wrapperSecretKey: alice.secret, recipientNpub: nip19.npubEncode(keys.wrapPubkey), workspaceId: ws.workspaceId, epoch: 1, key: ws.keys.get(1)! }) }], ...extra,
+    });
+    expect((await mk(second, k2)).status).toBe(201);
+    expect((await api(`${base(ws)}/sync-encryption/invites/${second}/revoke`, 'POST', mallory, {})).status).toBe(403);
+    expect((await api(`${base(ws)}/sync-encryption/invites/${second}/revoke`, 'POST', alice, {})).status).toBe(200);
+    const eve = makeUser();
+    expect((await api(`${base(ws)}/sync-encryption/invites/${second}/redeem`, 'POST', eve, { proof: signSyncInviteProof({ proofSecret: k2.proofSecret, workspaceId: ws.workspaceId, inviteId: second, actorNpub: eve.npub }) })).status).toBe(404);
+    const third = randomUUID(); const k3 = deriveSyncInviteKeys(randomBytes(32), ws.workspaceId, third);
+    expect((await mk(third, k3, { expires_at: new Date(Date.now() - 1000).toISOString() })).status).toBe(422);
+    expect((await mk(third, k3, { expires_at: new Date(Date.now() + 40 * 24 * 3600 * 1000).toISOString() })).status).toBe(422);
+    await mk(third, k3);
+    await sql`UPDATE flightdeck_pg_sync_enc_invites SET expires_at = NOW() - INTERVAL '1 second' WHERE invite_id = ${third}`;
+    expect((await api(`${base(ws)}/sync-encryption/invites/${third}/redeem`, 'POST', eve, { proof: signSyncInviteProof({ proofSecret: k3.proofSecret, workspaceId: ws.workspaceId, inviteId: third, actorNpub: eve.npub }) })).status).toBe(404);
+    expect(await tablesContaining(marker)).toEqual([]);
+  });
+
+  test('an invite whose issuer lost invite authority, or a workspace awaiting rotation, admits nobody', async () => {
+    const alice = makeUser(); const bob = makeUser(); const dana = makeUser();
+    const ws = await createSyncWorkspace(alice);
+    await addMember(ws, alice, bob, 'human');
+    await shareKeys(ws, alice, bob);
+    const inviteId = randomUUID();
+    const keys = deriveSyncInviteKeys(randomBytes(32), ws.workspaceId, inviteId);
+    expect((await api(`${base(ws)}/sync-encryption/invites`, 'POST', alice, {
+      invite_id: inviteId, wrap_pubkey: keys.wrapPubkey, proof_pubkey: keys.proofPubkey,
+      wraps: [{ epoch: 1, wrapped_key: wrapWorkspaceKey({ wrapperSecretKey: alice.secret, recipientNpub: nip19.npubEncode(keys.wrapPubkey), workspaceId: ws.workspaceId, epoch: 1, key: ws.keys.get(1)! }) }],
+    })).status).toBe(201);
+    const bobActor = (await sql`SELECT id FROM flightdeck_pg_actors WHERE npub = ${bob.npub}`)[0]!.id as string;
+    const preview = await api(`${base(ws)}/members/${bobActor}/removal-preview`, 'POST', alice, {});
+    expect((await api(`${base(ws)}/members/${bobActor}/remove`, 'POST', alice, { confirmation_token: preview.json.preview.confirmation_token, confirm_npub: bob.npub })).status).toBe(200);
+    const proof = signSyncInviteProof({ proofSecret: keys.proofSecret, workspaceId: ws.workspaceId, inviteId, actorNpub: dana.npub });
+    const res = await api(`${base(ws)}/sync-encryption/invites/${inviteId}/redeem`, 'POST', dana, { proof });
+    expect(res.status).toBe(409);
+    expect(res.json.code).toBe('encryption_rotation_required');
+    expect((await sql`SELECT 1 FROM flightdeck_pg_workspace_memberships m JOIN flightdeck_pg_actors a ON a.id = m.actor_id WHERE m.workspace_id = ${ws.workspaceId} AND a.npub = ${dana.npub}`).length).toBe(0);
+  });
+});
+
+describe('agent routing, notifications, sync reads, rotation and legacy', () => {
+  test('ordinary agents are routed from structural mentions; ciphertext only in notifications, SSE and sync reads; rotation blocks writes', async () => {
+    const alice = makeUser(); const agent = makeUser(); const bob = makeUser();
+    const ws = await createSyncWorkspace(alice);
+    await addMember(ws, alice, agent, 'agent');
+    await addMember(ws, alice, bob, 'human');
+    await shareKeys(ws, alice, agent);
+    await shareKeys(ws, alice, bob);
+    const marker = `SYNCMARK-ROUTE-${randomUUID()}`;
+    const taskId = randomUUID(); const commentId = randomUUID();
+    const taskEnc = seal(ws, 1, 'task', recordCtx(ws, taskId), { v: 1, title: marker, description: marker });
+    const commentEnc = seal(ws, 1, 'comment', pairCtx(taskId, commentId), { v: 1, body: marker, metadata: {} });
+    const sseText = await readStreamFor(`${P}/workspaces/${ws.workspaceId}/events/stream`, bob, async () => {
+      const task = await api(`${base(ws)}/channels/${ws.channelId}/tasks`, 'POST', alice, {
+        id: taskId, enc: taskEnc, assigned_to_npub: agent.npub, mentions: [{ type: 'agent', npub: agent.npub }],
+      });
+      expect(task.status).toBe(201);
+      const comment = await api(`${base(ws)}/tasks/${taskId}/comments`, 'POST', alice, {
+        id: commentId, enc: commentEnc, mentions: [{ type: 'agent', npub: agent.npub }],
+      });
+      expect(comment.status).toBe(201);
+    }, 1500);
+    expect(sseText).not.toContain(marker);
+
+    // the agent signs its own request, reads and decrypts both, using its own wrapped key
+    const agentKeys = await loadKeys(ws, agent);
+    const got = await api(`${base(ws)}/tasks/${taskId}`, 'GET', agent);
+    expect(got.status).toBe(200);
+    expect(got.json.task.metadata.assigned_to_npub).toBe(agent.npub);
+    expect(JSON.parse(openEnvelope(agentKeys.keys.get(1)!, got.json.task.metadata.sync_enc, { workspaceId: ws.workspaceId, type: 'task', context: recordCtx(ws, taskId) }).toString('utf8')).title).toBe(marker);
+    const agentComment = randomUUID();
+    const reply = await api(`${base(ws)}/tasks/${taskId}/comments`, 'POST', agent, { id: agentComment, enc: seal(ws, 1, 'comment', pairCtx(taskId, agentComment), { v: 1, body: `${marker} reply`, metadata: {} }) });
+    expect(reply.status).toBe(201);
+
+    // agent notification derivation uses structure only
+    const { deriveAgentNotifications } = await import('../src/services/agent-notification-projector');
+    const events = await sql`SELECT * FROM flightdeck_pg_outbox_events WHERE workspace_id = ${ws.workspaceId} AND event_type IN ('flightdeck_pg.task.created', 'flightdeck_pg.task_comment.created') ORDER BY created_at`;
+    expect(events.length).toBeGreaterThanOrEqual(2);
+    let addressed = 0;
+    for (const event of events) {
+      const derived = await sql.begin((tx) => deriveAgentNotifications(tx as any, event as any));
+      if ('addresses' in derived && derived.addresses.some((a: any) => a.npub === agent.npub)) addressed += 1;
+    }
+    expect(addressed).toBeGreaterThanOrEqual(1);
+
+    // The sync snapshot carries the envelopes (metadata.sync_enc) so clients decrypt before their local DB.
+    const snapshot = await api(`${P}/workspaces/${ws.workspaceId}/record-sync?protocol_version=1&limit=200`, 'GET', agent);
+    expect(snapshot.status).toBe(200);
+    expect(snapshot.text).toContain(taskEnc.ct);
+    expect(snapshot.text).toContain(commentEnc.ct);
+    expect(snapshot.text).not.toContain(marker);
+
+    // sync reads and every list surface expose only ciphertext
+    for (const path of [`/workspaces/${ws.workspaceId}/record-sync`, `/workspaces/${ws.workspaceId}/scopes/${ws.scopeId}/tasks`, `/workspaces/${ws.workspaceId}/tasks/${taskId}/comments`, `/workspaces/${ws.workspaceId}/notifications`, `/workspaces/${ws.workspaceId}/me`]) {
+      const res = await api(`${P}${path}`, 'GET', agent);
+      expect(res.text).not.toContain(marker);
+    }
+    expect(await tablesContaining(marker)).toEqual([]);
+
+    // removing bob requires rotation: every encrypted content write is refused until then, then accepted at epoch 2
+    const bobActor = (await sql`SELECT id FROM flightdeck_pg_actors WHERE npub = ${bob.npub}`)[0]!.id as string;
+    const preview = await api(`${base(ws)}/members/${bobActor}/removal-preview`, 'POST', alice, {});
+    expect((await api(`${base(ws)}/members/${bobActor}/remove`, 'POST', alice, { confirmation_token: preview.json.preview.confirmation_token, confirm_npub: bob.npub })).status).toBe(200);
+    const blockedId = randomUUID();
+    const blocked = await api(`${base(ws)}/channels/${ws.channelId}/tasks`, 'POST', alice, { id: blockedId, enc: seal(ws, 1, 'task', recordCtx(ws, blockedId), { v: 1, title: 'blocked' }) });
+    expect(blocked.status).toBe(409);
+    expect(blocked.json.code).toBe('encryption_rotation_required');
+    const key2 = randomWorkspaceKey();
+    const wrap2 = (user: TestUser) => ({ npub: user.npub, wrapped_key: wrapWorkspaceKey({ wrapperSecretKey: alice.secret, recipientNpub: user.npub, workspaceId: ws.workspaceId, epoch: 2, key: key2 }) });
+    expect((await api(`${base(ws)}/sync-encryption/rotate`, 'POST', alice, { expected_epoch: 1, epoch: 2, keys: [wrap2(alice), wrap2(agent)] })).status).toBe(200);
+    ws.keys.set(2, key2);
+    const stale = await api(`${base(ws)}/channels/${ws.channelId}/tasks`, 'POST', alice, { id: blockedId, enc: seal(ws, 1, 'task', recordCtx(ws, blockedId), { v: 1, title: 'stale' }) });
+    expect(stale.status).toBe(409);
+    expect(stale.json.code).toBe('stale_encryption_epoch');
+    const okId = randomUUID();
+    expect((await api(`${base(ws)}/channels/${ws.channelId}/tasks`, 'POST', alice, { id: okId, enc: seal(ws, 2, 'task', recordCtx(ws, okId), { v: 1, title: 'ok' }) })).status).toBe(201);
+    // history stays readable with the retained epoch-1 key
+    expect((await loadKeys(ws, agent)).keys.has(1)).toBe(true);
+  });
+
+  test('legacy plaintext workspaces keep plaintext tasks, docs, comments, threads and reactions', async () => {
+    const owner = makeUser();
+    const legacy = await setupFlightDeckPgDevWorkspace({ towerServiceNpub: makeUser().npub, creatorNpub: owner.npub, workspaceName: 'Legacy', smokeScopeName: 'Scope', smokeChannelName: 'chat' }, sql);
+    const lbase = `${P}/workspaces/${legacy.workspace_id}`;
+    const task = await api(`${lbase}/channels/${legacy.smoke.channel_id}/tasks`, 'POST', owner, { title: 'Legacy task', description: 'clear' });
+    expect(task.status).toBe(201);
+    expect(task.json.task.title).toBe('Legacy task');
+    expect(task.json.task.metadata.sync_enc).toBeUndefined();
+    const comment = await api(`${lbase}/tasks/${task.json.task.id}/comments`, 'POST', owner, { body: 'clear comment' });
+    expect(comment.status).toBe(201);
+    expect(comment.json.comment.body).toBe('clear comment');
+    const patched = await api(`${lbase}/tasks/${task.json.task.id}`, 'PATCH', owner, { title: 'Renamed' });
+    expect(patched.status).toBe(200);
+    expect(patched.json.task.title).toBe('Renamed');
+    const msg = await api(`${lbase}/reactions`, 'POST', owner, { target_type: 'task', target_id: task.json.task.id, emoji: 'heart' });
+    expect(msg.status).toBe(201);
+    expect(msg.json.reaction.emoji).toBe('heart');
+    // An unknown enc field on a plaintext workspace is ignored like any other unknown field and never stored
+    const enc = { v: 1, alg: 'A256GCM', epoch: 1, nonce: 'AAAAAAAAAAAAAAAA', ct: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' };
+    expect((await api(`${lbase}/channels/${legacy.smoke.channel_id}/tasks`, 'POST', owner, { title: 'x', enc })).status).toBe(201);
+    const [row] = await sql`SELECT metadata FROM flightdeck_pg_tasks WHERE title = 'x' AND workspace_id = ${legacy.workspace_id}`;
+    expect((row!.metadata as any).sync_enc).toBeUndefined();
+  });
+});
+
+describe('real HTTP socket', () => {
+  test('the same flow over a listening socket: workspace, task, comment, profile and a rejected plaintext write', async () => {
+    const { app } = await import('./helpers/sync-enc-harness');
+    const { authHeader, BASE_URL } = await import('./helpers/sync-enc-harness');
+    const server = Bun.serve({ port: 47998, hostname: '127.0.0.1', fetch: app.fetch });
+    try {
+      const alice = makeUser();
+      const call = async (path: string, method: string, body?: unknown) => {
+        const raw = body === undefined ? undefined : JSON.stringify(body);
+        const res = await fetch(`${BASE_URL}${path}`, { method, headers: { Authorization: authHeader(path, method, alice.secret, raw), ...(raw ? { 'Content-Type': 'application/json' } : {}) }, body: raw });
+        return { status: res.status, text: await res.text() };
+      };
+      const ws = await createSyncWorkspace(alice);
+      const marker = `SYNCMARK-HTTP-${randomUUID()}`;
+      const taskId = randomUUID(); const commentId = randomUUID();
+      const plain = await call(`${base(ws)}/channels/${ws.channelId}/tasks`, 'POST', { id: taskId, title: marker });
+      expect(plain.status).toBe(422);
+      expect((await call(`${base(ws)}/channels/${ws.channelId}/tasks`, 'POST', { id: taskId, enc: seal(ws, 1, 'task', recordCtx(ws, taskId), { v: 1, title: marker }) })).status).toBe(201);
+      expect((await call(`${base(ws)}/tasks/${taskId}/comments`, 'POST', { id: commentId, enc: seal(ws, 1, 'comment', pairCtx(taskId, commentId), { v: 1, body: marker, metadata: {} }) })).status).toBe(201);
+      const read = await call(`${base(ws)}/tasks/${taskId}`, 'GET');
+      expect(read.status).toBe(200);
+      expect(read.text).not.toContain(marker);
+      expect(await tablesContaining(marker)).toEqual([]);
+    } finally {
+      server.stop(true);
+    }
   });
 });

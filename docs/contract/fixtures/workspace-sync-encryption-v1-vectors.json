@@ -50,6 +50,147 @@
     "wrapped_key": "AgkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJ+X8wtUpEiPdrk4WpQmM0AX/+rolS9CoUep0u2LkYyqMf40ghkHk20mGS/sgZ2DSeub+njYnLTaIBZb9H5EpwzQgI6x7DVRdPmDuORmxPBNDUov5k1YMUxevwwt/tNHW4vab2DPjNkMGXKmvnYQiKkQFG26IGvKvxzgYZxbJnY670XkW7DCVo/4uR0XggiTtY3esCXyK0HO3bf3PCmadBtJ8d",
     "note": "Bob decrypts with his secret key and alice npub; the workspace id and epoch inside must match the route."
   },
+  "record_types": [
+    {
+      "type": "task",
+      "epoch": 1,
+      "context": "11111111-2222-4333-8444-555555555555:bbbbbbbb-cccc-4ddd-8eee-ffffffffffff",
+      "aad_utf8": "nstack-sync-v1\n6f1f7c2e-3b4a-4c5d-8e9f-0a1b2c3d4e5f\n1\ntask\n11111111-2222-4333-8444-555555555555:bbbbbbbb-cccc-4ddd-8eee-ffffffffffff",
+      "plaintext_utf8": "{\"v\":1,\"title\":\"VECTOR-MARKER task\",\"description\":\"VECTOR-MARKER description\",\"metadata\":{}}",
+      "envelope": {
+        "v": 1,
+        "alg": "A256GCM",
+        "epoch": 1,
+        "nonce": "BwcHBwcHBwcHBwcH",
+        "ct": "A8Arjo_AXtlXPZhcuHkcXqMfTGmyh2UIISZ0FkgNbBVcgzj8VtcQPiSELPiu9g87pFWdf2maqQ7SKBhvQFNgmkDxyK3bq-dXzbwSOrggdHhCSVE3NQw42JUMYrvb-GKeSPHc0cx-3h4j61jl"
+      }
+    },
+    {
+      "type": "comment",
+      "epoch": 1,
+      "context": "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff:cccccccc-dddd-4eee-8fff-000000000000",
+      "aad_utf8": "nstack-sync-v1\n6f1f7c2e-3b4a-4c5d-8e9f-0a1b2c3d4e5f\n1\ncomment\nbbbbbbbb-cccc-4ddd-8eee-ffffffffffff:cccccccc-dddd-4eee-8fff-000000000000",
+      "plaintext_utf8": "{\"v\":1,\"body\":\"VECTOR-MARKER comment\",\"metadata\":{}}",
+      "envelope": {
+        "v": 1,
+        "alg": "A256GCM",
+        "epoch": 1,
+        "nonce": "BwcHBwcHBwcHBwcH",
+        "ct": "A8Arjo_AXtlBO4hJ_2EEKrAZW3Kv-AUEMj96ATpOdxlCjXSkVp9XICKCJOy76wF3vBTCVLiplXcgvlv8LXSo2dE641c"
+      }
+    },
+    {
+      "type": "reaction",
+      "epoch": 1,
+      "context": "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff:eeeeeeee-ffff-4000-8111-222222222222",
+      "aad_utf8": "nstack-sync-v1\n6f1f7c2e-3b4a-4c5d-8e9f-0a1b2c3d4e5f\n1\nreaction\nbbbbbbbb-cccc-4ddd-8eee-ffffffffffff:eeeeeeee-ffff-4000-8111-222222222222",
+      "plaintext_utf8": "{\"v\":1,\"emoji\":\"party\"}",
+      "envelope": {
+        "v": 1,
+        "alg": "A256GCM",
+        "epoch": 1,
+        "nonce": "BwcHBwcHBwcHBwcH",
+        "ct": "A8Arjo_AXtlGOYNatHkcXoU7fUmE9zUEtu2KNH_mROGOKiDK6Hfz"
+      }
+    },
+    {
+      "type": "profile",
+      "epoch": 1,
+      "context": "6f1f7c2e-3b4a-4c5d-8e9f-0a1b2c3d4e5f:dddddddd-eeee-4fff-8000-111111111111",
+      "aad_utf8": "nstack-sync-v1\n6f1f7c2e-3b4a-4c5d-8e9f-0a1b2c3d4e5f\n1\nprofile\n6f1f7c2e-3b4a-4c5d-8e9f-0a1b2c3d4e5f:dddddddd-eeee-4fff-8000-111111111111",
+      "plaintext_utf8": "{\"v\":1,\"display_name\":\"VECTOR-MARKER name\"}",
+      "envelope": {
+        "v": 1,
+        "alg": "A256GCM",
+        "epoch": 1,
+        "nonce": "BwcHBwcHBwcHBwcH",
+        "ct": "A8Arjo_AXtlHPZ9AsTpfI5s7Yljf72oTJTdrHEgAVTV9o1-CVN0UICLUOMceBFl4UlZJ2nxEiH8_kO8"
+      }
+    },
+    {
+      "type": "filemeta",
+      "epoch": 1,
+      "context": "11111111-2222-4333-8444-555555555555:bbbbbbbb-cccc-4ddd-8eee-ffffffffffff",
+      "aad_utf8": "nstack-sync-v1\n6f1f7c2e-3b4a-4c5d-8e9f-0a1b2c3d4e5f\n1\nfilemeta\n11111111-2222-4333-8444-555555555555:bbbbbbbb-cccc-4ddd-8eee-ffffffffffff",
+      "plaintext_utf8": "{\"v\":1,\"display_name\":\"VECTOR-MARKER.txt\",\"description\":null,\"mime\":\"text/plain\",\"size\":24}",
+      "envelope": {
+        "v": 1,
+        "alg": "A256GCM",
+        "epoch": 1,
+        "nonce": "BwcHBwcHBwcHBwcH",
+        "ct": "A8Arjo_AXtlHPZ9AsTpfI5s7Yljf72oTJTdrHEgAVTV9o1-CWscNOWXaZ-y_7AMn7x_LQEO333vucDlCPjpIoQ3wj-SaretfzfoNOPtlODcLH0M6Lh17wJ1DYpx8aCSvEDLGvgtQbqHjKD8"
+      }
+    },
+    {
+      "type": "thread",
+      "epoch": 1,
+      "context": "11111111-2222-4333-8444-555555555555:cccccccc-dddd-4eee-8fff-000000000000",
+      "aad_utf8": "nstack-sync-v1\n6f1f7c2e-3b4a-4c5d-8e9f-0a1b2c3d4e5f\n1\nthread\n11111111-2222-4333-8444-555555555555:cccccccc-dddd-4eee-8fff-000000000000",
+      "plaintext_utf8": "{\"v\":1,\"title\":\"VECTOR-MARKER thread\"}",
+      "envelope": {
+        "v": 1,
+        "alg": "A256GCM",
+        "epoch": 1,
+        "nonce": "BwcHBwcHBwcHBwcH",
+        "ct": "A8Arjo_AXtlXPZhcuHkcXqMfTGmyh2UIISZ0FkgNbBxdjXu0Vs5wGvpN0qhZNMHZ0mg6qNSZ"
+      }
+    },
+    {
+      "type": "folder",
+      "epoch": 1,
+      "context": "11111111-2222-4333-8444-555555555555:dddddddd-eeee-4fff-8000-111111111111",
+      "aad_utf8": "nstack-sync-v1\n6f1f7c2e-3b4a-4c5d-8e9f-0a1b2c3d4e5f\n1\nfolder\n11111111-2222-4333-8444-555555555555:dddddddd-eeee-4fff-8000-111111111111",
+      "plaintext_utf8": "{\"v\":1,\"title\":\"VECTOR-MARKER folder\"}",
+      "envelope": {
+        "v": 1,
+        "alg": "A256GCM",
+        "epoch": 1,
+        "nonce": "BwcHBwcHBwcHBwcH",
+        "ct": "A8Arjo_AXtlXPZhcuHkcXqMfTGmyh2UIISZ0FkgNfhtDjH-iVs5HGbT8S0UeXO-x0Aoro1pR"
+      }
+    },
+    {
+      "type": "doc",
+      "epoch": 1,
+      "context": "11111111-2222-4333-8444-555555555555:eeeeeeee-ffff-4000-8111-222222222222",
+      "aad_utf8": "nstack-sync-v1\n6f1f7c2e-3b4a-4c5d-8e9f-0a1b2c3d4e5f\n1\ndoc\n11111111-2222-4333-8444-555555555555:eeeeeeee-ffff-4000-8111-222222222222",
+      "plaintext_utf8": "{\"v\":1,\"title\":\"VECTOR-MARKER doc\"}",
+      "envelope": {
+        "v": 1,
+        "alg": "A256GCM",
+        "epoch": 1,
+        "nonce": "BwcHBwcHBwcHBwcH",
+        "ct": "A8Arjo_AXtlXPZhcuHkcXqMfTGmyh2UIISZ0FkgNfBtMymfLsNfibCWqefvhBrwj6Ghb"
+      }
+    }
+  ],
+  "invite": {
+    "note": "Test-only. secret -> HMAC-SHA256(secret, \"nstack-sync-v1-invite-<wrap|proof>\\n<workspace_id>\\n<invite_id>\") -> secp256k1 secret keys. The proof event is a kind 33361 event signed by the proof key (Schnorr signatures are randomised per library; verify, do not compare bytes).",
+    "invite_id": "ffffffff-0000-4111-8222-333333333333",
+    "secret_hex": "3333333333333333333333333333333333333333333333333333333333333333",
+    "redeemer_npub": "npub1gekhljh9v0jukzdq6xrshdvqx3yqgctc0xs5jjw0yg597xaw8uns47vduw",
+    "wrap_pubkey": "cc098f298cb813d6c68c8b994146dd37d5594108834e63ae0a68dc453b4a01f3",
+    "proof_pubkey": "b48f8730c4b58f8ad9ae5615b5b47373094cc99b6a69e0c3352a75733582f2cd",
+    "proof_event_tags": [
+      [
+        "protocol",
+        "nstack-sync-v1-invite"
+      ],
+      [
+        "workspace_id",
+        "6f1f7c2e-3b4a-4c5d-8e9f-0a1b2c3d4e5f"
+      ],
+      [
+        "invite_id",
+        "ffffffff-0000-4111-8222-333333333333"
+      ],
+      [
+        "actor_npub",
+        "npub1gekhljh9v0jukzdq6xrshdvqx3yqgctc0xs5jjw0yg597xaw8uns47vduw"
+      ]
+    ],
+    "proof_event_kind": 33361
+  },
   "negative": {
     "wrong_epoch_aad_hex": "6e737461636b2d73796e632d76310a36663166376332652d336234612d346335642d386539662d3061316232633364346535660a320a6d6573736167650a31313131313131312d323232322d343333332d383434342d3535353535353535353535353a61616161616161612d626262622d346363632d386464642d656565656565656565656565",
     "wrong_type_aad_hex": "6e737461636b2d73796e632d76310a36663166376332652d336234612d346335642d386539662d3061316232633364346535660a310a646f630a31313131313131312d323232322d343333332d383434342d3535353535353535353535353a61616161616161612d626262622d346363632d386464642d656565656565656565656565",
