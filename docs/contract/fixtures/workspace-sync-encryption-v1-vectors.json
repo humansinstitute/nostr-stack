@@ -1,0 +1,58 @@
+{
+  "contract": "workspace-sync-encryption-v1",
+  "note": "Test-only keys and nonces. Never use these values outside tests.",
+  "workspace_id": "6f1f7c2e-3b4a-4c5d-8e9f-0a1b2c3d4e5f",
+  "channel_id": "11111111-2222-4333-8444-555555555555",
+  "message_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+  "object_id": "99999999-8888-4777-8666-555555555555",
+  "alice": {
+    "secret_key_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+    "npub": "npub1fu64hh9hes90w2808n8tjc2ajp5yhddjef0ctx4s7zmsgp6cwx4qgy4eg9"
+  },
+  "bob": {
+    "secret_key_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+    "npub": "npub1gekhljh9v0jukzdq6xrshdvqx3yqgctc0xs5jjw0yg597xaw8uns47vduw"
+  },
+  "workspace_key_epoch_1_hex": "4242424242424242424242424242424242424242424242424242424242424242",
+  "message": {
+    "type": "message",
+    "epoch": 1,
+    "context": "11111111-2222-4333-8444-555555555555:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+    "aad_utf8": "nstack-sync-v1\n6f1f7c2e-3b4a-4c5d-8e9f-0a1b2c3d4e5f\n1\nmessage\n11111111-2222-4333-8444-555555555555:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+    "aad_hex": "6e737461636b2d73796e632d76310a36663166376332652d336234612d346335642d386539662d3061316232633364346535660a310a6d6573736167650a31313131313131312d323232322d343333332d383434342d3535353535353535353535353a61616161616161612d626262622d346363632d386464642d656565656565656565656565",
+    "plaintext_utf8": "{\"v\":1,\"body\":\"VECTOR-MARKER hello é 🙂\",\"metadata\":{}}",
+    "nonce_hex": "070707070707070707070707",
+    "envelope": {
+      "v": 1,
+      "alg": "A256GCM",
+      "epoch": 1,
+      "nonce": "BwcHBwcHBwcHBwcH",
+      "ct": "A8Arjo_AXtlBO4hJ_2EEKrAZW3Kv-AUEMj96ATpFfRhDhzoT3ZOF0t50Z6T48gUh5wveXU37xzr9eD7_BigiR47n5JLjXzXush8"
+    },
+    "canonical_envelope_json": "{\"v\":1,\"alg\":\"A256GCM\",\"epoch\":1,\"nonce\":\"BwcHBwcHBwcHBwcH\",\"ct\":\"A8Arjo_AXtlBO4hJ_2EEKrAZW3Kv-AUEMj96ATpFfRhDhzoT3ZOF0t50Z6T48gUh5wveXU37xzr9eD7_BigiR47n5JLjXzXush8\"}",
+    "envelope_sha256": "4093049b1c8ad310310171a7b3b809221a041985878059ad79531e8394fb1378",
+    "signed_body": "nstack-sync-v1:4093049b1c8ad310310171a7b3b809221a041985878059ad79531e8394fb1378"
+  },
+  "file_blob": {
+    "type": "file",
+    "epoch": 1,
+    "context": "99999999-8888-4777-8666-555555555555",
+    "plaintext_utf8": "VECTOR-FILE-MARKER bytes",
+    "blob_hex": "4e5353594e433100000000010707070707070707070707072ea71ef8faa35fbd6a18a91d901a7437b0082f5f84a12d366b5b81a93d59f1944c9a6c3fcff69e04",
+    "layout": "magic 8 bytes ASCII NSSYNC1 then 0x00 | epoch u32 big-endian | nonce 12 bytes | ciphertext || 16-byte tag"
+  },
+  "key_wrap": {
+    "wrapper": "alice",
+    "recipient": "bob",
+    "epoch": 1,
+    "plaintext_utf8": "nstack-sync-v1-key\n6f1f7c2e-3b4a-4c5d-8e9f-0a1b2c3d4e5f\n1\nQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI",
+    "nip44_nonce_hex": "0909090909090909090909090909090909090909090909090909090909090909",
+    "wrapped_key": "AgkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJ+X8wtUpEiPdrk4WpQmM0AX/+rolS9CoUep0u2LkYyqMf40ghkHk20mGS/sgZ2DSeub+njYnLTaIBZb9H5EpwzQgI6x7DVRdPmDuORmxPBNDUov5k1YMUxevwwt/tNHW4vab2DPjNkMGXKmvnYQiKkQFG26IGvKvxzgYZxbJnY670XkW7DCVo/4uR0XggiTtY3esCXyK0HO3bf3PCmadBtJ8d",
+    "note": "Bob decrypts with his secret key and alice npub; the workspace id and epoch inside must match the route."
+  },
+  "negative": {
+    "wrong_epoch_aad_hex": "6e737461636b2d73796e632d76310a36663166376332652d336234612d346335642d386539662d3061316232633364346535660a320a6d6573736167650a31313131313131312d323232322d343333332d383434342d3535353535353535353535353a61616161616161612d626262622d346363632d386464642d656565656565656565656565",
+    "wrong_type_aad_hex": "6e737461636b2d73796e632d76310a36663166376332652d336234612d346335642d386539662d3061316232633364346535660a310a646f630a31313131313131312d323232322d343333332d383434342d3535353535353535353535353a61616161616161612d626262622d346363632d386464642d656565656565656565656565",
+    "note": "Decrypting the message envelope with either AAD above MUST fail authentication."
+  }
+}

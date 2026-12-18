@@ -58,6 +58,7 @@ Before NStack development that affects app integration, namespaces, authenticati
 - record sync/fetch/summary: `src/routes/records.ts`, `src/services/records.ts`
 - SSE real-time updates: `src/routes/stream.ts`, `src/sse-hub.ts`
 - storage ACLs and blob metadata: `src/routes/storage.ts`, `src/services/storage.ts`
+- optional sync encryption (`nstack-sync-v1`, fresh workspaces only, independent of frozen E1; server stores opaque envelopes and wrapped keys, never keys): `src/crypto/sync-encryption.ts`, `src/services/workspace-sync-encryption.ts`, `src/services/workspace-sync-presence.ts`, `src/routes/workspace-sync-encryption.ts` (routes plus fail-closed guard), `src/schema/workspace-sync-encryption-v1.sql`, contract `docs/contract/workspace-sync-encryption-v1.md`, vectors `docs/contract/fixtures/workspace-sync-encryption-v1-vectors.json`
 - admin and table viewer: `src/routes/admin.ts`, `src/admin-token.ts`
 - invited onboarding, capped invitations and funded provisioning: `src/routes/onboarding.ts`, `src/services/onboarding.ts`, `src/schema/onboarding-v1.ts`, contract `docs/contract/onboarding-v1.md`
 - shared funding settlement, Stripe refund/dispute reconciliation, checkout terminal holds and the provider-neutral Lightning port: `src/services/hosting-funding.ts`, `src/services/hosting-stripe.ts`, `src/services/hosting-lightning.ts`, `src/schema/hosting-funding-v1.ts`, contract `docs/contract/funding-reversals-v1.md`
