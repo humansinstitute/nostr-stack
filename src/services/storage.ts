@@ -1,4 +1,5 @@
 import { isE1EncryptedWorkspace } from './workspace-e1-presence';
+import { isSyncEncryptedWorkspace } from './workspace-sync-presence';
 import { createHash } from 'crypto';
 import { getDb } from '../db';
 import { config } from '../config';
@@ -190,11 +191,18 @@ export async function isE1BoundStorageObject(row: Pick<V4StorageObject, 'pg_work
   return row.pg_workspace_id ? isE1EncryptedWorkspace(row.pg_workspace_id) : false;
 }
 
+/** Objects bound to a sync-encrypted workspace: bytes must be an NSSYNC1 container at the current epoch. */
+export async function isSyncBoundStorageObject(row: Pick<V4StorageObject, 'pg_workspace_id'>): Promise<boolean> {
+  return row.pg_workspace_id ? isSyncEncryptedWorkspace(row.pg_workspace_id) : false;
+}
+
 export async function getStorageUploadUrl(objectId: string): Promise<string | null> {
   const row = await getStorageObject(objectId);
   if (!row || row.core_resource_bound || row.completed_at || row.registered_app_npub) return null;
   // A direct S3 bearer PUT would bypass E1 byte validation; E1 uploads use the API PUT.
   if (await isE1BoundStorageObject(row)) return null;
+  // Same for sync-encrypted workspaces: bytes are validated on the API PUT.
+  if (await isSyncBoundStorageObject(row)) return null;
 
   const publicEndpoint = config.storage.s3PublicEndpoint;
   if (!publicEndpoint) return null;

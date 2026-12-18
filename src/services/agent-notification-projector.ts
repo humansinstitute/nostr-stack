@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { getDb } from '../db';
 import { type Sql, MAX_INTAKE_ATTEMPTS, isUuid } from './notification-core';
 import { AGENT_ORIGIN_METADATA_KEY, storedSignatureBindsRevision } from './flightdeck-pg-message-signatures';
+import { parseSyncEnvelope, syncSignedBody } from '../crypto/sync-encryption';
 
 /**
  * Strict agent notification projection (addressed-only).
@@ -253,8 +254,16 @@ async function selfAddress(tx: Sql, w: string, ob: OutboxRow, message: { id: str
   // A create-thread request cannot sign the server-allocated thread id. Only that thread's root may omit it.
   const [root] = !revised && message.thread_id ? await tx`SELECT 1 FROM flightdeck_pg_threads
     WHERE workspace_id = ${w} AND id = ${message.thread_id} AND source_message_id = ${message.id} AND deleted_at IS NULL` : [];
+  // Sync-encrypted messages sign the ciphertext digest, never the plaintext (contract section 2.5).
+  let signedBody = row.body;
+  if (message.metadata?.sync_enc) {
+    const [enc] = await tx<{ epoch: number | null }[]>`SELECT encryption_epoch AS epoch FROM flightdeck_pg_workspaces WHERE id = ${w}`;
+    if (enc?.epoch !== null && enc?.epoch !== undefined) {
+      try { signedBody = syncSignedBody(parseSyncEnvelope(message.metadata.sync_enc)); } catch { return null; }
+    }
+  }
   const bound = storedSignatureBindsRevision({
-    signature: message.metadata?.agent_instruction_signature, body: row.body, mentions: message.metadata?.mentions, authorNpub: author.npub,
+    signature: message.metadata?.agent_instruction_signature, body: signedBody, mentions: message.metadata?.mentions, authorNpub: author.npub,
     workspaceId: w, channelId: message.channel_id, threadId: message.thread_id, messageId: message.id, revision: Number(message.row_version), revised, createdThread: Boolean(root),
   });
   if (!bound) return null;

@@ -33,6 +33,7 @@ import { appDbRouter } from './routes/app-db';
 import { billingRouter, workspaceBillingRouter } from './routes/billing';
 import { flightDeckPgRouter } from './routes/flightdeck-pg';
 import { flightDeckPgE1Router } from './routes/flightdeck-pg-e1';
+import { syncEncryptionRouteGuard, workspaceSyncEncryptionRouter } from './routes/workspace-sync-encryption';
 import { groupsRouter } from './routes/groups';
 import { graphRouter } from './routes/graph';
 import { learningRouter } from './routes/learning';
@@ -155,7 +156,7 @@ export function createApp(options: CreateAppOptions = {}) {
     const appDataRead = c.req.method === 'POST' && /^\/api\/v5\/workspaces\/[^/]+\/apps\/[^/]+\/(sync|tables\/[^/]+\/query)$/.test(c.req.path);
     const appRowsRead = c.req.method === 'POST'
       && /^\/api\/v4\/flightdeck-pg\/workspaces\/[^/]+\/apps\/[^/]+\/rows-v1\/[^/]+\/(status|read|query|grants)$/.test(c.req.path);
-    const encryptedWorkspaceCreate = c.req.method === 'POST' && c.req.path === '/api/v4/flightdeck-pg/workspaces/encrypted';
+    const encryptedWorkspaceCreate = c.req.method === 'POST' && (c.req.path === '/api/v4/flightdeck-pg/workspaces/encrypted' || c.req.path === '/api/v4/flightdeck-pg/workspaces/sync-encrypted');
     if (!['GET','HEAD','OPTIONS'].includes(c.req.method) && !appRowsRead && !appDataRead && !encryptedWorkspaceCreate) {
       if (!/^[0-9a-f-]{36}$/i.test(c.req.param('workspaceId')!)) return c.json({error:'Invalid workspace UUID'},400);
       // The device router applies this same billing check after authenticating
@@ -175,6 +176,12 @@ export function createApp(options: CreateAppOptions = {}) {
   app.use('/api/v4/flightdeck-pg/workspaces/:workspaceId', e1FlightDeckGuard);
   app.use('/api/v4/wapp-activity/workspaces/:workspaceId/*', encryptedWorkspaceRouteGuard('other', '/api/v4/wapp-activity/workspaces/'));
   app.use('/api/v5/workspaces/:workspaceId/*', encryptedWorkspaceRouteGuard('other', '/api/v5/workspaces/'));
+  // Sync-encrypted workspaces (independent of E1): same fail-closed shape with its own allowlist.
+  const syncFlightDeckGuard = syncEncryptionRouteGuard('flightdeck-pg', '/api/v4/flightdeck-pg/workspaces/');
+  app.use('/api/v4/flightdeck-pg/workspaces/:workspaceId/*', syncFlightDeckGuard);
+  app.use('/api/v4/flightdeck-pg/workspaces/:workspaceId', syncFlightDeckGuard);
+  app.use('/api/v4/wapp-activity/workspaces/:workspaceId/*', syncEncryptionRouteGuard('other', '/api/v4/wapp-activity/workspaces/'));
+  app.use('/api/v5/workspaces/:workspaceId/*', syncEncryptionRouteGuard('other', '/api/v5/workspaces/'));
   app.use('/api/v4/flightdeck-pg/workspaces/:workspaceId/*', hostedWriteBoundary);
   app.use('/api/v4/flightdeck-pg/workspaces/:workspaceId', hostedWriteBoundary);
   app.use('/api/v4/wapp-activity/workspaces/:workspaceId/*', hostedWriteBoundary);
@@ -202,6 +209,7 @@ export function createApp(options: CreateAppOptions = {}) {
   app.route('/api/v4/flightdeck-pg', nappletRouter);
   app.route('/api/v4/flightdeck-pg', appRowsV1Router);
   app.route('/api/v4/flightdeck-pg', flightDeckPgE1Router);
+  app.route('/api/v4/flightdeck-pg', workspaceSyncEncryptionRouter);
   app.route('/api/v4/flightdeck-pg', flightDeckPgRouter);
   app.route('/api/v4/flightdeck-pg', wappActivityFlightDeckRouter);
   app.route('/api/v4/flightdeck-pg', wappManagementRouter);

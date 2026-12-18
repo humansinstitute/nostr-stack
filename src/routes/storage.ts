@@ -14,6 +14,7 @@ import {
   getStorageDownloadUrl,
   getStorageObject,
   isE1BoundStorageObject,
+  isSyncBoundStorageObject,
   getStorageObjectContent,
   getStorageUploadUrl,
   getStorageUploadOwner,
@@ -28,6 +29,8 @@ import {
   E1_STORAGE,
   verifyE1BinaryStorageBytes,
 } from '../services/workspace-e1-store';
+import { SYNC_ENC_STORAGE_CONTENT_TYPE, SYNC_ENC_STORAGE_FILE_NAME, SyncEncError, parseSyncBlobHeader } from '../crypto/sync-encryption';
+import { resolveSyncEncState } from '../services/workspace-sync-presence';
 
 export const storageRouter = new Hono();
 storageRouter.use('/:objectId/*', async (c,next) => {
@@ -49,6 +52,33 @@ storageRouter.use('/:objectId', async (c,next) => {
  * E1 encrypted-workspace objects accept only a private nstack-e1.bin container whose header
  * binds this workspace. Decided from the object row itself, independent of who is uploading.
  */
+/**
+ * Sync-encrypted workspace objects accept only a private nstack-sync.bin NSSYNC1 container at the
+ * current epoch. Decided from the object row itself, independent of who is uploading.
+ */
+async function refuseInvalidSyncStorageBytes(c: Context, objectId: string, bytes: Uint8Array): Promise<Response | null> {
+  const target = await getStorageObject(objectId);
+  if (!target || !await isSyncBoundStorageObject(target)) return null;
+  if (target.file_name !== SYNC_ENC_STORAGE_FILE_NAME || target.content_type !== SYNC_ENC_STORAGE_CONTENT_TYPE || target.is_public) {
+    return c.json({
+      error: `encrypted workspaces require private storage objects with file_name=${SYNC_ENC_STORAGE_FILE_NAME} and content_type=${SYNC_ENC_STORAGE_CONTENT_TYPE}`,
+      code: 'plaintext_write_rejected',
+      status: 422,
+    }, 422);
+  }
+  try {
+    const { epoch } = parseSyncBlobHeader(bytes);
+    const state = await resolveSyncEncState(target.pg_workspace_id!);
+    if (!state) return null;
+    if (state.rotation_required) throw new SyncEncError(409, 'encryption_rotation_required', 'a member was removed; rotate the workspace key before writing', { current_epoch: state.epoch });
+    if (epoch !== state.epoch) throw new SyncEncError(409, 'stale_encryption_epoch', 'blob epoch is not the current workspace epoch', { current_epoch: state.epoch });
+  } catch (error) {
+    if (error instanceof SyncEncError) return c.json({ error: error.message, code: error.code, status: error.status, ...error.extra }, error.status as 400);
+    throw error;
+  }
+  return null;
+}
+
 async function refuseInvalidE1StorageBytes(c: Context, objectId: string, bytes: Uint8Array): Promise<Response | null> {
   const target = await getStorageObject(objectId);
   if (!target || !await isE1BoundStorageObject(target)) return null;
@@ -191,7 +221,7 @@ storageRouter.post('/:objectId/upload-url', async (c) => {
       return c.json({ object_id: current.id, upload_url: null, completed_at: current.completed_at,
         size_bytes: current.size_bytes, sha256_hex: current.sha256_hex }, 200, { 'Cache-Control': 'no-store' });
     }
-    if (!uploadUrl && config.storage.s3PublicEndpoint && !await isE1BoundStorageObject(current)) {
+    if (!uploadUrl && config.storage.s3PublicEndpoint && !await isE1BoundStorageObject(current) && !await isSyncBoundStorageObject(current)) {
       return c.json({ error: 'storage lifecycle changed' }, 409);
     }
     uploadUrl ||= `${origin}/api/v4/storage/${objectId}`;
@@ -217,6 +247,8 @@ storageRouter.put('/:objectId', async (c) => {
   const buffer = new Uint8Array(Buffer.from(base64Data, 'base64'));
   const e1Refusal = await refuseInvalidE1StorageBytes(c, objectId, buffer);
   if (e1Refusal) return e1Refusal;
+  const syncRefusal = await refuseInvalidSyncStorageBytes(c, objectId, buffer);
+  if (syncRefusal) return syncRefusal;
   const row = await writeStorageObject(objectId, buffer, authNpub);
   if (!row) return c.json({ error: 'storage object not found or not writable by this npub' }, 404);
 
@@ -247,6 +279,15 @@ storageRouter.post('/:objectId/complete', async (c) => {
     const e1Refusal = await refuseInvalidE1StorageBytes(c, objectId, stored.bytes);
     if (e1Refusal) return e1Refusal;
     // Completion must record the identity of exactly the bytes validated above.
+    verifiedIdentity = { sha256: createHash('sha256').update(stored.bytes).digest('hex'), size: stored.bytes.byteLength };
+  }
+  if (e1Object && await isSyncBoundStorageObject(e1Object)) {
+    const stored = await getStorageObjectContent(objectId).catch(() => null);
+    if (!stored) {
+      return c.json({ error: 'encrypted storage object bytes are missing before completion', code: 'invalid_sync_blob', status: 422 }, 422);
+    }
+    const syncRefusal = await refuseInvalidSyncStorageBytes(c, objectId, stored.bytes);
+    if (syncRefusal) return syncRefusal;
     verifiedIdentity = { sha256: createHash('sha256').update(stored.bytes).digest('hex'), size: stored.bytes.byteLength };
   }
   let row;

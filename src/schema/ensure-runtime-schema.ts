@@ -4543,6 +4543,7 @@ async function ensureLegacyRuntimeSchema(sql: DbClient) {
   await sql.unsafe(readFileSync(new URL('./blossom-message-publications.sql', import.meta.url), 'utf8'));
   await sql.unsafe(readFileSync(new URL('./app-blossom-publications.sql', import.meta.url), 'utf8'));
   await sql.unsafe(readFileSync(new URL('./workspace-e1-v1.sql', import.meta.url), 'utf8'));
+  await sql.unsafe(readFileSync(new URL('./workspace-sync-encryption-v1.sql', import.meta.url), 'utf8'));
   await sql.unsafe(hostingBillingV1Sql);
   await sql.unsafe(hostingMeteringV1Sql);
   await sql.unsafe(hostingWorkspaceBillingV2Sql);

@@ -2702,6 +2702,10 @@ export function buildOpenApiDocument(origin: string) {
 
       },
       schemas: {
+        SyncEncWrappedKey: {
+          type: 'object', required: ['npub', 'wrapped_key'], additionalProperties: false,
+          properties: { npub: { type: 'string' }, wrapped_key: { type: 'string', description: 'NIP-44 v2 payload (standard base64) wrapping nstack-sync-v1-key, workspace id, epoch and the 32-byte key' } },
+        },
         WorkspaceAppNamespaceRegistration: {
           type: 'object',
           required: ['installed', 'enabled', 'app_npub', 'app_name', 'capabilities'],
@@ -4955,6 +4959,55 @@ export function buildOpenApiDocument(origin: string) {
           },
         },
       },
+      '/api/v4/flightdeck-pg/workspaces/sync-encrypted': {
+        post: {
+          tags: ['Flight Deck PG'],
+          security: [{ nip98: [] }],
+          summary: 'Create a fresh sync-encrypted workspace (nstack-sync-v1; independent of E1)',
+          description: 'Contract: docs/contract/workspace-sync-encryption-v1.md. Optional, fresh workspaces only: sets flightdeck_pg_workspaces.encryption_epoch=1 and stores the creator\'s NIP-44 self-wrapped workspace key. The server never sees a workspace key. Names must be neutral structural names. Unknown fields are refused as possible plaintext. Existing workspaces cannot be converted.',
+          requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['workspace_id', 'keys'], additionalProperties: false, properties: {
+            workspace_id: { type: 'string', format: 'uuid', description: 'Client-allocated UUIDv4' },
+            name: { type: 'string' }, initial_scope_name: { type: 'string' }, initial_channel_name: { type: 'string' },
+            keys: { type: 'array', minItems: 1, maxItems: 1, items: { $ref: '#/components/schemas/SyncEncWrappedKey' } },
+          } } } } },
+          responses: {
+            '201': { description: 'Workspace created at epoch 1' }, '200': { description: 'Idempotent replay' },
+            '409': { description: 'record_id_conflict' },
+            '422': { description: 'plaintext_write_rejected, invalid_wrapped_key or validation_error' },
+          },
+        },
+      },
+      '/api/v4/flightdeck-pg/workspaces/{workspaceId}/sync-encryption': {
+        get: {
+          tags: ['Flight Deck PG'],
+          security: [{ nip98: [] }],
+          summary: 'Read sync-encryption state and the caller\'s own wrapped keys',
+          parameters: [{ name: 'workspaceId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+          responses: { '200': { description: '{enabled, protocol, epoch, rotation_required, members_missing_key, my_keys[]}; enabled=false and epoch=null for plaintext workspaces' }, '403': { description: 'Not a member' } },
+        },
+      },
+      '/api/v4/flightdeck-pg/workspaces/{workspaceId}/sync-encryption/keys': {
+        post: {
+          tags: ['Flight Deck PG'],
+          security: [{ nip98: [] }],
+          summary: 'Publish NIP-44 wrapped workspace keys for current members (people and agents)',
+          description: 'Requires workspace.invite unless every recipient is the caller. Recipients must be current members. epoch must be <= the current epoch (late members receive every retained epoch). Re-publishing replaces the earlier wrap. The server validates structure only and never decrypts.',
+          parameters: [{ name: 'workspaceId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+          requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['epoch', 'keys'], additionalProperties: false, properties: { epoch: { type: 'integer', minimum: 1 }, keys: { type: 'array', items: { $ref: '#/components/schemas/SyncEncWrappedKey' } } } } } } },
+          responses: { '200': { description: 'Stored' }, '403': { description: 'permission_denied' }, '409': { description: 'stale_encryption_epoch (epoch is newer than current) or unsupported_crypto_capability' }, '422': { description: 'recipient_not_member, invalid_wrapped_key or validation_error' } },
+        },
+      },
+      '/api/v4/flightdeck-pg/workspaces/{workspaceId}/sync-encryption/rotate': {
+        post: {
+          tags: ['Flight Deck PG'],
+          security: [{ nip98: [] }],
+          summary: 'Advance to epoch+1 with a fresh key wrapped to exactly every current member',
+          description: 'Requires workspace.manage. CAS on expected_epoch. Required after any member removal; until then content writes return 409 encryption_rotation_required. Older wraps are retained so history stays readable.',
+          parameters: [{ name: 'workspaceId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+          requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['expected_epoch', 'epoch', 'keys'], additionalProperties: false, properties: { expected_epoch: { type: 'integer', minimum: 1 }, epoch: { type: 'integer', minimum: 2 }, keys: { type: 'array', items: { $ref: '#/components/schemas/SyncEncWrappedKey' } } } } } } },
+          responses: { '200': { description: 'Rotated' }, '403': { description: 'permission_denied' }, '409': { description: 'rotation_conflict' }, '422': { description: 'rotation_incomplete (keys must equal the member set) or validation_error' } },
+        },
+      },
       '/api/v4/flightdeck-pg/workspaces/{workspaceId}/encryption/state': {
         get: {
           tags: ['Flight Deck PG'],
@@ -5740,7 +5793,7 @@ export function buildOpenApiDocument(origin: string) {
         post: {
           tags: ['Flight Deck PG'],
           summary: 'Create an ordinary human- or agent-authored message idempotently',
-          description: 'The authenticated NIP-98 actor is always the authoritative author. Canonical agent mentions are resolved and authorized. A first client_request_id returns 201 with created=true; an exact replay returns 200 with replayed=true and no duplicate event; a materially different reuse returns 409. Autopilot provenance in metadata is descriptive only. Optional origin_notification_id (UUID) names the caller\'s live non-self notification in this exact thread, for a deliberate self-address: a structured mention of the author is projected as reason self_mention only when the kind-33358 signature carries a mentions_sha256 tag (lowercase hex SHA-256 of JSON.stringify of the mentions as [{type,npub}], lowercase, deduped, sorted by npub then type). A present mentions_sha256 that does not match the saved mentions is a 400; an origin that is not live is a 403 origin_notification_invalid.',
+          description: 'The authenticated NIP-98 actor is always the authoritative author. Canonical agent mentions are resolved and authorized. A first client_request_id returns 201 with created=true; an exact replay returns 200 with replayed=true and no duplicate event; a materially different reuse returns 409. Autopilot provenance in metadata is descriptive only. Optional origin_notification_id (UUID) names the caller\'s live non-self notification in this exact thread, for a deliberate self-address: a structured mention of the author is projected as reason self_mention only when the kind-33358 signature carries a mentions_sha256 tag (lowercase hex SHA-256 of JSON.stringify of the mentions as [{type,npub}], lowercase, deduped, sorted by npub then type). A present mentions_sha256 that does not match the saved mentions is a 400; an origin that is not live is a 403 origin_notification_invalid. Sync-encrypted workspaces (nstack-sync-v1, docs/contract/workspace-sync-encryption-v1.md) accept only id, enc, message_signature, thread_id, create_thread, mentions (no labels), attachments (storage_object_id only), client_request_id and origin_notification_id; body, metadata and titles are rejected with 422 plaintext_write_rejected, the signed body is nstack-sync-v1:<sha256 of the canonical envelope>, a stale enc.epoch returns 409 stale_encryption_epoch and a pending rotation 409 encryption_rotation_required.',
           'x-flightdeck-pg-contract-fixture': flightDeckPgContractFixturePaths['flightdeck_pg.channel_messages.create'],
           parameters: [
             { name: 'workspaceId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
@@ -6852,7 +6905,7 @@ export function buildOpenApiDocument(origin: string) {
         post: {
           tags: ['Flight Deck PG'],
           summary: 'Prepare a private PG workspace storage upload',
-          description: 'Authenticates a PG workspace member and authority-writes the workspace owner. Browser-supplied owner_group_id and access_group_ids are ignored; stable group UUID authorization is evaluated later from NStack-owned channel grants when the object is atomically associated with a message, file, doc, or audio note. Objects remain owner/uploader-only until association. Public prepares remain restricted to explicit workspace-profile avatar uploads.',
+          description: 'Authenticates a PG workspace member and authority-writes the workspace owner. Browser-supplied owner_group_id and access_group_ids are ignored; stable group UUID authorization is evaluated later from NStack-owned channel grants when the object is atomically associated with a message, file, doc, or audio note. Objects remain owner/uploader-only until association. Public prepares remain restricted to explicit workspace-profile avatar uploads. In sync-encrypted workspaces only file_name=nstack-sync.bin, content_type=application/octet-stream, size_bytes and empty metadata are accepted; uploads must be NSSYNC1 containers at the current epoch (422 invalid_sync_blob, 409 stale_encryption_epoch) and presigned direct upload is not offered.',
           parameters: [
             { name: 'workspaceId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
           ],

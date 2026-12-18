@@ -1,5 +1,7 @@
 import { adoptFlightDeckPgThreadSource, ThreadAdoptionError } from '../services/flightdeck-pg-thread-adoption';
 import { isE1EncryptedWorkspace } from '../services/workspace-e1-presence';
+import { SYNC_ENC_PLACEHOLDER, SYNC_ENC_STORAGE_CONTENT_TYPE, SYNC_ENC_STORAGE_FILE_NAME, SyncEncError, isLowerUuid as isSyncLowerUuid, syncSignedBody, type SyncEnvelope } from '../crypto/sync-encryption';
+import { assertSyncEncWriteAllowed, rejectSyncPlaintextFields, requireSyncEnvelope, resolveSyncEncState } from '../services/workspace-sync-encryption';
 import { readWorkspaceStorage } from '../services/flightdeck-pg-workspace-storage';
 import { validateFlightDeckPgThreadUpdate } from '../services/flightdeck-pg-thread-update';
 import { readFlightDeckPgWorkspaceReport, parseWorkspaceReportQuery, WorkspaceReportError } from '../services/flightdeck-pg-workspace-report';
@@ -1117,6 +1119,12 @@ async function mintNamedReceipt(sql: DbClient, input: {
   if (!input.originNotificationId) return null;
   const rowVersion = await receiptEntityRowVersion(sql, input.entityType, input.workspaceId, input.entityId);
   return mintWorkReceipt(receiptSql(sql), { ...input, originNotificationId: input.originNotificationId, rowVersion: rowVersion ?? 0 });
+}
+
+/** Sync-encryption (nstack-sync-v1) error mapping for typed routes; null when not a sync error. */
+function syncEncJsonError(c: Context, error: unknown, identity: FlightDeckPgIdentity): Response | null {
+  if (!(error instanceof SyncEncError)) return null;
+  return c.json({ error: error.message, code: error.code, status: error.status, identity, ...error.extra }, error.status as 400);
 }
 
 function validationError(
@@ -2753,6 +2761,24 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/storage/prepare', async (c) =>
       status: 422,
       identity,
     }, 422);
+  }
+  const syncStorageState = await resolveSyncEncState(context.workspace.id);
+  if (syncStorageState) {
+    try {
+      rejectSyncPlaintextFields(body as unknown as Record<string, unknown>, ['file_name', 'content_type', 'size_bytes', 'is_public', 'metadata', 'owner_npub']);
+      const meta = (body as { metadata?: unknown }).metadata;
+      const emptyMeta = meta === undefined || meta === null || (typeof meta === 'object' && !Array.isArray(meta) && Object.keys(meta as object).length === 0);
+      if (body.file_name !== SYNC_ENC_STORAGE_FILE_NAME || body.content_type !== SYNC_ENC_STORAGE_CONTENT_TYPE || body.is_public === true || !emptyMeta) {
+        throw new SyncEncError(422, 'plaintext_write_rejected', `encrypted workspaces require private storage objects with file_name=${SYNC_ENC_STORAGE_FILE_NAME}, content_type=${SYNC_ENC_STORAGE_CONTENT_TYPE} and empty metadata`);
+      }
+      if (syncStorageState.rotation_required) {
+        throw new SyncEncError(409, 'encryption_rotation_required', 'a member was removed; rotate the workspace key before writing', { current_epoch: syncStorageState.epoch });
+      }
+    } catch (error) {
+      const mapped = syncEncJsonError(c, error, identity);
+      if (mapped) return mapped;
+      throw error;
+    }
   }
   if (!body?.content_type) return validationError(c, identity, [{ path: 'content_type', code: 'required', message: 'content_type required' }]);
   const metadata = optionalObject(body.metadata);
@@ -6834,10 +6860,29 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/channels/:channelId/messages',
     }
   }
 
-  const messageBody = String(body.body || '').trim();
+  // Sync encryption: private content arrives only as a client-sealed envelope. The server stores the
+  // placeholder in plaintext columns and the opaque envelope in metadata.sync_enc.
+  const syncState = await resolveSyncEncState(context.workspace.id);
+  if (!syncState && (body.enc !== undefined)) {
+    return jsonError(c, 409, 'unsupported_crypto_capability', 'workspace is not sync-encrypted; enc writes require a fresh encrypted workspace', identity);
+  }
+  let syncEnvelope: SyncEnvelope | null = null;
+  if (syncState) {
+    try {
+      rejectSyncPlaintextFields(body, ['id', 'enc', 'message_signature', 'thread_id', 'create_thread', 'mentions', 'attachments', 'client_request_id', 'origin_notification_id']);
+      syncEnvelope = requireSyncEnvelope(body);
+      if (!isSyncLowerUuid(body.id)) throw new SyncEncError(422, 'validation_error', 'id must be a client-allocated lowercase UUID');
+    } catch (error) {
+      const mapped = syncEncJsonError(c, error, identity);
+      if (mapped) return mapped;
+      throw error;
+    }
+  }
+  const messageBody = syncEnvelope ? SYNC_ENC_PLACEHOLDER : String(body.body || '').trim();
+  const signedBody = syncEnvelope ? syncSignedBody(syncEnvelope) : messageBody;
   const requestedThreadId = typeof body.thread_id === 'string' && body.thread_id.trim() ? body.thread_id.trim() : null;
   const createThread = body.create_thread === true;
-  const metadata = optionalObject(body.metadata);
+  const metadata = syncEnvelope ? (body.attachments !== undefined ? { attachments: body.attachments } : {}) : optionalObject(body.metadata);
   const clientRequestId = typeof body.client_request_id === 'string' ? body.client_request_id.trim() : null;
   const explicitThreadTitleValidation = body.thread_title !== undefined || body.title !== undefined
     ? validateFlightDeckPgThreadTitle(body.thread_title ?? body.title)
@@ -6917,7 +6962,7 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/channels/:channelId/messages',
 
   const signatureValidation = validateFlightDeckPgMessageInstructionSignature({
     value: body.message_signature,
-    body: messageBody,
+    body: signedBody,
     actorNpub: auth.userNpub,
     workspaceId: context.workspace.id,
     channelId,
@@ -6933,6 +6978,7 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/channels/:channelId/messages',
     ...(mentionSource !== undefined ? { mentions: canonicalMentions } : {}),
     [AGENT_INSTRUCTION_SIGNATURE_METADATA_KEY]: signatureValidation.signature,
     ...(originNotificationId ? { [AGENT_ORIGIN_METADATA_KEY]: originNotificationId } : {}),
+    ...(syncEnvelope ? { sync_enc: syncEnvelope } : {}),
   };
 
   const clientRequestHash = clientRequestId
@@ -6940,7 +6986,7 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/channels/:channelId/messages',
       channel_id: channel.id,
       thread_id: requestedThreadId,
       create_thread: createThread,
-      body: messageBody,
+      body: syncEnvelope ? signedBody : messageBody,
       attachment_storage_object_ids: parsedAttachments.storageObjectIds,
     })).digest('hex')
     : null;
@@ -6949,6 +6995,7 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/channels/:channelId/messages',
   try {
     payload = await getDb().begin(async (tx) => {
       const sql = asDbClient(tx);
+    if (syncEnvelope) await assertSyncEncWriteAllowed(context.workspace.id, syncEnvelope.epoch, sql);
     if (clientRequestId) {
       await lockFlightDeckPgMessageIdempotencyKey({ workspaceId: context.workspace.id, actorId: context.actor.id, clientRequestId }, sql);
       const existing = await resolveFlightDeckPgMessageByClientRequestId({ workspaceId: context.workspace.id, actorId: context.actor.id, clientRequestId }, sql);
@@ -6973,6 +7020,7 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/channels/:channelId/messages',
       }, sql)
       : null;
     const message = await createFlightDeckPgMessage({
+      ...(syncEnvelope ? { id: String(body.id) } : {}),
       workspaceId: context.workspace.id,
       channel,
       body: messageBody,
@@ -7080,6 +7128,11 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/channels/:channelId/messages',
     });
   } catch (error) {
     if (error instanceof Error && error.message === 'storage_integrity_unavailable') return c.json({ code: error.message }, 503);
+    const syncMapped = syncEncJsonError(c, error, identity);
+    if (syncMapped) return syncMapped;
+    if (syncEnvelope && error && typeof error === 'object' && (error as { code?: unknown }).code === '23505') {
+      return jsonError(c, 409, 'record_id_conflict', 'message id already exists', identity);
+    }
     const messageText = error instanceof Error ? error.message : 'Failed to create message';
     if (messageText.includes('already attached')) {
       return jsonError(c, 409, 'message_attachment_conflict', messageText, identity);
@@ -7169,6 +7222,22 @@ flightDeckPgRouter.patch('/workspaces/:workspaceId/messages/:messageId', async (
   if (!message) return jsonError(c, 404, 'message_not_found', 'Flight Deck PG message not found', identity);
   if (message.created_by_actor_id !== context.actor.id) {
     return jsonError(c, 403, 'message_author_required', 'Only the message author may edit this message', identity);
+  }
+
+  const syncState = await resolveSyncEncState(context.workspace.id);
+  if (!syncState && body.enc !== undefined) {
+    return jsonError(c, 409, 'unsupported_crypto_capability', 'workspace is not sync-encrypted; enc writes require a fresh encrypted workspace', identity);
+  }
+  let syncEnvelope: SyncEnvelope | null = null;
+  if (syncState) {
+    try {
+      rejectSyncPlaintextFields(body, ['enc', 'row_version', 'message_signature', 'mentions', 'attachments', 'origin_notification_id']);
+      syncEnvelope = requireSyncEnvelope(body);
+    } catch (error) {
+      const mapped = syncEncJsonError(c, error, identity);
+      if (mapped) return mapped;
+      throw error;
+    }
   }
 
   const e1State = await resolveWorkspaceE1State(context.workspace.id);
@@ -7368,8 +7437,9 @@ flightDeckPgRouter.patch('/workspaces/:workspaceId/messages/:messageId', async (
   }
 
   const rowVersion = optionalRowVersion({ row_version: body.row_version });
-  const messageBody = String(body.body ?? '').trim();
-  const metadata = optionalObject(body.metadata);
+  const messageBody = syncEnvelope ? SYNC_ENC_PLACEHOLDER : String(body.body ?? '').trim();
+  const signedBody = syncEnvelope ? syncSignedBody(syncEnvelope) : messageBody;
+  const metadata = syncEnvelope ? (body.attachments !== undefined ? { attachments: body.attachments } : {}) : optionalObject(body.metadata);
   const fields: { path: string; code: string; message: string }[] = [];
   if (rowVersion === null) fields.push({ path: 'row_version', code: 'required', message: 'row_version is required for message edits' });
   if (Number.isNaN(rowVersion)) fields.push({ path: 'row_version', code: 'invalid', message: 'row_version must be a positive integer' });
@@ -7434,7 +7504,7 @@ flightDeckPgRouter.patch('/workspaces/:workspaceId/messages/:messageId', async (
   const revision = rowVersion + 1;
   const signatureValidation = validateFlightDeckPgMessageInstructionSignature({
     value: body.message_signature,
-    body: messageBody,
+    body: signedBody,
     actorNpub: auth.userNpub,
     workspaceId: context.workspace.id,
     channelId: message.channel_id,
@@ -7459,10 +7529,12 @@ flightDeckPgRouter.patch('/workspaces/:workspaceId/messages/:messageId', async (
     mentions: canonicalMentions,
     [AGENT_INSTRUCTION_SIGNATURE_METADATA_KEY]: signatureValidation.signature,
     ...(originNotificationId ? { [AGENT_ORIGIN_METADATA_KEY]: originNotificationId } : {}),
+    ...(syncEnvelope ? { sync_enc: syncEnvelope } : {}),
   };
 
   const payload = await getDb().begin(async (tx) => {
     const sql = asDbClient(tx);
+    if (syncEnvelope) await assertSyncEncWriteAllowed(context.workspace.id, syncEnvelope.epoch, sql);
     const updated = await updateFlightDeckPgMessage({
       workspaceId: context.workspace.id,
       messageId,
@@ -7523,6 +7595,8 @@ flightDeckPgRouter.patch('/workspaces/:workspaceId/messages/:messageId', async (
     return { message: updated, auditId, outbox, attachmentLinks };
   }).catch(error => {
     if (error instanceof Error && error.message === 'storage_integrity_unavailable') return c.json({ code: error.message }, 503);
+    const syncMapped = syncEncJsonError(c, error, identity);
+    if (syncMapped) return syncMapped;
     throw error;
   });
   if (payload instanceof Response) return payload;
@@ -15691,6 +15765,8 @@ function transferHandler(action: Parameters<typeof multipart>[3] | 'capabilities
       return c.json({ features: [await multipartCapability(workspace.id)] });
     }
     if (await isE1EncryptedWorkspace(workspace.id)) return c.json({ code: 'encrypted_workspace_unsupported' }, 409);
+    // Multipart bypasses blob validation; encrypted uploads use storage/prepare and the API PUT.
+    if (await resolveSyncEncState(workspace.id)) return c.json({ code: 'unsupported_crypto_capability' }, 409);
     const input = c.req.method === 'POST' ? await readJsonBody(c) : undefined;
     const response = await multipart({ workspace: workspace.id, app: '@pg', actor: auth.userNpub },
       'channels', channelId, action, id, input, adapter);
