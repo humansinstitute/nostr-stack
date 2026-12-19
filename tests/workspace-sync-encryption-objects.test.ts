@@ -1,3 +1,4 @@
+import { ensureRuntimeSchema } from '../src/schema/ensure-runtime-schema';
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { randomBytes } from 'crypto';
 import { nip19 } from 'nostr-tools';
@@ -20,6 +21,58 @@ beforeAll(() => setupHarness('sync_enc_obj'));
 afterAll(() => teardownHarness());
 
 const base = (ws: Ws) => `${P}/workspaces/${ws.workspaceId}`;
+
+test('upgrade preserves legacy direct and nested ACLs through restart, edits and manual administration', async () => {
+  const owner = makeUser(), other = makeUser();
+  const input = { towerServiceNpub: makeUser().npub, creatorNpub: owner.npub, workspaceName: 'Legacy',
+    secondActorNpub: other.npub, secondActorDisplayName: 'Other', secondActorKind: 'agent' as const };
+  const ws = await setupFlightDeckPgDevWorkspace(input, sql);
+  const w = ws.workspace_id, a = ws.actors.second_actor!.actor_id;
+  const path = `${P}/workspaces/${w}/groups`;
+  const groups = async (): Promise<Array<{ membership_managed: boolean }>> => (await api(path, 'GET', owner)).json.groups;
+  expect((await groups()).map(g => g.membership_managed)).toEqual([true,true,true,true]);
+  // Settle the existing scope permission backfill before taking the legacy baseline.
+  await ensureRuntimeSchema(sql);
+  // Recreate the pre-upgrade schema in this suite's disposable database.
+  await sql`ALTER TABLE flightdeck_pg_workspaces DROP COLUMN automatic_groups CASCADE`;
+  await sql`ALTER TABLE flightdeck_pg_group_memberships DROP COLUMN role_derived`;
+  await sql`DELETE FROM flightdeck_pg_group_memberships WHERE workspace_id=${w} AND group_id IN (${ws.groups.Agents},${ws.groups.People})`;
+  await sql`INSERT INTO flightdeck_pg_group_memberships(workspace_id,group_id,actor_id)
+    VALUES(${w},${ws.groups.Admins},${a}),(${w},${ws.groups.People},${a})`;
+  await sql`INSERT INTO flightdeck_pg_group_edges(workspace_id,parent_group_id,child_group_id)
+    VALUES(${w},${ws.groups.Admins},${ws.groups.Agents}),(${w},${ws.groups.Agents},${ws.groups.People})`;
+  const snapshot = async () => [
+    await sql`SELECT group_id,actor_id,created_at,created_by_actor_id FROM flightdeck_pg_group_memberships
+      WHERE workspace_id=${w} ORDER BY group_id,actor_id`,
+    await sql`SELECT * FROM flightdeck_pg_group_edges WHERE workspace_id=${w} ORDER BY parent_group_id`,
+    await sql`SELECT * FROM flightdeck_pg_permission_grants WHERE workspace_id=${w} ORDER BY id`,
+  ];
+  const before = await snapshot();
+  await sql.unsafe(readFileSync(join(import.meta.dir, '../src/schema/001_init.sql'), 'utf8'));
+  await ensureRuntimeSchema(sql);
+  await ensureRuntimeSchema(sql);
+  expect(await snapshot()).toEqual(before);
+  expect((await groups()).map(g => g.membership_managed)).toEqual([false,false,false,false]);
+  await sql`UPDATE flightdeck_pg_workspace_memberships SET role='agent' WHERE workspace_id=${w} AND actor_id=${a}`;
+  expect(await snapshot()).toEqual(before);
+  expect((await api(`${path}/${ws.groups.People}/members/${a}`, 'DELETE', owner)).status).toBe(200);
+  expect((await api(`${path}/${ws.groups.People}/members`, 'POST', owner, {actor_id:a})).status).toBe(201);
+  const children = `${path}/${ws.groups.Agents}/child-groups`;
+  expect((await api(`${children}/${ws.groups.People}`, 'DELETE', owner)).status).toBe(200);
+  expect((await api(children, 'POST', owner, { child_group_id: ws.groups.People })).status).toBe(201);
+  const newcomer = makeUser();
+  for (const role of ['admin', 'member']) {
+    expect((await api(`${P}/workspaces/${w}/members`, 'POST', owner, { actor_npub: newcomer.npub, role })).status).toBe(201);
+  }
+  const joined = await sql`SELECT g.name FROM flightdeck_pg_group_memberships gm
+    JOIN flightdeck_pg_groups g ON g.id=gm.group_id JOIN flightdeck_pg_actors a ON a.id=gm.actor_id
+    WHERE gm.workspace_id=${w} AND a.npub=${newcomer.npub} ORDER BY g.name`;
+  expect(joined.map(row => row.name)).toEqual(['Admins', 'Workspace']);
+  const fresh = await setupFlightDeckPgDevWorkspace({ ...input, towerServiceNpub: makeUser().npub, creatorNpub: makeUser().npub }, sql);
+  await ensureRuntimeSchema(sql);
+  expect(await sql`SELECT 1 FROM flightdeck_pg_group_memberships WHERE workspace_id=${fresh.workspace_id}
+    AND actor_id=${a} AND group_id=${fresh.groups.Agents}`).toHaveLength(1);
+}, 30000);
 
 describe('additional record-type vectors', () => {
   const v = JSON.parse(readFileSync(join(import.meta.dir, '../docs/contract/fixtures/workspace-sync-encryption-v1-vectors.json'), 'utf8'));
@@ -420,14 +473,19 @@ describe('agent routing, notifications, sync reads, rotation and legacy', () => 
       VALUES(${w},${custom},${a}),(${w},${ws.groups.People},${a}),(${w},${ws.groups.Admins},${a})`;
     await sql`INSERT INTO flightdeck_pg_group_edges(workspace_id,parent_group_id,child_group_id)
       VALUES(${w},${ws.groups.Admins},${custom}),(${w},${custom},${ws.groups.Agents})`;
+    await sql`UPDATE flightdeck_pg_workspaces SET automatic_groups=false WHERE id=${w}`;
     const migration = readFileSync(join(import.meta.dir, '../src/schema/automatic-groups.sql'), 'utf8');
     expect(readFileSync(join(import.meta.dir, '../src/schema/001_init.sql'), 'utf8')).toContain(migration);
     await sql.unsafe(migration);
     await sql.unsafe(migration);
-    expect(await names(a)).toEqual(['Agents','Custom','Workspace']);
+    expect(await names(a)).toEqual(['Admins','Agents','Custom','Workspace']);
     expect(await keys()).toEqual(before);
     const edges = await sql`SELECT parent_group_id, child_group_id FROM flightdeck_pg_group_edges WHERE workspace_id=${w}`;
-    expect([...edges]).toEqual([{ parent_group_id: custom, child_group_id: ws.groups.Agents }]);
+    expect(edges).toHaveLength(2);
+    expect(edges).toContainEqual({ parent_group_id: ws.groups.Admins, child_group_id: custom });
+    expect(edges).toContainEqual({ parent_group_id: custom, child_group_id: ws.groups.Agents });
+    await sql`UPDATE flightdeck_pg_workspace_memberships SET role='member' WHERE workspace_id=${w} AND actor_id=${a}`;
+    expect(await names(a)).toEqual(['Admins','Agents','Custom','Workspace']);
     const role = async (value: string) => sql`UPDATE flightdeck_pg_workspace_memberships SET role=${value} WHERE workspace_id=${w} AND actor_id=${h}`;
     await role('admin');
     expect(await names(h)).toEqual(['Admins','People','Workspace']);

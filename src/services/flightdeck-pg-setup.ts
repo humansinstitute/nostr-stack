@@ -660,7 +660,13 @@ export async function setupFlightDeckPgDevWorkspace(
     });
     const [automatic] = await sql`SELECT 1 FROM flightdeck_pg_group_memberships
       WHERE workspace_id=${workspace.id} AND actor_id=${secondActor.id} AND group_id=${groups[secondActorGroupName].id}`;
-    if (!automatic) throw new Error('system_group_managed');
+    const [legacy] = await sql`SELECT 1 FROM flightdeck_pg_workspaces WHERE id=${workspace.id}
+      AND NOT automatic_groups AND encryption_epoch IS NULL`;
+    if (legacy) {
+      for (const groupId of [groups.Workspace.id, groups[secondActorGroupName].id]) {
+        await ensureGroupMembership(sql, { workspaceId: workspace.id, groupId, actorId: secondActor.id, createdByActorId: creator.id });
+      }
+    } else if (!automatic) throw new Error('system_group_managed');
     secondActorResult = {
       actor_id: secondActor.id,
       npub: secondActor.npub,

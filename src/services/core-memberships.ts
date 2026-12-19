@@ -67,7 +67,9 @@ async function member(sql: Db, workspace: string, npub: string) {
   return row;
 }
 async function group(sql: Db, workspace: string, id: string) {
-  const [row] = await sql`SELECT id,name,kind FROM flightdeck_pg_groups WHERE workspace_id=${workspace} AND id=${id}`;
+  const [row] = await sql`SELECT g.id,g.name,g.kind,managed.id IS NOT NULL AS membership_managed
+    FROM flightdeck_pg_groups g LEFT JOIN flightdeck_pg_managed_groups managed USING (workspace_id,id)
+    WHERE g.workspace_id=${workspace} AND g.id=${id}`;
   return row;
 }
 async function bounded(sql: Db, workspace: string) {
@@ -123,7 +125,7 @@ export async function changeCoreAuthority(workspace: string, signer: string, inp
       } else {
         const targetGroup = await group(db, workspace, op.group_id);
         if (!targetGroup) fail('unavailable', 404);
-        if (targetGroup.kind === 'system') fail('system_group_managed', 409);
+        if (targetGroup.membership_managed) fail('system_group_managed', 409);
         const target = await member(db, workspace, op.npub);
         if (!target) fail('unavailable', 404);
         if (op.kind === 'add_group_member') await db`INSERT INTO flightdeck_pg_group_memberships(workspace_id,group_id,actor_id,created_by_actor_id)

@@ -433,6 +433,7 @@ export type FlightDeckPgPermissionGrantRow = {
 };
 
 export type FlightDeckPgGroupRow = {
+  membership_managed?: boolean;
   id: string;
   workspace_id: string;
   name: string;
@@ -759,6 +760,7 @@ export function serializeFlightDeckPgGroup(group: FlightDeckPgGroupRow & {
     name: group.name,
     kind: group.kind,
     group_kind: group.kind,
+    membership_managed: group.membership_managed ?? false,
     member_npubs: members.map((member) => member.npub),
     members: members.map(serializeFlightDeckPgActor),
     child_group_ids: group.child_group_ids ?? [],
@@ -2463,6 +2465,16 @@ export async function createFlightDeckPgWorkspaceMember(
     DO UPDATE SET role = EXCLUDED.role
     RETURNING workspace_id, actor_id, role, created_at
   `;
+  // Legacy API upserts add Workspace and privileged roles add Admins.
+  // Other legacy membership writers retain their original behavior.
+  await sql`
+    INSERT INTO flightdeck_pg_group_memberships (workspace_id, group_id, actor_id, created_by_actor_id)
+    SELECT g.workspace_id, g.id, ${actor.id}, ${input.createdByActorId}
+    FROM flightdeck_pg_groups g JOIN flightdeck_pg_workspaces w ON w.id=g.workspace_id
+    WHERE g.workspace_id=${input.workspaceId} AND NOT w.automatic_groups AND w.encryption_epoch IS NULL
+      AND (g.name='Workspace' OR (g.name='Admins' AND ${role} IN ('owner','admin')))
+    ON CONFLICT DO NOTHING
+  `;
   await reconcileFlightDeckPgDmDefaults(sql, input.workspaceId);
   return { actor, membership };
 }
@@ -2640,10 +2652,10 @@ export async function listFlightDeckPgGroups(
   effective_members: FlightDeckPgActor[];
 }>> {
   const groups = await sql<FlightDeckPgGroupRow[]>`
-    SELECT *
-    FROM flightdeck_pg_groups
-    WHERE workspace_id = ${workspaceId}
-    ORDER BY name ASC, id ASC
+    SELECT g.*, managed.id IS NOT NULL AS membership_managed
+    FROM flightdeck_pg_groups g LEFT JOIN flightdeck_pg_managed_groups managed USING (workspace_id,id)
+    WHERE g.workspace_id = ${workspaceId}
+    ORDER BY g.name ASC, g.id ASC
   `;
   const result = [];
   for (const group of groups) {

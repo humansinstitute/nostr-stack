@@ -5500,11 +5500,24 @@ export function buildOpenApiDocument(origin: string) {
           },
         },
       },
+      '/api/v4/flightdeck-pg/workspaces/{workspaceId}/groups': {
+        get: {
+          tags: ['Flight Deck PG'], security: [{ nip98: [] }],
+          summary: 'List workspace groups and membership management policy',
+          parameters: [{ name: 'workspaceId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+          responses: {
+            '200': { description: 'Only membership_managed=true disables manual membership and nesting edits.',
+              content: { 'application/json': { schema: { type: 'object', properties: {
+                groups: { type: 'array', items: { type: 'object', properties: { membership_managed: { type: 'boolean' } } } },
+              } } } } },
+          },
+        },
+      },
       '/api/v4/flightdeck-pg/workspaces/{workspaceId}/groups/{groupId}/members': {
         post: {
           tags: ['Flight Deck PG'], security: [{ nip98: [] }],
           summary: 'Add a workspace actor to a group, optionally enrolling a person atomically',
-          description: 'System groups reject direct and nested membership edits. Requires existing workspace.manage authorization. Without ensure_workspace_member, the actor must already belong to the workspace (legacy actor_id, actor_npub and npub aliases remain supported). With ensure_workspace_member:true, member_npub must be a valid full npub and kind is required as human or agent. Actor aliases, role and nested-group fields are rejected in enrollment mode. Absent workspace membership is created as member; existing roles, human/agent kinds and profiles are preserved even under races. Existing app/service actors are rejected. Enrollment, default Workspace group membership, target group membership, audit and a directory-safe workspace.membership.changed outbox invalidation commit together or roll back. Duplicates preserve membership attribution and emit no extra invalidation. Response shape is unchanged. Older servers may ignore the flag and return workspace_member_not_found: clients must not fall back to POST workspace members.',
+          description: 'Only groups with membership_managed=true reject direct and nested membership edits. Requires existing workspace.manage authorization. Without ensure_workspace_member, the actor must already belong to the workspace (legacy actor_id, actor_npub and npub aliases remain supported). With ensure_workspace_member:true, member_npub must be a valid full npub and kind is required as human or agent. Actor aliases, role and nested-group fields are rejected in enrollment mode. Absent workspace membership is created as member; existing roles, human/agent kinds and profiles are preserved even under races. Existing app/service actors are rejected. Enrollment, default Workspace group membership, target group membership, audit and a directory-safe workspace.membership.changed outbox invalidation commit together or roll back. Duplicates preserve membership attribution and emit no extra invalidation. Response shape is unchanged. Older servers may ignore the flag and return workspace_member_not_found: clients must not fall back to POST workspace members.',
           parameters: [
             { name: 'workspaceId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
             { name: 'groupId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },

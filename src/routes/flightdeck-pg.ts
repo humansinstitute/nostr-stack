@@ -4579,9 +4579,9 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/groups', async (c) => {
 });
 
 async function isManagedGroup(workspaceId: string, groupId: string) {
-  const [group] = await getDb()`SELECT kind FROM flightdeck_pg_groups
+  const [group] = await getDb()`SELECT 1 FROM flightdeck_pg_managed_groups
     WHERE workspace_id=${workspaceId} AND id=${groupId}`;
-  return group?.kind === 'system';
+  return Boolean(group);
 }
 
 flightDeckPgRouter.post('/workspaces/:workspaceId/groups/:groupId/members', async (c) => {

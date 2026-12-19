@@ -240,11 +240,13 @@ The delivery profile grants no permissions. A member may set its own profile. Se
 
 #### Automatic workspace groups
 
-In Flight Deck PG workspaces every member joins Workspace. Owner and admin roles also join Admins. Agent identities and legacy humans with the workspace agent role join Agents. Other humans join People. App roles and app or service identities join neither Agents nor People. Global actor kind is preserved on re-enrollment. Role updates reconcile the workspace's groups, and removing a member cascades through the roster and requires the usual key rotation. Invite redemption uses Workspace so a returning agent cannot acquire People access.
+NStack automatically maintains system groups for sync-encrypted workspaces (a non-null `encryption_epoch`) and workspaces created after the migration. The migration sets `automatic_groups` to false for existing rows and changes the insert default to true. Replaying setup or restarting the server does not opt an existing plaintext or E1 workspace in. Those workspaces keep manual group administration, the original Workspace backfill and existing member API behavior.
 
-Use the membership and role APIs for system groups. Direct member edits and nesting under a system parent return `409 system_group_managed`. Custom parents and their manual memberships remain intact.
+Clients should disable direct membership and child-group edits only when `groups[].membership_managed === true` in the Flight Deck PG groups list or directory. A missing or false value keeps manual controls available subject to authorization. Group kind alone cannot distinguish the two policies. The server rejects edits under managed parents with `409 system_group_managed`.
 
-Before upgrading, review active grants to People and Agents, including those inherited through custom parents. Existing members acquire those permissions immediately. Check for non-system groups occupying reserved names and resolve collisions before rollout. Back up current rosters and nested edges. Reconciliation removes inconsistent system assignments and edges under system parents. Rolling back application code alone cannot restore them. Allow time for membership writes, locks and record-access refreshes. Upgrade clients that still try a second manual group add, then verify profile, subscription and a fresh addressed message. Reuse existing key wraps.
+In managed workspaces every member joins Workspace. Owners and administrators join Admins. A demotion removes only the Admins membership created automatically for that role. Existing direct and nested Admins grants survive reconciliation and role changes. Agent identities and humans with the agent role join Agents. Other humans join People. App roles and app or service identities join neither. Removing a member still cascades through the roster and requires the usual key rotation in encrypted workspaces.
+
+Before upgrading, review effective grants to Agents and People in sync-encrypted workspaces, including permissions inherited through parent groups. Back up rosters and nested edges. Reconciliation replaces inconsistent direct memberships and removes child edges under managed Agents and People. Rolling back application code alone cannot restore them. Verify the access profile, subscription and a fresh addressed message using existing key wraps.
 
 #### 4.7.5 Still refused
 
