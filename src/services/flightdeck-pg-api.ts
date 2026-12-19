@@ -2463,24 +2463,6 @@ export async function createFlightDeckPgWorkspaceMember(
     DO UPDATE SET role = EXCLUDED.role
     RETURNING workspace_id, actor_id, role, created_at
   `;
-  await sql`
-    INSERT INTO flightdeck_pg_group_memberships (workspace_id, group_id, actor_id, created_by_actor_id)
-    SELECT ${input.workspaceId}, g.id, ${actor.id}, ${input.createdByActorId}
-    FROM flightdeck_pg_groups g
-    WHERE g.workspace_id = ${input.workspaceId}
-      AND g.name = 'Workspace'
-    ON CONFLICT (workspace_id, group_id, actor_id) DO NOTHING
-  `;
-  if (role === 'owner' || role === 'admin') {
-    await sql`
-      INSERT INTO flightdeck_pg_group_memberships (workspace_id, group_id, actor_id, created_by_actor_id)
-      SELECT ${input.workspaceId}, g.id, ${actor.id}, ${input.createdByActorId}
-      FROM flightdeck_pg_groups g
-      WHERE g.workspace_id = ${input.workspaceId}
-        AND g.name = 'Admins'
-      ON CONFLICT (workspace_id, group_id, actor_id) DO NOTHING
-    `;
-  }
   await reconcileFlightDeckPgDmDefaults(sql, input.workspaceId);
   return { actor, membership };
 }

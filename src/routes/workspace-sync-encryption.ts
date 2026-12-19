@@ -287,10 +287,10 @@ workspaceSyncEncryptionRouter.post('/workspaces/:workspaceId/sync-encryption/inv
     rejectSyncPlaintextFields(body, ['proof']);
     const ctx = await resolveFlightDeckPgRequestContext({ workspaceId, actorNpub: auth.userNpub });
     if (!ctx.workspace || !await resolveSyncEncState(ctx.workspace.id)) return generic;
-    const [people] = await getDb()<{ id: string }[]>`SELECT id FROM flightdeck_pg_groups WHERE workspace_id = ${ctx.workspace.id} AND name = 'People' LIMIT 1`;
+    const [everyone] = await getDb()<{ id: string }[]>`SELECT id FROM flightdeck_pg_groups WHERE workspace_id = ${ctx.workspace.id} AND kind = 'system' AND name = 'Workspace' LIMIT 1`;
     const redeemed = await redeemSyncInvite({
       workspaceId: ctx.workspace.id, appNpub: ctx.workspace.app_npub, inviteId: c.req.param('inviteId') ?? '', redeemerNpub: auth.userNpub,
-      proof: body.proof, peopleGroupId: people?.id ?? null,
+      proof: body.proof, workspaceGroupId: everyone?.id ?? null,
     });
     c.header('Cache-Control', 'private, no-store');
     return c.json({ identity: buildFlightDeckPgIdentity(ctx.workspace, ctx.workspace.app_npub), workspace_id: ctx.workspace.id, redemption: redeemed });
@@ -309,6 +309,12 @@ const FLIGHT_DECK_SYNC_WRITE_ALLOWLIST: ReadonlyArray<readonly [string, RegExp]>
   // Content: handlers require an enc envelope and reject plaintext (body-checked below as well)
   ['POST', new RegExp(`^/channels/${ID}/messages$`)],
   ['PATCH', new RegExp(`^/messages/${ID}$`)],
+  // Strict NIP-98 inbox operations. Content hydration remains unavailable.
+  ['PUT', /^\/agent-notifications\/access-profile$/],
+  ['DELETE', /^\/agent-notifications\/access-profile$/],
+  ['POST', /^\/agent-notifications\/subscriptions$/],
+  ['DELETE', new RegExp(`^/agent-notifications/subscriptions/${ID}$`)],
+  ['POST', new RegExp(`^/agent-notifications/${ID}/ack$`)],
   // Key management
   ['POST', /^\/sync-encryption\/(keys|rotate|invites)$/],
   ['POST', new RegExp(`^/sync-encryption/invites/${ID}/(revoke|redeem)$`)],
@@ -363,6 +369,14 @@ function isEmptyValue(value: unknown): boolean {
 /** Central plaintext check for structural writes; content routes are also enforced by their handlers. */
 export function checkSyncStructuralBody(method: string, relPath: string, body: Record<string, unknown> | null): void {
   const m = method.toUpperCase();
+  if (relPath.startsWith('/agent-notifications/')) {
+    if (!body && m !== 'DELETE') throw new SyncEncError(400, 'validation_error', 'body must be valid JSON');
+    const keys = relPath.endsWith('/access-profile') ? ['profile', 'scope', 'actor_npub']
+      : relPath.endsWith('/subscriptions') ? ['consumer_id']
+      : m === 'POST' ? ['subscription_id', 'outcome', 'code'] : [];
+    if (body) rejectSyncPlaintextFields(body, keys);
+    return;
+  }
   if (m === 'POST' && /^\/scopes$/.test(relPath)) {
     if (!body) throw new SyncEncError(400, 'validation_error', 'body must be valid JSON');
     rejectSyncPlaintextFields(body, ['name', 'kind']);

@@ -5483,7 +5483,7 @@ export function buildOpenApiDocument(origin: string) {
         post: {
           tags: ['Flight Deck PG'],
           summary: 'Add a typed Flight Deck PG workspace member',
-          description: 'Implemented PH1-5 runtime workspace membership creation. Authorizes workspace.invite and creates membership in the system Workspace group. Workspace group login and explicit content grants are independent: no scope/channel content grant is created by membership. Owner/admin membership also joins Admins and requires the canonical workspace owner. Owner roles cannot be demoted through this endpoint.',
+          description: 'Requires workspace.invite. Automatically maintains Workspace, Agents (agent identities or human identities with agent role), People (other humans), and Admins (owner/admin roles). App roles are excluded from Agents and People. Existing actor kind is preserved. Existing group grants apply immediately. Workspace group login and explicit content grants are independent: no scope/channel content grant is created by membership. Owner/admin membership also joins Admins and requires the canonical workspace owner. Owner roles cannot be demoted through this endpoint.',
           parameters: [
             { name: 'workspaceId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
           ],
@@ -5504,7 +5504,7 @@ export function buildOpenApiDocument(origin: string) {
         post: {
           tags: ['Flight Deck PG'], security: [{ nip98: [] }],
           summary: 'Add a workspace actor to a group, optionally enrolling a person atomically',
-          description: 'Requires existing workspace.manage authorization. Without ensure_workspace_member, the actor must already belong to the workspace (legacy actor_id, actor_npub and npub aliases remain supported). With ensure_workspace_member:true, member_npub must be a valid full npub and kind is required as human or agent. Actor aliases, role and nested-group fields are rejected in enrollment mode. Absent workspace membership is created as member; existing roles, human/agent kinds and profiles are preserved even under races. Existing app/service actors are rejected. Enrollment, default Workspace group membership, target group membership, audit and a directory-safe workspace.membership.changed outbox invalidation commit together or roll back. Duplicates preserve membership attribution and emit no extra invalidation. Response shape is unchanged. Older servers may ignore the flag and return workspace_member_not_found: clients must not fall back to POST workspace members.',
+          description: 'System groups reject direct and nested membership edits. Requires existing workspace.manage authorization. Without ensure_workspace_member, the actor must already belong to the workspace (legacy actor_id, actor_npub and npub aliases remain supported). With ensure_workspace_member:true, member_npub must be a valid full npub and kind is required as human or agent. Actor aliases, role and nested-group fields are rejected in enrollment mode. Absent workspace membership is created as member; existing roles, human/agent kinds and profiles are preserved even under races. Existing app/service actors are rejected. Enrollment, default Workspace group membership, target group membership, audit and a directory-safe workspace.membership.changed outbox invalidation commit together or roll back. Duplicates preserve membership attribution and emit no extra invalidation. Response shape is unchanged. Older servers may ignore the flag and return workspace_member_not_found: clients must not fall back to POST workspace members.',
           parameters: [
             { name: 'workspaceId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
             { name: 'groupId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
@@ -5527,7 +5527,7 @@ export function buildOpenApiDocument(origin: string) {
             '401': { description: 'Invalid NIP-98 authentication' },
             '403': { description: 'workspace.manage required; no enrollment' },
             '404': { description: 'Group not found, or workspace_member_not_found in legacy mode' },
-            '409': { description: 'actor_kind_conflict: existing actor is an app or service; no writes' },
+            '409': { description: 'system_group_managed or actor_kind_conflict (app/service); no writes' },
           },
         },
       },

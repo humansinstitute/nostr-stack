@@ -572,6 +572,12 @@ async function buildContextThen<T>(sql: Sql, r: Recipient, notificationId: strin
 
 export async function contextIn(t: Sql, r: Recipient, n: FullNotification, policy: ContextPolicy): Promise<any> {
   {
+    const [workspace] = await t`SELECT encryption_epoch FROM flightdeck_pg_workspaces WHERE id = ${r.workspaceId}`;
+    if (workspace?.encryption_epoch != null) {
+      await lockChannels(t, r.workspaceId, [n.channel_id]);
+      await assertNotificationLive(t, r, n);
+      throw fail(409, 'unsupported_crypto_capability', 'Use the inbox source identifiers and authorized encrypted record reads');
+    }
     const [e1Table] = await t<{ t: string | null }[]>`SELECT to_regclass('flightdeck_pg_e1_governance_events')::text AS t`;
     if (e1Table?.t) {
       const [encryptedWs] = await t<{ exists: boolean }[]>`

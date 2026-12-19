@@ -5,8 +5,7 @@ import postgres from 'postgres';
 import { finalizeEvent, getPublicKey, nip19 } from 'nostr-tools';
 import { closeDb, setDb } from '../src/db';
 import { createApp } from '../src/server';
-// Legacy fixture without the runtime schema and without agent classifications: explicit, test-only ceiling provider.
-import { unclassifiedFixtureCeiling } from '../src/services/agent-notifications';
+import { ensureRuntimeSchema } from '../src/schema/ensure-runtime-schema';
 import { splitSqlStatements } from '../src/schema/sql-statements';
 import { authorizeFlightDeckPgOperation } from '../src/services/flightdeck-pg-authorization';
 
@@ -102,6 +101,7 @@ beforeAll(async () => {
   setDb(sql);
   const migration = readFileSync(new URL('../src/schema/001_init.sql', import.meta.url), 'utf8');
   for (const statement of splitSqlStatements(migration)) await sql.unsafe(statement);
+  await ensureRuntimeSchema(sql);
   for (const [npub, kind, label] of [
     [ownerNpub, 'human', 'Owner'], [managerNpub, 'human', 'Existing administrator'],
     [stableNpub, 'agent', 'Rick'], [retiredNpub, 'agent', 'OLD RICK'], [peerNpub, 'human', 'Peer'],
@@ -110,7 +110,7 @@ beforeAll(async () => {
     actors.set(npub, a.id);
   }
   await sql`INSERT INTO user_profiles(user_npub,display_name) VALUES(${retiredNpub},'Rick'),(${stableNpub},'OLD RICK')`;
-  app = createApp({ agentCeiling: unclassifiedFixtureCeiling });
+  app = createApp();
 }, 30000);
 
 afterAll(async () => { await closeDb(); });

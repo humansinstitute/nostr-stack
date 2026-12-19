@@ -101,7 +101,7 @@ const BASE = '/api/v4/flightdeck-pg/workspaces/{workspaceId}/agent-notifications
 export const agentNotificationPaths = {
   [`${BASE}/subscriptions`]: {
     post: op('Create or recover an agent notification subscription', {
-      description: 'Idempotent per (workspace, verified recipient, consumer_id). New consumers start at now so copied or prior work cannot dispatch. Recovery preserves the original floor (including legacy lookback floors) and acknowledged cursor; the caller cannot widen it.',
+      description: 'Sync-encrypted workspaces support metadata-only poll and SSE delivery. Fetch encrypted records separately under current ACLs. Idempotent per (workspace, verified recipient, consumer_id). New consumers start at now so copied or prior work cannot dispatch. Recovery preserves the original floor (including legacy lookback floors) and acknowledged cursor; the caller cannot widen it.',
       requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['consumer_id'], properties: { consumer_id: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$' } } } } } },
       responses: { '200': json(ref('AgentNotificationSubscription'), 'Recovered'), '201': json(ref('AgentNotificationSubscription'), 'Created'), ...authErrors },
     }),
@@ -131,14 +131,14 @@ export const agentNotificationPaths = {
     get: op('Read bounded, revalidated context for one notification', {
       description: 'Recipient-bound, lock-linearized, relationship-revalidated. Default bounded_transcript (thread lineage incl. inherited range, <=20 messages / 32 KiB); AGENT_NOTIF_CONTEXT_POLICY=trigger_only for trigger only. No URLs. Unknown and foreign ids are byte-identical 404s.',
       parameters: [notificationParam],
-      responses: { '200': json({ type: 'object', properties: { channel: ref('AgentNotificationContextChannel') } }), '403': err('access_revoked | relationship_removed | workspace_membership_required'), '404': err('notification_not_found'), '410': err('source_gone'), '503': err('authorization_contention'), '401': authErrors['401'] },
+      responses: { '200': json({ type: 'object', properties: { channel: ref('AgentNotificationContextChannel') } }), '403': err('access_revoked | relationship_removed | workspace_membership_required'), '404': err('notification_not_found'), '409': err('unsupported_crypto_capability (encrypted workspace)'), '410': err('source_gone'), '503': err('authorization_contention'), '401': authErrors['401'] },
     }),
   },
   [`${BASE}/{notificationId}/attachments/{storageObjectId}`]: {
     get: op('Download an attachment of the notification trigger/context entity', {
       description: 'Recipient-signed every time; no bearer URL is ever issued by this flow.',
       parameters: [notificationParam, { name: 'storageObjectId', in: 'path', required: true, schema: uuid }],
-      responses: { '200': { description: 'Attachment bytes' }, '403': err('access_revoked'), '404': err('attachment_not_found | notification_not_found'), '410': err('source_gone'), '401': authErrors['401'] },
+      responses: { '200': { description: 'Attachment bytes' }, '403': err('access_revoked'), '404': err('attachment_not_found | notification_not_found'), '409': err('unsupported_crypto_capability (encrypted workspace)'), '410': err('source_gone'), '401': authErrors['401'] },
     }),
   },
   [`${BASE}/{notificationId}/ack`]: {

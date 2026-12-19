@@ -911,40 +911,10 @@ async function ensureLegacyRuntimeSchema(sql: DbClient) {
   `);
 
   await sql.unsafe(`
-    CREATE OR REPLACE FUNCTION flightdeck_pg_ensure_workspace_group_membership()
-    RETURNS TRIGGER AS $$
-    DECLARE
-      workspace_group_id UUID;
-    BEGIN
-      SELECT id INTO workspace_group_id
-      FROM flightdeck_pg_groups
-      WHERE workspace_id = NEW.workspace_id
-        AND name = 'Workspace'
-      LIMIT 1;
-
-      IF workspace_group_id IS NOT NULL THEN
-        INSERT INTO flightdeck_pg_group_memberships (workspace_id, group_id, actor_id, created_by_actor_id)
-        VALUES (NEW.workspace_id, workspace_group_id, NEW.actor_id, NEW.created_by_actor_id)
-        ON CONFLICT (workspace_id, group_id, actor_id) DO NOTHING;
-      END IF;
-
-      RETURN NEW;
-    END;
-    $$ LANGUAGE plpgsql;
-  `);
-
-  await sql.unsafe(`
     DROP TRIGGER IF EXISTS trg_flightdeck_pg_default_groups ON flightdeck_pg_workspaces;
     CREATE TRIGGER trg_flightdeck_pg_default_groups
     AFTER INSERT ON flightdeck_pg_workspaces
     FOR EACH ROW EXECUTE FUNCTION flightdeck_pg_ensure_default_groups();
-  `);
-
-  await sql.unsafe(`
-    DROP TRIGGER IF EXISTS trg_flightdeck_pg_workspace_group_membership ON flightdeck_pg_workspace_memberships;
-    CREATE TRIGGER trg_flightdeck_pg_workspace_group_membership
-    AFTER INSERT OR UPDATE OF actor_id ON flightdeck_pg_workspace_memberships
-    FOR EACH ROW EXECUTE FUNCTION flightdeck_pg_ensure_workspace_group_membership();
   `);
 
   await sql.unsafe(`
@@ -953,16 +923,6 @@ async function ensureLegacyRuntimeSchema(sql: DbClient) {
     FROM flightdeck_pg_workspaces w
     CROSS JOIN (VALUES ('Admins'), ('Agents'), ('People'), ('Workspace')) AS default_groups(group_name)
     ON CONFLICT (workspace_id, name) DO NOTHING
-  `);
-
-  await sql.unsafe(`
-    INSERT INTO flightdeck_pg_group_memberships (workspace_id, group_id, actor_id, created_by_actor_id)
-    SELECT m.workspace_id, g.id, m.actor_id, m.created_by_actor_id
-    FROM flightdeck_pg_workspace_memberships m
-    JOIN flightdeck_pg_groups g
-      ON g.workspace_id = m.workspace_id
-     AND g.name = 'Workspace'
-    ON CONFLICT (workspace_id, group_id, actor_id) DO NOTHING
   `);
 
   await sql.unsafe(`
@@ -1318,29 +1278,6 @@ async function ensureLegacyRuntimeSchema(sql: DbClient) {
   `);
 
   await sql.unsafe(`
-    INSERT INTO flightdeck_pg_group_memberships (workspace_id, group_id, actor_id, created_by_actor_id)
-    SELECT m.workspace_id, g.id, m.actor_id, COALESCE(w.created_by_actor_id, m.created_by_actor_id, m.actor_id)
-    FROM flightdeck_pg_workspace_memberships m
-    JOIN flightdeck_pg_workspaces w ON w.id = m.workspace_id
-    JOIN flightdeck_pg_groups g
-      ON g.workspace_id = m.workspace_id
-      AND g.name = 'Workspace'
-    ON CONFLICT (workspace_id, group_id, actor_id) DO NOTHING
-  `);
-
-  await sql.unsafe(`
-    INSERT INTO flightdeck_pg_group_memberships (workspace_id, group_id, actor_id, created_by_actor_id)
-    SELECT m.workspace_id, g.id, m.actor_id, COALESCE(w.created_by_actor_id, m.created_by_actor_id, m.actor_id)
-    FROM flightdeck_pg_workspace_memberships m
-    JOIN flightdeck_pg_workspaces w ON w.id = m.workspace_id
-    JOIN flightdeck_pg_groups g
-      ON g.workspace_id = m.workspace_id
-      AND g.name = 'Admins'
-    WHERE m.role IN ('owner', 'admin')
-    ON CONFLICT (workspace_id, group_id, actor_id) DO NOTHING
-  `);
-
-  await sql.unsafe(`
     INSERT INTO flightdeck_pg_scopes (workspace_id, name, description, kind, created_by_actor_id)
     SELECT w.id, 'DMs', 'Direct message conversations', 'dm', w.created_by_actor_id
     FROM flightdeck_pg_workspaces w
@@ -1394,7 +1331,7 @@ async function ensureLegacyRuntimeSchema(sql: DbClient) {
     JOIN flightdeck_pg_workspaces w ON w.id = s.workspace_id
     JOIN flightdeck_pg_groups g
       ON g.workspace_id = s.workspace_id
-      AND g.name = 'Admins'
+      AND g.kind = 'system' AND g.name = 'Admins'
     ON CONFLICT (
       workspace_id,
       principal_type,
@@ -1438,7 +1375,7 @@ async function ensureLegacyRuntimeSchema(sql: DbClient) {
         ('People', 'workspace.read'),
         ('Workspace', 'workspace.read')
     ) AS perms(group_name, permission)
-    WHERE g.name = perms.group_name
+    WHERE g.kind = 'system' AND g.name = perms.group_name
     ON CONFLICT (
       workspace_id,
       principal_type,
@@ -4571,6 +4508,7 @@ async function ensureLegacyRuntimeSchema(sql: DbClient) {
   await sql.unsafe(readFileSync(new URL('./agent-notifications-v1.sql', import.meta.url), 'utf8'));
 
   await sql.unsafe(readFileSync(new URL('./workspace-membership-admin-v1.sql', import.meta.url), 'utf8'));
+  await sql.unsafe(readFileSync(new URL('./automatic-groups.sql', import.meta.url), 'utf8'));
 
   await sql.unsafe(readFileSync(new URL('./channel-move-v1.sql', import.meta.url), 'utf8'));
 

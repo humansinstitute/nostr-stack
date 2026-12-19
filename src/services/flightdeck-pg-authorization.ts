@@ -212,10 +212,8 @@ export async function resolveOrCreateFlightDeckPgActor(
     VALUES (${normalizedActorNpub}, ${kind}, ${displayName})
     ON CONFLICT (npub)
     DO UPDATE SET
-      kind = CASE
-        WHEN ${incomingIsSetupPlaceholder} THEN flightdeck_pg_actors.kind
-        ELSE EXCLUDED.kind
-      END,
+      -- A workspace invitation must never reclassify a global identity.
+      kind = flightdeck_pg_actors.kind,
       display_name = CASE
         WHEN EXCLUDED.display_name IS NULL THEN flightdeck_pg_actors.display_name
         WHEN flightdeck_pg_actors.display_name IS NULL THEN EXCLUDED.display_name

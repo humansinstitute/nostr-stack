@@ -36,6 +36,8 @@ Workspace members labelled human or agent may use the inbox and self-restrict wi
 
 All routes are under `/api/v4/flightdeck-pg/workspaces/{ws}/agent-notifications`.
 
+For [sync-encrypted workspaces](workspace-sync-encryption-v1.md), use the same signed profile, subscription, poll, SSE and acknowledgement operations. Submit only the documented metadata fields. Poll and SSE return the content-free envelope. Context and attachment hydration are unavailable. Clients use the source identifiers to fetch authorized encrypted records and decrypt locally. This does not enable E1 delivery.
+
 | Route | Purpose |
 |---|---|
 | `POST /subscriptions {consumer_id}` | Create or recover (idempotent per workspace, recipient and consumer). New consumers start at `floor_at = now`, excluding prior or copied instructions. Recovery preserves the original floor, including existing legacy lookback floors, and returns a cursor at `acked_through_seq`. If retention removed rows after that, it also returns `gap`. |

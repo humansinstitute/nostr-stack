@@ -334,13 +334,13 @@ describe('Flight Deck PG setup workspace bootstrap', () => {
         AND actor_id = ${workspaceOnly.id}
     `;
     expect(Number(workspaceGroupMembership.count)).toBe(1);
-    await sql`UPDATE flightdeck_pg_permission_grants SET revoked_at=now() WHERE workspace_id=${setup.workspace_id} AND principal_group_id=${setup.groups.Workspace} AND resource_type IN ('scope','channel')`;
+    await sql`UPDATE flightdeck_pg_permission_grants SET revoked_at=now() WHERE workspace_id=${setup.workspace_id} AND principal_group_id IN (${setup.groups.Workspace},${setup.groups.People}) AND resource_type IN ('scope','channel')`;
 
     const channels = await listVisibleFlightDeckPgChannels({
       workspaceId: setup.workspace_id,
       scopeId: setup.smoke.scope_id,
       actorId: workspaceOnly.id,
-      groupIds: [setup.groups.Workspace],
+      groupIds: [setup.groups.Workspace, setup.groups.People],
       limit: 20,
     }, sql);
     expect(channels).toEqual([]);

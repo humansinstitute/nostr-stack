@@ -234,7 +234,17 @@ The real emoji is inside the envelope. The server stores a fixed placeholder emo
 
 #### 4.7.4 Agents and notifications
 
-Agents are ordinary members: they hold a wrapped key like anyone else, sign requests with their own identity, are routed from `mentions` / `assigned_to_npub` and read ciphertext which they open with their own key. Notification, outbox, SSE and record-sync payloads contain ids, placeholders and the opaque envelope only. A notification that would normally preview text carries `[encrypted]`.
+Agents sign with their own identities and decrypt authorized record reads locally. In a sync-encrypted workspace, the [strict agent inbox](agent-notifications-v1.md) accepts access-profile changes, subscription creation, recovery and revocation, and acknowledgements. Polling and SSE carry addressing metadata and source identifiers only. The inbox never sends record envelopes, previews, attachment data or keys. Legacy context and attachment hydration return `409 unsupported_crypto_capability` for otherwise authorized requests. Fetch the source through its normal API and open its envelope with the recipient's workspace key.
+
+The delivery profile grants no permissions. A member may set its own profile. Setting another member's profile requires workspace management authority. The subscriber signs for itself. Register before sending new work because a new subscription starts at creation time. Keep the same consumer ID on retries.
+
+#### Automatic workspace groups
+
+In Flight Deck PG workspaces every member joins Workspace. Owner and admin roles also join Admins. Agent identities and legacy humans with the workspace agent role join Agents. Other humans join People. App roles and app or service identities join neither Agents nor People. Global actor kind is preserved on re-enrollment. Role updates reconcile the workspace's groups, and removing a member cascades through the roster and requires the usual key rotation. Invite redemption uses Workspace so a returning agent cannot acquire People access.
+
+Use the membership and role APIs for system groups. Direct member edits and nesting under a system parent return `409 system_group_managed`. Custom parents and their manual memberships remain intact.
+
+Before upgrading, review active grants to People and Agents, including those inherited through custom parents. Existing members acquire those permissions immediately. Check for non-system groups occupying reserved names and resolve collisions before rollout. Back up current rosters and nested edges. Reconciliation removes inconsistent system assignments and edges under system parents. Rolling back application code alone cannot restore them. Allow time for membership writes, locks and record-access refreshes. Upgrade clients that still try a second manual group add, then verify profile, subscription and a fresh addressed message. Reuse existing key wraps.
 
 #### 4.7.5 Still refused
 
@@ -258,7 +268,7 @@ Two ways to bring someone in, neither of which sends a secret to NStack.
 2. Both sides derive two independent key pairs: `HMAC-SHA256(secret, "nstack-sync-v1-invite-wrap\n<workspace_id>\n<invite_id>")` is the wrap secret key and `...-proof\n...` the proof secret key. Neither is an account or workspace signer.
 3. `POST /workspaces/:id/sync-encryption/invites` (needs `workspace.invite`): `{ invite_id, wrap_pubkey, proof_pubkey, wraps: [{epoch, wrapped_key}...], expires_at? }`. `wrapped_key` is the normal 2.3 wrap from the inviter to `wrap_pubkey`; `wraps` must cover exactly epochs `1..current`. Expiry is at most 14 days (default 7). Refused while rotation is pending.
 4. The invitee derives the same keys and calls `POST .../sync-encryption/invites/:invite_id/redeem` `{ "proof": <kind 33361 event signed by the proof key; tags protocol=nstack-sync-v1-invite, workspace_id, invite_id, actor_npub=<redeemer npub>; empty content; created_at within 10 minutes> }`, authenticated with the invitee's normal NIP-98 identity. The invitee need not be a member yet.
-5. NStack verifies the proof, re-checks that the issuer still holds `workspace.invite`, enrols the invitee as an ordinary `member` of the People group (scope and channel grants still decide access) and returns `{wrapper_npub, wrap_pubkey, wraps}`. The invitee opens each wrap with the wrap secret key and `wrapper_npub`, verifies workspace id and epoch, then publishes a wrap of each key to its own npub (4.3, self wrap).
+5. NStack verifies the proof, re-checks that the issuer still holds `workspace.invite`, enrols a new invitee as an ordinary workspace `member` with automatic group assignment (scope and channel grants still decide access) and returns `{wrapper_npub, wrap_pubkey, wraps}`. The invitee opens each wrap with the wrap secret key and `wrapper_npub`, verifies workspace id and epoch, then publishes a wrap of each key to its own npub (4.3, self wrap).
 6. The invite is single-person: the first redeemer is recorded; a different npub is refused, the same npub may retry. Unknown, expired, revoked, taken-by-another and bad-proof requests all return the same `404 invite_not_found`. `POST .../invites/:invite_id/revoke` (issuer or `workspace.manage`) stops future redemption. Redeeming while a rotation is pending is `409 encryption_rotation_required`; the invitee receives only epochs wrapped at creation, so later epochs are published by a key holder (4.3).
 
 Never put the secret, either derived secret key, or a label for the invitee in any request to NStack. The server stores only the two public keys, the wraps and timestamps.

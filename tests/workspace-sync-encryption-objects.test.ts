@@ -401,6 +401,79 @@ describe('confidential out-of-band invitations', () => {
 });
 
 describe('agent routing, notifications, sync reads, rotation and legacy', () => {
+  test('migration repairs existing members idempotently without reissuing keys or modifying custom groups', async () => {
+    const owner = makeUser(), agent = makeUser(), human = makeUser();
+    const ws = await createSyncWorkspace(owner);
+    const w = ws.workspaceId;
+    const a = await addMember(ws, owner, agent, 'agent');
+    const h = await addMember(ws, owner, human, 'human');
+    await shareKeys(ws, owner, agent);
+    const keys = () => sql`SELECT * FROM flightdeck_pg_sync_enc_keys WHERE workspace_id=${w} ORDER BY recipient_actor_id`;
+    const before = await keys();
+    const names = async (id: string) => (await sql`SELECT g.name FROM flightdeck_pg_group_memberships m
+      JOIN flightdeck_pg_groups g ON g.workspace_id=m.workspace_id AND g.id=m.group_id
+      WHERE m.workspace_id=${w} AND m.actor_id=${id} ORDER BY g.name`).map(r => r.name);
+    const custom = randomUUID();
+    await sql`INSERT INTO flightdeck_pg_groups(id,workspace_id,name,kind) VALUES(${custom},${w},'Custom','custom')`;
+    await sql`DELETE FROM flightdeck_pg_group_memberships WHERE workspace_id=${w} AND actor_id=${a} AND group_id=${ws.groups.Agents}`;
+    await sql`INSERT INTO flightdeck_pg_group_memberships(workspace_id,group_id,actor_id)
+      VALUES(${w},${custom},${a}),(${w},${ws.groups.People},${a}),(${w},${ws.groups.Admins},${a})`;
+    await sql`INSERT INTO flightdeck_pg_group_edges(workspace_id,parent_group_id,child_group_id)
+      VALUES(${w},${ws.groups.Admins},${custom}),(${w},${custom},${ws.groups.Agents})`;
+    const migration = readFileSync(join(import.meta.dir, '../src/schema/automatic-groups.sql'), 'utf8');
+    expect(readFileSync(join(import.meta.dir, '../src/schema/001_init.sql'), 'utf8')).toContain(migration);
+    await sql.unsafe(migration);
+    await sql.unsafe(migration);
+    expect(await names(a)).toEqual(['Agents','Custom','Workspace']);
+    expect(await keys()).toEqual(before);
+    const edges = await sql`SELECT parent_group_id, child_group_id FROM flightdeck_pg_group_edges WHERE workspace_id=${w}`;
+    expect([...edges]).toEqual([{ parent_group_id: custom, child_group_id: ws.groups.Agents }]);
+    const role = async (value: string) => sql`UPDATE flightdeck_pg_workspace_memberships SET role=${value} WHERE workspace_id=${w} AND actor_id=${h}`;
+    await role('admin');
+    expect(await names(h)).toEqual(['Admins','People','Workspace']);
+    await role('agent');
+    expect(await names(h)).toEqual(['Agents','Workspace']);
+    await role('member');
+    expect(await names(h)).toEqual(['People','Workspace']);
+    expect((await api(`${base(ws)}/groups/${ws.groups.Workspace}/members/${h}`, 'DELETE', owner)).status).toBe(409);
+    expect((await api(`${base(ws)}/groups/${ws.groups.Admins}/members`, 'POST', owner, {actor_id:a})).status).toBe(409);
+    await sql`DELETE FROM flightdeck_pg_workspace_memberships WHERE workspace_id=${w} AND actor_id=${a}`;
+    expect(await names(a)).toEqual([]);
+    expect((await sql`SELECT encryption_rotation_required FROM flightdeck_pg_workspaces WHERE id=${w}`)[0].encryption_rotation_required).toBe(true);
+  });
+
+  test('encrypted mentions reach only an authorized subscriber as metadata over poll and SSE', async () => {
+    const owner = makeUser(), agent = makeUser();
+    const ws = await createSyncWorkspace(owner);
+    const actor = await addMember(ws, owner, agent, 'agent');
+    const inbox = base(ws) + '/agent-notifications';
+    expect((await api(inbox + '/access-profile', 'PUT', agent, {profile: 'notification_only'})).status).toBe(200);
+    const sub = await api(inbox + '/subscriptions', 'POST', agent, {consumer_id: 'chat'});
+    expect(sub.status).toBe(201);
+    const query = '?cursor=' + encodeURIComponent(sub.json.cursor);
+    const id = randomUUID(), marker = randomUUID();
+    const enc = seal(ws, 1, 'message', recordCtx(ws, id), {v: 1, body: marker});
+    const sent = await api(`${base(ws)}/channels/${ws.channelId}/messages`, 'POST', owner, {
+      id, enc, create_thread: true, mentions: [{type: 'agent', npub: agent.npub}],
+      message_signature: messageSignature(owner, {...ws, envelope: enc}),
+    });
+    expect(sent.status).toBe(201);
+    const { processAgentIntakeBatch } = await import('../src/services/agent-notification-projector');
+    for (let i = 0; i < 20; i++) if (!(await processAgentIntakeBatch({sql, limit: 50})).claimed) break;
+    const poll = await api(inbox + query, 'GET', agent);
+    expect(poll.json.notifications[0].source).toMatchObject({type: 'message', id, channel_id: ws.channelId});
+    const stream = await readStreamFor(inbox + '/stream' + query, agent, async () => {}, 800);
+    for (const text of [stream, poll.text]) {
+      expect(text).toContain(id);
+      expect(text).not.toContain(marker);
+      expect(text).not.toContain(enc.ct);
+      expect(text).not.toContain('wrapped_key');
+    }
+    expect((await api(inbox + query, 'GET', owner)).status).not.toBe(200);
+    await sql`DELETE FROM flightdeck_pg_workspace_memberships WHERE workspace_id=${ws.workspaceId} AND actor_id=${actor}`;
+    expect((await api(inbox + query, 'GET', agent)).status).toBe(403);
+  });
+
   test('ordinary agents are routed from structural mentions; ciphertext only in notifications, SSE and sync reads; rotation blocks writes', async () => {
     const alice = makeUser(); const agent = makeUser(); const bob = makeUser();
     const ws = await createSyncWorkspace(alice);
@@ -408,6 +481,16 @@ describe('agent routing, notifications, sync reads, rotation and legacy', () => 
     await addMember(ws, alice, bob, 'human');
     await shareKeys(ws, alice, agent);
     await shareKeys(ws, alice, bob);
+    const inbox = `${base(ws)}/agent-notifications`;
+    const profile = { actor_npub: agent.npub, profile: 'notification_only', scope: 'workspace' };
+    expect((await api(inbox+'/access-profile', 'PUT', bob, profile)).status).toBe(403);
+    expect((await api(inbox+'/access-profile', 'PUT', alice, profile)).status).toBe(200);
+    const consumer = { consumer_id: 'sync-test' };
+    expect((await api(inbox+'/subscriptions', 'POST', agent, {...consumer, body:'forbidden'})).status).toBe(422);
+    expect((await api(inbox+'/subscriptions', 'POST', makeUser(), consumer)).status).toBe(403);
+    const sub = await api(inbox+'/subscriptions', 'POST', agent, consumer);
+    expect(sub.status).toBe(201);
+    expect((await api(inbox+'/subscriptions', 'POST', agent, consumer)).status).toBe(200);
     const marker = `SYNCMARK-ROUTE-${randomUUID()}`;
     const taskId = randomUUID(); const commentId = randomUUID();
     const taskEnc = seal(ws, 1, 'task', recordCtx(ws, taskId), { v: 1, title: marker, description: marker });
@@ -444,6 +527,20 @@ describe('agent routing, notifications, sync reads, rotation and legacy', () => 
       if ('addresses' in derived && derived.addresses.some((a: any) => a.npub === agent.npub)) addressed += 1;
     }
     expect(addressed).toBeGreaterThanOrEqual(1);
+
+    const { processAgentIntakeBatch } = await import('../src/services/agent-notification-projector');
+    for (let i=0; i<20; i++) if (!(await processAgentIntakeBatch({sql, limit:50})).claimed) break;
+    const delivery = await api(inbox+'?cursor='+encodeURIComponent(sub.json.cursor), 'GET', agent);
+    expect(delivery.status).toBe(200);
+    expect(delivery.text).not.toContain(marker);
+    expect(delivery.text).not.toContain(taskEnc.ct);
+    expect(delivery.text).not.toContain(commentEnc.ct);
+    const notice = delivery.json.notifications.find((n: any) => n.source?.id === taskId);
+    expect(notice.source.channel_id).toBe(ws.channelId);
+    const item = inbox+'/'+notice.id;
+    expect((await api(item+'/context', 'GET', agent)).status).toBe(409);
+    expect((await api(item+'/attachments/'+randomUUID(), 'GET', agent)).status).toBe(409);
+    expect((await api(item+'/ack', 'POST', agent, { subscription_id: sub.json.subscription.id, outcome:'handled' })).status).toBe(200);
 
     // The sync snapshot carries the envelopes (metadata.sync_enc) so clients decrypt before their local DB.
     const snapshot = await api(`${P}/workspaces/${ws.workspaceId}/record-sync?protocol_version=1&limit=200`, 'GET', agent);

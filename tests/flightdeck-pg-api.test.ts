@@ -453,7 +453,7 @@ describe('Flight Deck PG API routes', () => {
       const [stored] = await sql`SELECT a.kind,m.role,m.created_by_actor_id FROM flightdeck_pg_actors a JOIN flightdeck_pg_workspace_memberships m ON m.actor_id=a.id WHERE a.id=${actorId} AND m.workspace_id=${workspaceId}`;
       expect(stored).toMatchObject({ kind, role: 'member', created_by_actor_id: ownerId });
       const groups = await sql`SELECT g.name FROM flightdeck_pg_group_memberships gm JOIN flightdeck_pg_groups g ON g.id=gm.group_id WHERE gm.workspace_id=${workspaceId} AND gm.actor_id=${actorId}`;
-      expect(groups.map(g => g.name).sort()).toEqual(['External Viewers', 'Workspace']);
+      expect(groups.map(g => g.name).sort()).toEqual(['External Viewers', 'Workspace', kind === 'human' ? 'People' : 'Agents'].sort());
       const duplicate = await requestJson(path, 'POST', ownerSecret, body);
       expect(duplicate.res.status).toBe(201);
       expect(duplicate.json.membership).toEqual(created.json.membership);
@@ -1341,7 +1341,7 @@ describe('Flight Deck PG API routes', () => {
     const base=`/api/v4/flightdeck-pg/workspaces/${workspaceId}`;
     const invite=await requestJson(`${base}/members`,'POST',ownerSecret,{actor_npub:GROUP_MEMBER_NPUB,role:'member'});
     expect(invite.res.status).toBe(201);
-    expect((await sql`SELECT 1 FROM flightdeck_pg_group_memberships WHERE workspace_id=${workspaceId} AND actor_id=${groupMemberId}`).length).toBe(1);
+    expect((await sql`SELECT 1 FROM flightdeck_pg_group_memberships WHERE workspace_id=${workspaceId} AND actor_id=${groupMemberId}`).length).toBe(2);
     await sql`INSERT INTO flightdeck_pg_permission_grants(workspace_id,principal_type,principal_group_id,resource_type,permission) SELECT ${workspaceId},'group',id,'workspace','workspace.read' FROM flightdeck_pg_groups WHERE workspace_id=${workspaceId} AND name='Workspace'`;
     expect((await requestJson(`${base}/me`,'GET',groupMemberSecret)).res.status).toBe(200);
     const resources=[];

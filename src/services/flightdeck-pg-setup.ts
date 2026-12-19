@@ -301,9 +301,10 @@ async function ensureGroup(
     INSERT INTO flightdeck_pg_groups (workspace_id, name, kind, created_by_actor_id)
     VALUES (${input.workspaceId}, ${input.name}, 'system', ${input.createdByActorId})
     ON CONFLICT (workspace_id, name)
-    DO UPDATE SET kind = EXCLUDED.kind
+    DO UPDATE SET kind = EXCLUDED.kind WHERE flightdeck_pg_groups.kind = 'system'
     RETURNING id, workspace_id, name, kind
   `;
+  if (!group) throw new Error('system_group_name_conflict');
   return group;
 }
 
@@ -657,18 +658,9 @@ export async function setupFlightDeckPgDevWorkspace(
       role: input.secondActorRole || 'member',
       createdByActorId: creator.id,
     });
-    await ensureGroupMembership(sql, {
-      workspaceId: workspace.id,
-      groupId: groups.Workspace.id,
-      actorId: secondActor.id,
-      createdByActorId: creator.id,
-    });
-    await ensureGroupMembership(sql, {
-      workspaceId: workspace.id,
-      groupId: groups[secondActorGroupName].id,
-      actorId: secondActor.id,
-      createdByActorId: creator.id,
-    });
+    const [automatic] = await sql`SELECT 1 FROM flightdeck_pg_group_memberships
+      WHERE workspace_id=${workspace.id} AND actor_id=${secondActor.id} AND group_id=${groups[secondActorGroupName].id}`;
+    if (!automatic) throw new Error('system_group_managed');
     secondActorResult = {
       actor_id: secondActor.id,
       npub: secondActor.npub,

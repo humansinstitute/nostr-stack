@@ -35,5 +35,5 @@ INSERT INTO flightdeck_pg_permission_grants(workspace_id,principal_type,principa
 SELECT g.workspace_id,'group',g.id,'workspace',p.permission,w.created_by_actor_id
 FROM flightdeck_pg_groups g JOIN flightdeck_pg_workspaces w ON w.id=g.workspace_id
 CROSS JOIN (VALUES ('Admins','org_data.read'),('Admins','org_data.write'),('Admins','org_data.schema'),('Admins','napplet.publish'),('Admins','napplet.install'),('People','org_data.read')) p(group_name,permission)
-WHERE g.name=p.group_name AND NOT EXISTS (SELECT 1 FROM flightdeck_pg_permission_grants old WHERE old.workspace_id=g.workspace_id AND old.principal_group_id=g.id AND old.resource_type='workspace' AND old.permission=p.permission)
+WHERE g.kind='system' AND g.name=p.group_name AND NOT EXISTS (SELECT 1 FROM flightdeck_pg_permission_grants old WHERE old.workspace_id=g.workspace_id AND old.principal_group_id=g.id AND old.resource_type='workspace' AND old.permission=p.permission)
 ON CONFLICT DO NOTHING;

@@ -152,11 +152,11 @@ export async function revokeSyncInvite(input: { workspaceId: string; inviteId: s
 
 /**
  * Redeems a binding. Possession of the invite secret is proved by a signature from the derived proof key over
- * this exact actor. Membership is created under the issuer's CURRENT invite authority and the default People
+ * this exact actor. Membership is created under the issuer's CURRENT invite authority and the default Workspace
  * group; scope and channel grants still decide effective access. The wrapped keys are returned only here.
  */
 export async function redeemSyncInvite(input: {
-  workspaceId: string; appNpub: string; inviteId: string; redeemerNpub: string; proof: unknown; peopleGroupId: string | null;
+  workspaceId: string; appNpub: string; inviteId: string; redeemerNpub: string; proof: unknown; workspaceGroupId: string | null;
 }) {
   if (!isLowerUuid(input.inviteId)) throw new SyncEncError(404, 'invite_not_found', 'invite not found');
   return getDb().begin(async (txRaw) => {
@@ -183,9 +183,9 @@ export async function redeemSyncInvite(input: {
     }, tx);
     if (!decision.allowed) throw gone();
     if (ws?.rotation_required) throw new SyncEncError(409, 'encryption_rotation_required', 'a member was removed; the workspace key must be rotated before new members join', { current_epoch: Number(ws.epoch) });
-    if (!input.peopleGroupId) throw new SyncEncError(409, 'unsupported_crypto_capability', 'workspace has no People group to enroll into');
+    if (!input.workspaceGroupId) throw new SyncEncError(409, 'unsupported_crypto_capability', 'workspace has no Workspace group to enroll into');
     const enrolled = await enrollFlightDeckPgGroupMember({
-      workspaceId: input.workspaceId, groupId: input.peopleGroupId, memberNpub: input.redeemerNpub, kind: 'human', createdByActorId: invite.issuer_actor_id,
+      workspaceId: input.workspaceId, groupId: input.workspaceGroupId, memberNpub: input.redeemerNpub, kind: 'human', createdByActorId: invite.issuer_actor_id,
     }, tx);
     if (enrolled.workspaceMemberCreated || enrolled.groupMemberCreated) {
       await createFlightDeckPgEnrollmentOutbox({ workspaceId: input.workspaceId, actorId: invite.issuer_actor_id, changedActorId: enrolled.actor.id }, tx);

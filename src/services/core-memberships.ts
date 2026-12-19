@@ -121,7 +121,9 @@ export async function changeCoreAuthority(workspace: string, signer: string, inp
         else await db`INSERT INTO flightdeck_pg_groups(id,workspace_id,name,kind,created_by_actor_id)
           VALUES(${op.group_id},${workspace},${op.name.trim()},'custom',${actor.actor_id})`;
       } else {
-        if (!await group(db, workspace, op.group_id)) fail('unavailable', 404);
+        const targetGroup = await group(db, workspace, op.group_id);
+        if (!targetGroup) fail('unavailable', 404);
+        if (targetGroup.kind === 'system') fail('system_group_managed', 409);
         const target = await member(db, workspace, op.npub);
         if (!target) fail('unavailable', 404);
         if (op.kind === 'add_group_member') await db`INSERT INTO flightdeck_pg_group_memberships(workspace_id,group_id,actor_id,created_by_actor_id)

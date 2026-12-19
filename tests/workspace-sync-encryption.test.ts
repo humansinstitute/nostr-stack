@@ -105,7 +105,7 @@ async function addMember(ws: Ws, owner: TestUser, member: TestUser, kind: 'human
   const added = await api(`${P}/workspaces/${ws.workspaceId}/members`, 'POST', owner, { npub: member.npub, kind, role: 'member' });
   expect(added.status).toBe(201);
   const group = kind === 'agent' ? ws.groups.Agents : ws.groups.People;
-  expect((await api(`${P}/workspaces/${ws.workspaceId}/groups/${group}/members`, 'POST', owner, { actor_id: added.json.actor.actor_id })).status).toBe(201);
+  expect((await api(`${P}/workspaces/${ws.workspaceId}/groups/${group}/members`, 'POST', owner, { actor_id: added.json.actor.actor_id })).status).toBe(409);
   return added.json.actor.actor_id as string;
 }
 

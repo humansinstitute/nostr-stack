@@ -65,6 +65,7 @@ export async function teardownHarness() {
 
 export function authHeader(path: string, method: string, secret: Uint8Array, rawBody?: string) {
   const tags: string[][] = [['u', `${BASE_URL}${path}`], ['method', method.toUpperCase()]];
+  if (path.includes('/agent-notifications')) tags.push(['nonce', randomUUID()]);
   if (['POST', 'PUT', 'PATCH'].includes(method.toUpperCase())) tags.push(['payload', sha256Hex(rawBody ?? '')]);
   const event = finalizeEvent({ kind: 27235, created_at: Math.floor(Date.now() / 1000), tags, content: '' }, secret);
   return `Nostr ${Buffer.from(JSON.stringify(event), 'utf8').toString('base64')}`;
@@ -98,8 +99,9 @@ export async function addMember(ws: Ws, owner: TestUser, member: TestUser, kind:
   const added = await api(`${P}/workspaces/${ws.workspaceId}/members`, 'POST', owner, { npub: member.npub, kind, role: 'member' });
   if (added.status !== 201) throw new Error(`add member failed ${added.status} ${added.text}`);
   const group = kind === 'agent' ? ws.groups.Agents : ws.groups.People;
-  const g = await api(`${P}/workspaces/${ws.workspaceId}/groups/${group}/members`, 'POST', owner, { actor_id: added.json.actor.actor_id });
-  if (g.status !== 201) throw new Error(`group add failed ${g.status} ${g.text}`);
+  const [membership] = await sql`SELECT 1 FROM flightdeck_pg_group_memberships
+    WHERE workspace_id=${ws.workspaceId} AND group_id=${group} AND actor_id=${added.json.actor.actor_id}`;
+  if (!membership) throw new Error('Missing automatic group membership');
   return added.json.actor.actor_id as string;
 }
 

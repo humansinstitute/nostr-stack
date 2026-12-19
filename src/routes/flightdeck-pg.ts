@@ -4578,6 +4578,12 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/groups', async (c) => {
   }, 201);
 });
 
+async function isManagedGroup(workspaceId: string, groupId: string) {
+  const [group] = await getDb()`SELECT kind FROM flightdeck_pg_groups
+    WHERE workspace_id=${workspaceId} AND id=${groupId}`;
+  return group?.kind === 'system';
+}
+
 flightDeckPgRouter.post('/workspaces/:workspaceId/groups/:groupId/members', async (c) => {
   const auth = await requireNip98AuthResolved(c);
   if (auth instanceof Response) return auth;
@@ -4612,6 +4618,7 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/groups/:groupId/members', asyn
   const manageError = await requireFlightDeckPgWorkspaceManage(c, auth.userNpub, context, identity);
   if (manageError) return manageError;
 
+  if (await isManagedGroup(context.workspace.id, groupId)) return jsonError(c, 409, 'system_group_managed', 'System group membership follows actor kind and workspace role', identity);
   if (ensureMember) {
     let payload;
     try {
@@ -4711,6 +4718,7 @@ flightDeckPgRouter.delete('/workspaces/:workspaceId/groups/:groupId/members/:act
 
   const groupId = String(c.req.param('groupId') || '').trim();
   const actorId = String(c.req.param('actorId') || '').trim();
+  if (await isManagedGroup(context.workspace.id, groupId)) return jsonError(c, 409, 'system_group_managed', 'System group membership follows actor kind and workspace role', identity);
   const removed = await removeFlightDeckPgGroupMember(context.workspace.id, groupId, actorId);
   if (!removed) return jsonError(c, 404, 'group_member_not_found', 'Flight Deck PG group member not found', identity);
   const auditId = await writeFlightDeckPgAudit({
@@ -4777,6 +4785,7 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/groups/:groupId/child-groups',
   const manageError = await requireFlightDeckPgWorkspaceManage(c, auth.userNpub, context, identity);
   if (manageError) return manageError;
 
+  if (await isManagedGroup(context.workspace.id, parentGroupId)) return jsonError(c, 409, 'system_group_managed', 'System group membership follows actor kind and workspace role', identity);
   const edgeResult = await createFlightDeckPgNestedGroupEdge({
     workspaceId: context.workspace.id,
     parentGroupId,
@@ -4816,6 +4825,7 @@ flightDeckPgRouter.delete('/workspaces/:workspaceId/groups/:groupId/child-groups
 
   const parentGroupId = String(c.req.param('groupId') || '').trim();
   const childGroupId = String(c.req.param('childGroupId') || '').trim();
+  if (await isManagedGroup(context.workspace.id, parentGroupId)) return jsonError(c, 409, 'system_group_managed', 'System group membership follows actor kind and workspace role', identity);
   const removed = await removeFlightDeckPgNestedGroupEdge(context.workspace.id, parentGroupId, childGroupId);
   if (!removed) return jsonError(c, 404, 'group_edge_not_found', 'Flight Deck PG group edge not found', identity);
   const auditId = await writeFlightDeckPgAudit({
