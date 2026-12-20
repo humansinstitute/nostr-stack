@@ -13,6 +13,7 @@ import {
 	validateNappletBundle,
 	parseOrgPage,
 	type OrgContext,
+	type OrgRecord,
 } from "../src/services/org-data";
 import { createApp } from "../src/server";
 import { listVisibleFlightDeckPgEvents } from "../src/services/flightdeck-pg-api";
@@ -406,6 +407,20 @@ describe.skipIf(!port || port === 5432)(
 				permissions: [],
 				expected_permissions: ["org_data.read"],
 			});
+			// Revoking a direct grant is effective until the fixture acquires
+			// the default People grant on first workspace reconciliation.
+			await expect(orgOperation(outsider, "catalogue")).rejects.toMatchObject({
+				status: 403,
+			});
+			await ensureRuntimeSchema();
+			expect((await orgOperation(outsider, "catalogue")).capabilities.write).toBe(false);
+			const revoked = await db`
+				UPDATE flightdeck_pg_permission_grants p SET revoked_at=now()
+				FROM flightdeck_pg_groups g
+				WHERE p.workspace_id=${outsider.workspaceId} AND p.principal_group_id=g.id
+				  AND g.kind='system' AND g.name='People' AND p.permission='org_data.read'
+				  AND p.revoked_at IS NULL RETURNING p.id`;
+			expect(revoked).toHaveLength(1);
 			await ensureRuntimeSchema();
 			await expect(orgOperation(outsider, "catalogue")).rejects.toMatchObject({
 				status: 403,
@@ -649,6 +664,42 @@ describe.skipIf(!port || port === 5432)(
 			});
 		});
 
+		test("curated offers are member-readable, admin-written and revision checked", async () => {
+			const { offerType, offer } = JSON.parse(readFileSync(
+				new URL("../examples/unified-apps/fixtures.json", import.meta.url), "utf8",
+			));
+			const records = "/types/" + offerType.key + "/records";
+			async function request(index: number, path: string, method = "GET", data?: unknown) {
+				const url = `http://tower.test/api/v4/flightdeck-pg/workspaces/${viewer.workspaceId}/org-data${path}`;
+				const body = JSON.stringify(data);
+				const tags = [["u", url], ["method", method]];
+				if (body) tags.push(["payload", createHash("sha256").update(body).digest("hex")]);
+				const event = finalizeEvent({
+					kind: 27235, created_at: Math.floor(Date.now() / 1000), content: "", tags,
+				}, keys[index]!);
+				return app.request(url, { method, body, headers: {
+					Authorization: "Nostr " + Buffer.from(JSON.stringify(event)).toString("base64"),
+					"Content-Type": "application/json",
+					"x-flightdeck-pg-app-npub": viewer.appNpub,
+				} });
+			}
+			expect((await request(0, "/types", "POST", offerType)).status).toBe(200);
+			expect((await request(1, records, "POST", offer)).status).toBe(403);
+			const created = await request(0, records, "POST", offer);
+			expect(created.status).toBe(200);
+			const { record } = await created.json() as {record: OrgRecord};
+			const page = await (await request(2, records)).json() as {records: OrgRecord[]};
+			expect(page.records[0]?.values).toEqual(offer.values);
+			expect((await request(4, records)).status).toBe(403);
+			const path = records + "/" + record.id;
+			const update = { ...offer, expected_revision: record.revision };
+			expect((await request(0, path, "PATCH", update)).status).toBe(200);
+			expect((await request(0, path, "DELETE", update)).status).toBe(409);
+			const remove = { expected_revision: record.revision + 1 };
+			expect((await request(1, path, "DELETE", remove)).status).toBe(403);
+			expect((await request(0, path, "DELETE", remove)).status).toBe(200);
+			expect(await (await request(2, records)).json()).toMatchObject({ records: [] });
+		});
 		test("signed typed HTTP routes enforce app, workspace and membership scopes", async () => {
 			const request = async (
 				index: number,

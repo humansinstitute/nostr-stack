@@ -1,0 +1,1 @@
+{"definition":{"id":"web:https://example.org/","kind":"web","ref":"https://example.org/","name":"Example","description":"Sample website","thumbnail_url":"https://example.org/icon.png","version":null,"publisher":null,"permissions":[]},"overrides":{"name":"My example","description":"","thumbnail_url":null,"destination":"https://example.org/new"},"state":"archived","order":3}

@@ -1,0 +1,183 @@
+{
+  "snapshot": {
+    "schema": 1,
+    "service": "https://example.org",
+    "owner": "npub14w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w4scf6zts",
+    "namespace": "ambulando_apps_v1",
+    "key": "library",
+    "revision": "1",
+    "op_id": "00000000-0000-4000-8000-000000000002",
+    "entries": [
+      {
+        "definition": {
+          "id": "web:https://example.org/",
+          "kind": "web",
+          "ref": "https://example.org/",
+          "name": "Example",
+          "description": "Sample website",
+          "thumbnail_url": "https://example.org/icon.png",
+          "version": null,
+          "publisher": null,
+          "permissions": []
+        },
+        "overrides": {
+          "name": "My example",
+          "description": "",
+          "thumbnail_url": null,
+          "destination": "https://example.org/new"
+        },
+        "state": "archived",
+        "order": 3
+      },
+      {
+        "definition": {
+          "id": "builtin:goals",
+          "kind": "builtin",
+          "ref": "goals",
+          "name": "Example builtin",
+          "description": "",
+          "thumbnail_url": null,
+          "version": null,
+          "publisher": null,
+          "permissions": []
+        },
+        "overrides": {},
+        "state": "removed",
+        "order": 4
+      },
+      {
+        "definition": {
+          "id": "builtin:workspace-report",
+          "kind": "builtin",
+          "ref": "workspace-report",
+          "name": "Example builtin",
+          "description": "",
+          "thumbnail_url": null,
+          "version": null,
+          "publisher": null,
+          "permissions": []
+        },
+        "overrides": {},
+        "state": "active",
+        "order": 5
+      },
+      {
+        "definition": {
+          "id": "builtin:daily-metrics",
+          "kind": "builtin",
+          "ref": "daily-metrics",
+          "name": "Example builtin",
+          "description": "",
+          "thumbnail_url": null,
+          "version": null,
+          "publisher": null,
+          "permissions": []
+        },
+        "overrides": {},
+        "state": "active",
+        "order": 6
+      },
+      {
+        "definition": {
+          "id": "file:00000000-0000-4000-8000-000000000001/00000000-0000-4000-8000-000000000002",
+          "kind": "file",
+          "ref": "00000000-0000-4000-8000-000000000001/00000000-0000-4000-8000-000000000002",
+          "name": "Example file",
+          "description": "",
+          "thumbnail_url": null,
+          "version": null,
+          "publisher": null,
+          "permissions": []
+        },
+        "overrides": {},
+        "state": "active",
+        "order": 7
+      },
+      {
+        "definition": {
+          "id": "nsite:https://example.ambulando/",
+          "kind": "nsite",
+          "ref": "https://example.ambulando/",
+          "name": "Example nsite",
+          "description": "",
+          "thumbnail_url": null,
+          "version": null,
+          "publisher": null,
+          "permissions": []
+        },
+        "overrides": {},
+        "state": "active",
+        "order": 8
+      },
+      {
+        "definition": {
+          "id": "napplet:00000000-0000-4000-8000-000000000001/install-id",
+          "kind": "napplet",
+          "ref": "00000000-0000-4000-8000-000000000001/install-id",
+          "name": "Example napplet",
+          "description": "",
+          "thumbnail_url": null,
+          "version": null,
+          "publisher": null,
+          "permissions": []
+        },
+        "overrides": {},
+        "state": "active",
+        "order": 9
+      },
+      {
+        "definition": {
+          "id": "wapp:00000000-0000-4000-8000-000000000001/app-id",
+          "kind": "wapp",
+          "ref": "00000000-0000-4000-8000-000000000001/app-id",
+          "name": "Example wapp",
+          "description": "",
+          "thumbnail_url": null,
+          "version": null,
+          "publisher": null,
+          "permissions": []
+        },
+        "overrides": {},
+        "state": "active",
+        "order": 10
+      },
+      {
+        "definition": {
+          "id": "github:demo/apps/example",
+          "kind": "github",
+          "ref": "demo/apps/example",
+          "name": "Example github",
+          "description": "",
+          "thumbnail_url": null,
+          "version": "1.0.0",
+          "publisher": "demo",
+          "permissions": []
+        },
+        "overrides": {},
+        "state": "active",
+        "order": 11
+      }
+    ]
+  },
+  "offerType": {
+    "key": "ambulando_app_offers_v1",
+    "label": "App offers",
+    "access": {
+      "read": "members",
+      "write": "admins"
+    },
+    "fields": [
+      {
+        "key": "definition",
+        "label": "Definition",
+        "type": "text",
+        "required": true
+      }
+    ]
+  },
+  "offer": {
+    "values": {
+      "definition": "{\"id\":\"web:https://example.org/\",\"kind\":\"web\",\"ref\":\"https://example.org/\",\"name\":\"Example\",\"description\":\"Sample website\",\"thumbnail_url\":\"https://example.org/icon.png\",\"version\":null,\"publisher\":null,\"permissions\":[]}"
+    }
+  }
+}
