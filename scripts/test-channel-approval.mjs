@@ -472,7 +472,7 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
     const first=await post('owner',{intent:assign});
     await post('reader',tick(pending),404);
     await state('active',1);
-    const claim=async(pin,previous_id)=>signed('reader',{...pin,action:'claim',previous_id,
+    const claim=async(pin,previous_id)=>signed('reader',{...pin,action:'claim',start_mode:'bound-v1',previous_id,
       occurrence_id:(await post('reader',tick(pin))).occurrence_id},device);
     await assert.rejects(service.mutate(as('writer'),'routines',subject_id,{
       client_mutation_id:id(),expected_row_version:'2',container_id:other.id,data:{name,state:'paused'}
@@ -490,15 +490,18 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
     await post('reader',queued,404);
     await post('reader',tick(pending),404);
     await state('active',3);
+    const {start_mode,...legacy}=queued.intent;
+    await post('reader',signed('reader',legacy,device),409);
+    assert.equal((await post('reader',{...routine,action:'read',occurrence_id:legacy.occurrence_id})).claim_id,null);
     const lease=await post('reader',queued);
     assert.equal(lease.expires_at,null);
-    await post('reader',signed('reader',{...queued.intent,action:'renew',previous_id:lease.id},device),409);
+    await post('reader',signed('reader',{...legacy,action:'renew',previous_id:lease.id},device),409);
     const interrupted=await claim(pending,lease.id);
     const orphan=await post('reader',interrupted);
     assert.equal(orphan.expires_at,null);
     await sql`UPDATE nstack_app.execution_events SET expires_at=now()-interval '1 day' WHERE id=${lease.id}`;
     await state('paused',4);
-    const running={...queued.intent,previous_id:lease.id};
+    const running={...legacy,previous_id:lease.id};
     await post('reader',signed('reader',{...running,action:'renew'},device),409);
     const result={state:'succeeded',post_to_chat:true,scope_id:channel.scope_id,output_step_id:'end',steps:{end:{state:'succeeded',result:'Final @agent'}},delivery:{scope_id:channel.scope_id,body:'Final @agent'}};
     const done=await post('reader',{...signed('reader',{...running,action:'complete',result_sha256:digest(result)},device),result});
@@ -510,14 +513,14 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
     const abandoned=await post('reader',old);
     await sql`UPDATE nstack_app.execution_events SET expires_at=now()+interval '1 day' WHERE id=${abandoned.id}`;
     const next=await post('owner',{intent:{...edit,action:'assign',previous_id:abandoned.id}});
-    await post('reader',signed('reader',{...old.intent,previous_id:abandoned.id,action:'complete',result_sha256:digest(result)},device),409);
+    await post('reader',signed('reader',{...pending,occurrence_id:old.intent.occurrence_id,previous_id:abandoned.id,action:'complete',result_sha256:digest(result)},device),409);
     await state('paused',6);
     await post('reader',tick(edit),404);
     await state('active',7);
     await post('reader',tick(pending),404);
     const edited=await claim(edit,next.id);
     const started=await post('reader',edited);
-    const finished=await post('reader',{...signed('reader',{...edited.intent,previous_id:started.id,
+    const finished=await post('reader',{...signed('reader',{...edit,occurrence_id:edited.intent.occurrence_id,previous_id:started.id,
       action:'complete',result_sha256:digest(result)},device),result});
     const deliver={...routine,action:'deliver',occurrence_id:edited.intent.occurrence_id};
     await post('writer',deliver,404);
@@ -593,7 +596,7 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
     const resumed={...edit,decision_id:id()};
     const restored=await post('owner',{intent:{...resumed,action:'assign',previous_id:cancelled.id}});
     assert.deepEqual((await post('reader',{...routine,action:'pending'})).pending,[]);
-    await post('reader',signed('reader',{...resumed,action:'claim',previous_id:restored.id,
+    await post('reader',signed('reader',{...resumed,action:'claim',start_mode:'bound-v1',previous_id:restored.id,
       occurrence_id:beforeCancel.intent.occurrence_id},device),404);
     const waiting=await claim(resumed,restored.id);
     await state('archived',8);
@@ -654,20 +657,23 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
     const inbox={action:'pending',fingerprint};
     assert.equal((await post('owner',{...inbox,fingerprint:'0'.repeat(64)})).pending.length,0);
     assert.equal((await post('owner',inbox)).pending[0].occurrence_id,occurrence_id);
-    const intent={...pins,action:'claim',occurrence_id,previous_id:assigned.id};
+    const intent={...pins,action:'claim',start_mode:'bound-v1',occurrence_id,previous_id:assigned.id};
     await post('owner',signed('owner',intent,device),404);
     const ctx={...as('owner'),actor:nip19.npubEncode(publicHex(device))};
     const [{checksum}]=await sql`SELECT checksum FROM nstack_app.manifests WHERE workspace_id=${workspace}
       AND app_npub=${ctx.app} AND approved ORDER BY version DESC LIMIT 1`;
     const proof=content=>finalizeEvent({kind:27236,created_at:now(),tags:[],content},device);
-    const start=async status=>{
+    const start=async (status,requestIntent=intent)=>{
       const envelope={binding_id:key,manifest_sha256:checksum,path:'execution',
-        body:{intent,proof:proof(executionDigest(ctx,actors.tower.npub,intent))},nonce:randomBytes(32).toString('hex')};
+        body:{intent:requestIntent,proof:proof(executionDigest(ctx,actors.tower.npub,requestIntent))},nonce:randomBytes(32).toString('hex')};
       const url='https://fixture.invalid/'+workspace+'/apps/'+ctx.app+'/execution/device';
       const response=await appDataRouter.request(url,{method:'POST',headers:{'content-type':'application/json'},
         body:JSON.stringify({intent:envelope,proof:proof(digest(['nstack.device.v1',actors.tower.npub,workspace,ctx.app,ctx.actor,envelope]))})});
       assert.equal(response.status,status,await response.text());
     };
+    const {start_mode:mode,...oldStart}=intent;
+    await start(409,oldStart);
+    assert.equal((await post('owner',inbox)).pending[0].occurrence_id,occurrence_id);
     await start(200);
     await start(409);
     assert.deepEqual((await post('owner',inbox)).pending,[]);

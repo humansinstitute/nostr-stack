@@ -28,7 +28,7 @@ export type ExecutionIntent = {channel_id:string} & (
   | {action:'binding'; binding_id:string}
   | {action:'inspect'; subject_id:string}
   | {action:'cancel'; subject_id:string; previous_id:string}
-  | (Pin & ({action:'assign'} | {action:'claim'|'renew'; occurrence_id:string} | {action:'complete'; occurrence_id:string; result_sha256:string;object_id?:string;size_bytes?:number;prepared_id?:string}))
+  | (Pin & ({action:'assign'} | {action:'claim'; occurrence_id:string; start_mode?:'bound-v1'} | {action:'renew'; occurrence_id:string} | {action:'complete'; occurrence_id:string; result_sha256:string;object_id?:string;size_bytes?:number;prepared_id?:string}))
 );
 export type ExecutionRequest = {intent:ExecutionIntent; proof?:ExecutionProof; result?:Record<string,unknown>};
 
@@ -59,6 +59,7 @@ function validate(body:ExecutionRequest) {
     case 'inspect': keys.push('subject_id'); break;
     case 'cancel': keys.push('subject_id','previous_id'); break;
     case 'claim': case 'renew': case 'complete':
+      if(d.action==='claim' && 'start_mode' in d) keys.push('start_mode');
       if(d.action==='complete') {
         keys.push('result_sha256');
         if('prepared_id' in d) keys.push('prepared_id','object_id','size_bytes');
@@ -71,7 +72,7 @@ function validate(body:ExecutionRequest) {
   fields(d,keys);
   for(const key of keys) {
     const v = (d as any)[key];
-    if(key==='device_suite') continue;
+    if(key==='device_suite' || (key==='start_mode' && v==='bound-v1')) continue;
     if(key==='public_key' && 'device_suite' in d && d.device_suite===suite) {
       if(typeof v!=='string'||!/^04[0-9a-f]{128}$/.test(v)) fail('invalid_execution');
       continue;
@@ -222,6 +223,8 @@ export async function transition(sql:Db,ctx:Context,w:any,actor:any,body:Executi
         const {manifest}=await active(sql,ctx);
         bound=!!executionSubject(manifest.app_slug,manifest.version,digest(manifest),d.family);
       }
+      // A legacy runner expects an expiry and would abandon a consumed occurrence.
+      if(d.action==='claim' && (bound ? d.start_mode!=='bound-v1' : 'start_mode' in d)) return stale();
       if(!(bound && d.action==='complete') && (head?.id??null)!==d.previous_id) return stale();
     }
     if(d.action==='enroll') {
