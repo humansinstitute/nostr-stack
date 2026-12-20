@@ -1,7 +1,7 @@
 import { getDb } from '../db';
 import { executionSubject } from '../apps/execution-profiles';
 import { normalizeWorkspaceContext } from './workspace-context';
-import { publishExecution } from './execution-chat';
+import { publishExecution, type DeliveryRepair } from './execution-chat';
 import { workspaceBinding } from './device-authority';
 import { nativeCanonicalJson } from '../services/app-db-native';
 import { digest, fail, fields } from './manifest';
@@ -202,7 +202,7 @@ async function history(sql:Db,ctx:Context,d:History | (Scope & {action:'read';oc
   return {items:rows.slice(0,limit),next_cursor:rows.length>limit?rows[limit-1].admission.occurrence_id:null};
 }
 
-export async function executionAdmission(ctx:Context,d:ExecutionAdmissionRequest) {
+export async function executionAdmission(ctx:Context,d:ExecutionAdmissionRequest,repair?:DeliveryRepair) {
   // Discovery is read-only. Only the executor can consume an admission,
   // after independently checking the signed binding and current assignment.
   if(d?.action==='pending' && 'fingerprint' in d) {
@@ -275,7 +275,26 @@ export async function executionAdmission(ctx:Context,d:ExecutionAdmissionRequest
       await checkAdmission(sql,ctx,w,{...d,decision_id:decision});
       const {manifest}=await active(sql,ctx);
       if(!executionSubject(manifest.app_slug,manifest.version,digest(manifest),row.intent.family)) return deny();
-      return publishExecution(sql,ctx,w.tower_service_npub,row,target.payload);
+      // Workspace devices have no actor or membership. Use the authorizing
+      // member for bookkeeping, without giving the device their permissions.
+      let memberId=actor.id;
+      if(ctx.device) {
+        const origin=row.admission.actor_id;
+        const member=origin!==ctx.device.id ? sql`a.id=${origin}` :
+          sql`a.id=(SELECT actor_id FROM nstack_app.execution_events
+            WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND channel_id=${d.channel_id}
+            AND subject_id=${d.subject_id} AND action='assign' AND intent->>'decision_id'=${decision}
+            ORDER BY seq DESC LIMIT 1)`;
+        const [author]=await sql`SELECT a.id,a.npub FROM flightdeck_pg_actors a
+          JOIN flightdeck_pg_workspace_memberships m ON m.actor_id=a.id
+          WHERE m.workspace_id=${ctx.workspace} AND ${member}`;
+        if(!author) return deny();
+        const memberCtx={...ctx,actor:author.npub,device:undefined};
+        if(!await permission(sql,memberCtx,w,'channel.read',d.channel_id) ||
+           !await permission(sql,memberCtx,w,'channel.write',d.channel_id)) return deny();
+        memberId=author.id;
+      }
+      return publishExecution(sql,ctx,w.tower_service_npub,row,target.payload,memberId,repair);
     });
   }
   return transaction(ctx,false,async(sql,w,actor)=>{

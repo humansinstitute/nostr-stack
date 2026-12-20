@@ -503,7 +503,8 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
     await state('paused',4);
     const running={...legacy,previous_id:lease.id};
     await post('reader',signed('reader',{...running,action:'renew'},device),409);
-    const result={state:'succeeded',post_to_chat:true,scope_id:channel.scope_id,output_step_id:'end',steps:{end:{state:'succeeded',result:'Final @agent'}},delivery:{scope_id:channel.scope_id,body:'Final @agent'}};
+    const answer='Final @agent'+'x'.repeat(6930);
+    const result={state:'succeeded',post_to_chat:true,scope_id:channel.scope_id,output_step_id:'end',steps:{end:{state:'succeeded',result:answer}},delivery:{scope_id:channel.scope_id,body:answer}};
     const done=await post('reader',{...signed('reader',{...running,action:'complete',result_sha256:digest(result)},device),result});
     await sql`UPDATE flightdeck_pg_actors SET kind='agent' WHERE id=${actors.writer.id}`;
     const edit=await edition(2);
@@ -562,6 +563,8 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
     process.env.SUPERBASED_SERVICE_NSEC=nip19.nsecEncode(generateSecretKey());
     await post('reader',deliver,503);
     process.env.SUPERBASED_SERVICE_NSEC=signer;
+    assert.equal((await sql`SELECT id FROM flightdeck_pg_threads WHERE workspace_id=${workspace}`).length,0);
+    await post('reader',{...deliver,occurrence_id:legacy.occurrence_id},404);
     const receipts=await Promise.all([post('reader',deliver),post('reader',deliver)]);
     assert.ok(receipts[0].message_id);
     assert.equal(receipts[0].message_id,receipts[1].message_id);
@@ -587,11 +590,109 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
     assert.deepEqual(message.metadata.mentions,[]);
     assert.equal(message.metadata.routine_run.run_id,deliver.occurrence_id);
     assert.ok((await import('nostr-tools')).verifyEvent(message.metadata.agent_instruction_signature.nostr_event));
+    const api=await tower('src/services/flightdeck-pg-api.ts');
+    const list={workspaceId:workspace,channelId:channel_id,limit:10};
+    const checkRoot=async (threadId,sourceId)=>{
+      const threads=await api.listFlightDeckPgChannelThreads(list,sql);
+      const roots=threads.filter(t=>t.source_message_id===sourceId);
+      assert.equal(roots.length,1);
+      assert.equal(roots[0].id,threadId);
+      assert.equal(roots[0].source_message_body,answer);
+      assert.equal(roots[0].created_by_actor_id,actors.reader.id);
+      const [root]=await api.listFlightDeckPgChannelMessages({...list,threadId},sql);
+      assert.equal(root.thread_source_message_id,sourceId);
+      assert.equal(root.id,sourceId);
+      assert.equal(root.updated_by_actor_id,actors.tower.id);
+      const link=root.metadata.routine_run;
+      const admission=await readAdmission(link.run_id);
+      assert.deepEqual(link,{workspace_id:workspace,channel_id,scope_id:admission.scope_id,
+        version_id:admission.version_id,routine_id:admission.subject_id,run_id:admission.occurrence_id});
+      assert.equal(root.mention_activity_version,roots[0].activity_version);
+      assert.ok(Number(root.mention_activity_version)>0);
+      assert.equal((await sql`SELECT 1 FROM flightdeck_pg_resource_view_states
+        WHERE resource_id=${threadId}`).length,0);
+      assert.equal((await sql`SELECT id FROM flightdeck_pg_outbox_events WHERE entity_id=${threadId}
+        AND event_type='flightdeck_pg.thread.created'`).length,1);
+      return root;
+    };
+    await checkRoot(message.thread_id,message.id);
+    assert.equal(events[0].payload.thread_id,message.thread_id);
+    assert.deepEqual(await post('reader',deliver),receipts[0]);
+
+    const seedLegacy=async (source,occurrence_id)=>{
+      const metadata=structuredClone(source.metadata);
+      metadata.routine_run.run_id=occurrence_id;
+      const signature=metadata.agent_instruction_signature;
+      const {kind,content,tags,created_at}=signature.nostr_event;
+      signature.nostr_event=finalizeEvent({kind,content,created_at,tags:tags.filter(t=>t[0]!=='thread_id')
+        .map(t=>t[0]==='run_id'?['run_id',occurrence_id]:t)},nip19.decode(signer).data);
+      const messageId=id();
+      const author=actors.tower.id;
+      await sql.begin(async tx=>{
+        await tx`INSERT INTO flightdeck_pg_messages
+          (id,workspace_id,scope_id,channel_id,body,created_by_actor_id,updated_by_actor_id,client_request_id,metadata,routine_author_id)
+          VALUES(${messageId},${workspace},${channel.scope_id},${channel_id},${answer},${author},${author},
+          ${'execution:'+occurrence_id},${tx.json(metadata)},${author})`;
+        await tx`INSERT INTO nstack_app.execution_deliveries(occurrence_id,message_id,service_actor_id)
+          VALUES(${occurrence_id},${messageId},${author})`;
+      });
+      return {metadata,messageId};
+    };
+    const {repairRoutineThread}=await tower('scripts/repair-routine-thread.ts');
+    // Seed a second completed occurrence exactly as the unthreaded publisher did.
+    const end=await (async()=>{
+      const previous=await claim(edit,finished.id);
+      const start=await post('reader',previous);
+      const occurrence_id=previous.intent.occurrence_id;
+      const completed=await post('reader',{...signed('reader',{...edit,occurrence_id,previous_id:start.id,
+        action:'complete',result_sha256:digest(result)},device),result});
+      const {metadata,messageId}=await seedLegacy(message,occurrence_id);
+      const {executionAdmission}=await tower('src/app-data/execution-admission.ts');
+      const repair=(patch={},role='reader')=>executionAdmission(as(role),{...deliver,occurrence_id},
+        {messageId,bytes:6942,apply:true,...patch});
+      await assert.rejects(repair({messageId:id()}),/repair_conflict/);
+      await assert.rejects(repair({},'writer'),/unavailable/);
+      assert.equal((await repair({apply:false})).ready,true);
+      await assert.rejects(repair({bytes:6941}),/repair_conflict/);
+      await sql`UPDATE flightdeck_pg_messages SET row_version=2 WHERE id=${messageId}`;
+      await assert.rejects(repair(),/repair_conflict/);
+      await sql`UPDATE flightdeck_pg_messages SET row_version=1,
+        metadata=jsonb_set(metadata,'{agent_instruction_signature,nostr_event,sig}','"invalid"')
+        WHERE id=${messageId}`;
+      await assert.rejects(repair(),/repair_conflict/);
+      await sql`UPDATE flightdeck_pg_messages SET metadata=${sql.json(metadata)} WHERE id=${messageId}`;
+      await sql`ALTER TABLE flightdeck_pg_outbox_events ADD CONSTRAINT fail_repair
+        CHECK (event_type<>'flightdeck_pg.message.updated') NOT VALID`;
+      await assert.rejects(repair(),/fail_repair/);
+      await sql`ALTER TABLE flightdeck_pg_outbox_events DROP CONSTRAINT fail_repair`;
+      assert.equal((await repair({apply:false})).ready,true);
+      const repaired=await Promise.all([repair(),repair()]);
+      assert.deepEqual(repaired.map(r=>r.replayed).sort(),[false,true]);
+      const threadId=repaired[0].thread_id;
+      assert.equal(repaired[1].thread_id,threadId);
+      const repairedRoot=await checkRoot(threadId,messageId);
+      assert.deepEqual(repairedRoot.metadata,JSON.parse(JSON.stringify(metadata)));
+      assert.equal(Number(repairedRoot.row_version),2);
+      assert.equal((await post('reader',{...deliver,occurrence_id})).message_id,messageId);
+      const mentions=[{type:'agent',actor_id:actors.writer.id,npub:actors.writer.npub}];
+      await sql.begin(async tx=>{
+        const reply=await api.createFlightDeckPgMessage({workspaceId:workspace,channel,threadId,
+          actorId:actors.reader.id,body:'@Writer Reply',metadata:{mentions}},tx);
+        await api.touchFlightDeckPgThreadAfterMessage({workspaceId:workspace,threadId,
+          actorId:actors.reader.id,latest:reply.body},tx);
+      });
+      const replies=await api.listFlightDeckPgChannelMessages({...list,threadId},sql);
+      assert.equal(replies.length,2);
+      assert.deepEqual(replies[1].metadata.mentions,mentions);
+      assert.equal((await repair()).replayed,true);
+      console.log('Routine linked roots, repair rollback, concurrent adoption, reply and reload passed');
+      return completed;
+    })();
     await sql`UPDATE flightdeck_pg_permission_grants SET revoked_at=now() WHERE id=${permission.id}`;
     await post('reader',deliver,404);
     await sql`UPDATE flightdeck_pg_permission_grants SET revoked_at=NULL WHERE id=${permission.id}`;
-    const beforeCancel=await claim(edit,finished.id);
-    const cancelled=await post('owner',{intent:{...routine,action:'cancel',previous_id:finished.id}});
+    const beforeCancel=await claim(edit,end.id);
+    const cancelled=await post('owner',{intent:{...routine,action:'cancel',previous_id:end.id}});
     await post('reader',tick(edit),404);
     const resumed={...edit,decision_id:id()};
     const restored=await post('owner',{intent:{...resumed,action:'assign',previous_id:cancelled.id}});
@@ -663,19 +764,60 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
     const [{checksum}]=await sql`SELECT checksum FROM nstack_app.manifests WHERE workspace_id=${workspace}
       AND app_npub=${ctx.app} AND approved ORDER BY version DESC LIMIT 1`;
     const proof=content=>finalizeEvent({kind:27236,created_at:now(),tags:[],content},device);
-    const start=async (status,requestIntent=intent)=>{
-      const envelope={binding_id:key,manifest_sha256:checksum,path:'execution',
-        body:{intent:requestIntent,proof:proof(executionDigest(ctx,actors.tower.npub,requestIntent))},nonce:randomBytes(32).toString('hex')};
+    const start=async (status,requestIntent=intent,output,path='execution')=>{
+      const envelope={binding_id:key,manifest_sha256:checksum,path,
+        body:path==='execution/admission'?requestIntent:{result:output,intent:requestIntent,proof:proof(executionDigest(ctx,actors.tower.npub,requestIntent))},nonce:randomBytes(32).toString('hex')};
       const url='https://fixture.invalid/'+workspace+'/apps/'+ctx.app+'/execution/device';
       const response=await appDataRouter.request(url,{method:'POST',headers:{'content-type':'application/json'},
         body:JSON.stringify({intent:envelope,proof:proof(digest(['nstack.device.v1',actors.tower.npub,workspace,ctx.app,ctx.actor,envelope]))})});
-      assert.equal(response.status,status,await response.text());
+      const text=await response.text();
+      assert.equal(response.status,status,text);
+      return JSON.parse(text);
     };
     const {start_mode:mode,...oldStart}=intent;
     await start(409,oldStart);
     assert.equal((await post('owner',inbox)).pending[0].occurrence_id,occurrence_id);
-    await start(200);
+    const claimed=await start(200);
     await start(409);
+    const complete=(run,previous_id)=>start(200,{...pins,action:'complete',occurrence_id:run,previous_id,
+      result_sha256:digest(result)},result);
+    const privateEnd=await complete(occurrence_id,claimed.id);
+    const deliverDevice=(run,status)=>start(status,{action:'deliver',channel_id,subject_id:subject,
+      occurrence_id:run},undefined,'execution/admission');
+    await deliverDevice(occurrence_id,404);
+    await sql`INSERT INTO flightdeck_pg_permission_grants(workspace_id,principal_type,principal_actor_id,resource_type,resource_channel_id,permission,created_by_actor_id)
+      VALUES(${workspace},'actor',${actors.owner.id},'channel',${channel_id},'channel.write',${actors.owner.id})`;
+    await deliverDevice(occurrence_id,409);
+    const shared=await post('owner',{...request,source_id:id(),post_to_chat:true});
+    const sharedClaim=await start(200,{...intent,occurrence_id:shared.occurrence_id,previous_id:privateEnd.id});
+    const sharedEnd=await complete(shared.occurrence_id,sharedClaim.id);
+    const receipt=await deliverDevice(shared.occurrence_id,200);
+    const [deviceRoot]=await sql`SELECT * FROM flightdeck_pg_threads WHERE source_message_id=${receipt.message_id}`;
+    assert.equal(deviceRoot.created_by_actor_id,actors.owner.id);
+    const [deviceMessage]=await sql`SELECT * FROM flightdeck_pg_messages WHERE id=${receipt.message_id}`;
+    assert.equal((await sql`SELECT 1 FROM flightdeck_pg_resource_view_states WHERE resource_id=${deviceRoot.id}`).length,0);
+    const admitDevice=()=>start(200,{...request,source_id:id(),post_to_chat:true},undefined,'execution/admission');
+    const local=await admitDevice();
+    const localClaim=await start(200,{...intent,occurrence_id:local.occurrence_id,previous_id:sharedEnd.id});
+    await complete(local.occurrence_id,localClaim.id);
+    const seeded=await seedLegacy(deviceMessage,local.occurrence_id);
+    const adopt=(apply=false)=>repairRoutineThread(workspace,channel_id,local.occurrence_id,seeded.messageId,6942,apply);
+    assert.equal((await adopt()).ready,true);
+    await sql`UPDATE flightdeck_pg_permission_grants SET revoked_at=now()
+      WHERE principal_actor_id=${actors.owner.id} AND resource_channel_id=${channel_id} AND permission='channel.write'`;
+    await assert.rejects(adopt(true),/unavailable/);
+    await sql`UPDATE flightdeck_pg_permission_grants SET revoked_at=NULL
+      WHERE principal_actor_id=${actors.owner.id} AND resource_channel_id=${channel_id} AND permission='channel.write'`;
+    const adopted=await adopt(true);
+    assert.equal((await adopt(true)).thread_id,adopted.thread_id);
+    const [audit]=await sql`SELECT actor_id,metadata,session_user AS operator FROM flightdeck_pg_audit_events
+      WHERE resource_id=${adopted.thread_id} AND action='thread.source_adopt'`;
+    assert.equal(audit.actor_id,actors.owner.id);
+    assert.equal(audit.metadata.repair_db_operator,audit.operator);
+    assert.equal(audit.metadata.executor_id,key);
+    assert.equal((await sql`SELECT 1 FROM flightdeck_pg_resource_view_states WHERE resource_id=${adopted.thread_id}`).length,0);
+    assert.equal((await deliverDevice(local.occurrence_id,200)).message_id,seeded.messageId);
+    console.log('Signed device delivery, private denial, unread state and legacy device repair passed');
     assert.deepEqual((await post('owner',inbox)).pending,[]);
     console.log('Routine direct assignment, paused and archived fences, agent edit and history passed');
     return;

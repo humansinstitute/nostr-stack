@@ -561,6 +561,27 @@ scope_id, channel_id, routine_id, version_id and run_id (occurrence_id).
 No structured mentions or instruction dispatch. A private receipt commits
 with the message and survives deletion. Links confer no read access.
 
+The delivery transaction creates a normal channel thread. Its source_message_id
+points to the signed root and the root's thread_id points back. Both creation
+events include the thread ID. Automated activity leaves human read positions
+alone. The executor member owns thread bookkeeping. For a workspace device
+the requesting member, or the current assigner for a device-originated run,
+must still have channel read and write permission. The audit records the
+executor separately. Retrying delivery returns the same message_id and does
+not repair or republish older posts.
+
+For an authorized legacy repair, use a dedicated, attributable database login
+with the platform database configuration. Run
+`bun scripts/repair-routine-thread.ts WORKSPACE CHANNEL OCCURRENCE MESSAGE BYTE_COUNT`
+with exact IDs from the verified receipt and the original UTF-8 byte count.
+The default checks eligibility without writing. Only after reviewing a
+`ready: true` response, repeat with `--apply`. The transaction repeats the
+checks, locks the receipt and original message, and links a successful
+version-one post in place. It preserves the service author, signature and
+run metadata. It emits thread creation and message update events. The audit
+records PostgreSQL session_user. A retry returns the existing thread ID.
+Stop on any mismatch, including stale authority or conflicting links.
+
 To move a parent, explicitly cancel the existing assignment first. Confirm
 this separately because the destination write can fail. Update routines
 with the same key, expected_row_version, target container_id, name and
