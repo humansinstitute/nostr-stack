@@ -67,7 +67,7 @@ below still apply to other families and to pins backed by a stored decision.
    and the current predecessor. Existing pending editions can be explicitly
    assigned without rewriting them.
 
-Ambulando storage 7 (`af836e34…6926f7`, Agents remote configuration) is
+Ambulando storage 7 (`2ab2003e…a163f9`, Agents remote configuration) is
 additive over exactly storage 6 and keeps these Routine tables unchanged. Both
 release pins are accepted for device profiles and direct assignment; hosts that
 pin only storage 6 must be updated before a workspace installs storage 7.
