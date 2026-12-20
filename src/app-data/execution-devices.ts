@@ -18,7 +18,17 @@ import { getStorageObjectContent } from '../services/storage';
 type Enrollment={action:'enroll';name:string;nonce:string;public_key:string;verified_fingerprint:string;device_suite:'nostr-v1'};
 export type ExecutionDevice = Omit<Enrollment,'action'|'nonce'> & {
   binding_id:string; executor_id:string; signer_npub:string; group_ids:string[]; revoked:boolean;
+  /** Last machine-signed report of usable model identifiers; null if never reported or revoked. */
+  model_ids:string[]|null; models_reported_at:string|null;
 };
+export type ModelReport={binding_id:string;model_ids:string[];models_reported_at:string};
+// Bare identifiers only: no provider, endpoint, price or credential metadata.
+const MODEL_ID=/^[A-Za-z0-9][A-Za-z0-9._:\/@+-]{0,127}$/;
+export const MAX_MODEL_IDS=64;
+export function validModelIds(value:unknown):value is string[] {
+  return Array.isArray(value) && value.length<=MAX_MODEL_IDS && new Set(value).size===value.length &&
+    value.every(id=>typeof id==='string' && MODEL_ID.test(id));
+}
 export type DeviceResponse={nonce:string}|{devices:ExecutionDevice[]};
 export type DeviceManagement =
  | {intent:Enrollment;proof:Event}
@@ -79,12 +89,15 @@ export async function manageDevices(ctx:Context,request:DeviceManagement):Promis
       await sql`INSERT INTO nstack_app.device_changes(device_id,manager_id,group_id,action,request_id)
         VALUES(${d.binding_id},${actor.id},${groupId},${d.action},${String(ctx.approvalEvent?.id)})`;
     }
-    const rows=await sql`SELECT id,signer_npub,enrollment,groups,revoked FROM nstack_app.device_directory
+    const rows=await sql`SELECT id,signer_npub,enrollment,groups,revoked,model_ids,models_reported_at
+      FROM nstack_app.device_directory
       WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} ORDER BY enrolled_at DESC`;
-    return {devices:rows.map(({id,signer_npub,enrollment,groups,revoked})=>{
+    return {devices:rows.map(({id,signer_npub,enrollment,groups,revoked,model_ids,models_reported_at})=>{
       const {name,public_key,verified_fingerprint,device_suite}=enrollment;
       return {binding_id:id,executor_id:id,name,public_key,verified_fingerprint,device_suite,signer_npub,revoked,
-        group_ids:revoked||!manager?[]:groups};
+        group_ids:revoked||!manager?[]:groups,
+        model_ids:revoked||!model_ids?null:model_ids,
+        models_reported_at:revoked||!models_reported_at?null:new Date(models_reported_at).toISOString()};
     })};
   });
 }
@@ -125,6 +138,19 @@ async function input(ctx:Context,path:'doc'|'file',body:any) {
   });
 }
 
+// Only the enrolled installation key reports, through the device envelope; the
+// list replaces the previous report and is kept in the append-only change log.
+async function reportModels(ctx:Context,body:any,proofId:string):Promise<ModelReport> {
+  fields(body,['model_ids']);
+  if(!validModelIds(body.model_ids)) return fail('invalid_model_ids',422);
+  return transaction(ctx,false,async(sql,_w,actor)=>{
+    if(actor?.kind!=='device') return deny();
+    const [row]=await sql`INSERT INTO nstack_app.device_changes(device_id,manager_id,group_id,action,request_id,model_ids)
+      VALUES(${actor.id},NULL,NULL,'models',${proofId},${sql.json(body.model_ids)}) RETURNING recorded_at`;
+    return {binding_id:actor.id,model_ids:body.model_ids,models_reported_at:new Date(row.recorded_at).toISOString()};
+  });
+}
+
 export async function deviceRequest(workspace:string,app:string,request:DeviceRequest) {
   fields(request,['intent','proof']);
   fields(request.intent,['binding_id','path','body','nonce','manifest_sha256']);
@@ -159,6 +185,7 @@ export async function deviceRequest(workspace:string,app:string,request:DeviceRe
   const block=await hostingWriteBlock(ctx.workspace);
   if(block) return Response.json(block,{status:402});
   switch(path) {
+    case 'models': return reportModels(ctx,body,event.id);
     case 'discover':
       fields(body,[]);
       return {channel_ids:[...ctx.device!.grants.keys()].filter(id=>permitted(ctx.device!,id,'channel.read'))};

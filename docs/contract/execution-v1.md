@@ -67,6 +67,11 @@ below still apply to other families and to pins backed by a stored decision.
    and the current predecessor. Existing pending editions can be explicitly
    assigned without rewriting them.
 
+Ambulando storage 7 (`387af586…3bff92`, Agents remote configuration) is
+additive over exactly storage 6 and keeps these Routine tables unchanged. Both
+release pins are accepted for device profiles and direct assignment; hosts that
+pin only storage 6 must be updated before a workspace installs storage 7.
+
 The ledger retains earlier assignments and results. Old reviewed pins continue
 to honor decision and grant revocation. No installation migration or preference
 is needed. Deploy server support before using direct pins on clients.
@@ -473,9 +478,12 @@ require a human with `workspace.manage`. Use a unique NIP-98 event per change.
   key before authorising its replacement.
 
 Except for challenge the response is `{devices:[...]}`. Each entry has
-`binding_id,executor_id,name,public_key,verified_fingerprint,device_suite,signer_npub,group_ids,revoked`.
+`binding_id,executor_id,name,public_key,verified_fingerprint,device_suite,signer_npub,group_ids,revoked,model_ids,models_reported_at`.
 Both IDs are the same UUID. Members can select named devices and verify keys.
 Only managers see direct group IDs. Revoked entries have empty group lists.
+`model_ids` is the installation's latest signed report (see `models` below) and
+`models_reported_at` its server time; both are null until the first report and for
+revoked entries. Visibility follows the list itself and widens nothing.
 The device directory is separate from platform actor memberships, member
 counts, access review and SSE. Refresh it after changes. Deleted groups
 confer no authority. Other clients need explicit directory support.
@@ -501,6 +509,7 @@ needs a new envelope even when the inner operation is idempotent.
 | Path | Body and result |
 | --- | --- |
 | `discover` | Empty object returns `{channel_ids:[...]}` for readable live channels. |
+| `models` | `{model_ids:[...]}`: 0–64 unique bare identifiers matching `^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$` that this installation can use now with its own configured credentials and installed runners. Returns `{binding_id,model_ids,models_reported_at}`. The list replaces the previous report; an empty list means none. Invalid lists return 422 `invalid_model_ids`. Never include providers, endpoints, prices, versions or credentials. Stored as an append-only `models` entry in the device change log (`manager_id` null, `request_id` the proof event id). Requires no channel grant. |
 | `tables/{table}/query`, `sync` | Existing App Data POST bodies and results, container policies only. Reset local snapshots when access changes. |
 | `tables/{table}/rows/{uuid}` | Empty object returns the existing row response. |
 | `doc`, `file` | `{channel_id,id,revision}` with current decimal row version as a string. Requires the corresponding doc.read or file.read grant. Returns `{doc,body}` or `{file,object}` with object_id, content_type, size_bytes, sha256_hex, encoding base64 and base64_data. Maximum 32 KiB. |

@@ -1052,6 +1052,38 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
       return result;
     };
     const call=(path,body,status)=>send(envelope(path,body),status);
+    // Machine-signed model identifiers on the existing directory record.
+    {
+      const listed=async(role='owner')=>(await manage({action:'list'},200,role)).devices.find(d=>d.binding_id===key);
+      let entry=await listed();
+      assert.equal(entry.model_ids,null);
+      assert.equal(entry.models_reported_at,null);
+      const report=await call('models',{model_ids:['claude-opus-5-5','gpt-5.5']});
+      assert.deepEqual(report.model_ids,['claude-opus-5-5','gpt-5.5']);
+      assert.equal(report.binding_id,key);
+      for(const model_ids of [['a','a'],['has space'],'claude',Array.from({length:65},(_,i)=>'m'+i)])
+        await call('models',{model_ids},422);
+      await call('models',{model_ids:['x'],provider:'secret'},400);
+      await send(envelope('models',{model_ids:['forged']},wrong),404);
+      const once=envelope('models',{model_ids:['claude-sonnet-5-5']});
+      await send(once);
+      await send(once,404);
+      entry=await listed();
+      assert.deepEqual(entry.model_ids,['claude-sonnet-5-5']);
+      assert.ok(Date.parse(entry.models_reported_at)>=Date.parse(report.models_reported_at));
+      assert.deepEqual((await listed('reader'))?.model_ids,['claude-sonnet-5-5']);
+      await call('models',{model_ids:[]});
+      assert.deepEqual((await listed()).model_ids,[]);
+      const [models]=await sql`SELECT count(*)::int AS n FROM nstack_app.device_changes WHERE device_id=${key} AND action='models'`;
+      assert.equal(models.n,3);
+      await assert.rejects(sql`INSERT INTO nstack_app.device_changes(device_id,manager_id,action,request_id,model_ids)
+        VALUES(${key},${actors.owner.id},'models',${id()},'[]')`,{code:'23514'});
+      await assert.rejects(sql`INSERT INTO nstack_app.device_changes(device_id,action,request_id)
+        VALUES(${key},'models',${id()})`,{code:'23514'});
+      await assert.rejects(sql`INSERT INTO nstack_app.device_changes(device_id,action,request_id)
+        VALUES(${key},'revoke',${id()})`,{code:'23514'});
+      console.log('Machine model reports: signed, replay-safe, bounded, append-only and listed');
+    }
     // A second, empty workspace has no channel ledger and reuses the same installation key.
     const [secondWorkspace]=await sql`INSERT INTO flightdeck_pg_workspaces(tower_service_npub,workspace_service_npub,
       workspace_owner_npub,app_npub,name,created_by_actor_id)

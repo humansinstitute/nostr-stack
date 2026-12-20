@@ -118,13 +118,31 @@ CREATE TABLE IF NOT EXISTS nstack_app.device_nonces (
 CREATE INDEX IF NOT EXISTS device_expiry ON nstack_app.device_nonces(expires_at);
 GRANT SELECT,INSERT ON nstack_app.execution_devices,nstack_app.device_changes,nstack_app.device_nonces TO nstack_app_runtime;
 GRANT DELETE ON nstack_app.device_nonces TO nstack_app_runtime;
+-- Machine-signed model identifier reports share the append-only change log.
+-- A report has no manager; every manager change still names one.
+ALTER TABLE nstack_app.device_changes ADD COLUMN IF NOT EXISTS model_ids jsonb;
+ALTER TABLE nstack_app.device_changes ALTER COLUMN manager_id DROP NOT NULL;
+ALTER TABLE nstack_app.device_changes DROP CONSTRAINT IF EXISTS device_changes_action_check;
+ALTER TABLE nstack_app.device_changes ADD CONSTRAINT device_changes_action_check
+ CHECK(action IN ('add_group','remove_group','revoke','models'));
+ALTER TABLE nstack_app.device_changes DROP CONSTRAINT IF EXISTS device_changes_check;
+ALTER TABLE nstack_app.device_changes ADD CONSTRAINT device_changes_check
+ CHECK((action IN ('revoke','models'))=(group_id IS NULL));
+ALTER TABLE nstack_app.device_changes DROP CONSTRAINT IF EXISTS device_changes_models_check;
+ALTER TABLE nstack_app.device_changes ADD CONSTRAINT device_changes_models_check
+ CHECK((action='models')=(manager_id IS NULL) AND (action='models')=(model_ids IS NOT NULL)
+   AND (model_ids IS NULL OR (jsonb_typeof(model_ids)='array' AND jsonb_array_length(model_ids)<=64)));
+CREATE INDEX IF NOT EXISTS device_model_lookup ON nstack_app.device_changes(device_id,seq DESC) WHERE action='models';
 CREATE OR REPLACE VIEW nstack_app.device_directory AS
  SELECT d.*, EXISTS(SELECT FROM nstack_app.device_changes WHERE device_id=d.id AND action='revoke') AS revoked,
  ARRAY(SELECT group_id FROM (SELECT DISTINCT ON(group_id) group_id,action FROM nstack_app.device_changes
  WHERE device_id=d.id AND group_id IS NOT NULL ORDER BY group_id,seq DESC) latest
  WHERE action='add_group' AND EXISTS (SELECT FROM public.flightdeck_pg_groups g
-   WHERE g.workspace_id=d.workspace_id AND g.id=latest.group_id)) AS groups
- FROM nstack_app.execution_devices d;
+   WHERE g.workspace_id=d.workspace_id AND g.id=latest.group_id)) AS groups,
+ m.model_ids, m.recorded_at AS models_reported_at
+ FROM nstack_app.execution_devices d
+ LEFT JOIN LATERAL (SELECT model_ids,recorded_at FROM nstack_app.device_changes
+   WHERE device_id=d.id AND action='models' ORDER BY seq DESC LIMIT 1) m ON true;
 GRANT SELECT ON nstack_app.device_directory TO nstack_app_runtime;
 RESET ROLE;
 
