@@ -24,7 +24,7 @@ export type ExecutionDevice = Omit<Enrollment,'action'|'nonce'> & {
 export type ModelReport={binding_id:string;model_ids:string[];models_reported_at:string};
 // Bare identifiers only: no provider, endpoint, price or credential metadata.
 const MODEL_ID=/^[A-Za-z0-9][A-Za-z0-9._:\/@+-]{0,127}$/;
-export const MAX_MODEL_IDS=64;
+export const MAX_MODEL_IDS=256;
 export function validModelIds(value:unknown):value is string[] {
   return Array.isArray(value) && value.length<=MAX_MODEL_IDS && new Set(value).size===value.length &&
     value.every(id=>typeof id==='string' && MODEL_ID.test(id));

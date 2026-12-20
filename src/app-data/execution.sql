@@ -131,7 +131,7 @@ ALTER TABLE nstack_app.device_changes ADD CONSTRAINT device_changes_check
 ALTER TABLE nstack_app.device_changes DROP CONSTRAINT IF EXISTS device_changes_models_check;
 ALTER TABLE nstack_app.device_changes ADD CONSTRAINT device_changes_models_check
  CHECK((action='models')=(manager_id IS NULL) AND (action='models')=(model_ids IS NOT NULL)
-   AND (model_ids IS NULL OR (jsonb_typeof(model_ids)='array' AND jsonb_array_length(model_ids)<=64)));
+   AND (model_ids IS NULL OR (jsonb_typeof(model_ids)='array' AND jsonb_array_length(model_ids)<=256)));
 CREATE INDEX IF NOT EXISTS device_model_lookup ON nstack_app.device_changes(device_id,seq DESC) WHERE action='models';
 CREATE OR REPLACE VIEW nstack_app.device_directory AS
  SELECT d.*, EXISTS(SELECT FROM nstack_app.device_changes WHERE device_id=d.id AND action='revoke') AS revoked,

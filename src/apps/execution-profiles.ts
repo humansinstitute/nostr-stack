@@ -4,7 +4,7 @@ const releases = new Map([
   ['ambulando', new Map([
     [6, '687eda7ca74f4dc323fb5510400b199b7c4d39afc58ce043bd33050fa91e724c'],
     // Agents storage 7: additive over exactly 6 (Ambulando sol release-7 fixture).
-    [7, '387af586c9e9b8edbb3ff2208618cc7291920cefdec8f71a2f030c92713bff92'],
+    [7, '30bd03121ca0f9884c1e34057ee5f2d8f43568cc41e27df25eb3ba054b30cc06'],
   ])],
 ]);
 

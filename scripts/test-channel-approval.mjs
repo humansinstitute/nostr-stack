@@ -1061,7 +1061,8 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
       const report=await call('models',{model_ids:['claude-opus-5-5','gpt-5.5']});
       assert.deepEqual(report.model_ids,['claude-opus-5-5','gpt-5.5']);
       assert.equal(report.binding_id,key);
-      for(const model_ids of [['a','a'],['has space'],'claude',Array.from({length:65},(_,i)=>'m'+i)])
+      const {MAX_MODEL_IDS}=await tower('src/app-data/execution-devices.ts');
+      for(const model_ids of [['a','a'],['has space'],'claude',Array.from({length:MAX_MODEL_IDS+1},(_,i)=>'m'+i)])
         await call('models',{model_ids},422);
       await call('models',{model_ids:['x'],provider:'secret'},400);
       await send(envelope('models',{model_ids:['forged']},wrong),404);
