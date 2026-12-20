@@ -1,3 +1,4 @@
+import { createThreadPost, postInteractiveMessage } from '../services/flightdeck-pg-thread-post';
 import { adoptFlightDeckPgThreadSource, ThreadAdoptionError } from '../services/flightdeck-pg-thread-adoption';
 import { isE1EncryptedWorkspace } from '../services/workspace-e1-presence';
 import { SYNC_ENC_PLACEHOLDER, SYNC_ENC_STORAGE_CONTENT_TYPE, SYNC_ENC_STORAGE_FILE_NAME, SyncEncError, isLowerUuid as isSyncLowerUuid, syncSignedBody, type SyncEnvelope } from '../crypto/sync-encryption';
@@ -206,7 +207,6 @@ import {
   advanceFlightDeckPgResourceActivity,
   assignFlightDeckPgTask,
   addFlightDeckPgGroupMember,
-  attachFlightDeckPgThreadSourceMessage,
   createFlightDeckPgChannel,
   createFlightDeckPgChannelGrants,
   createFlightDeckPgChannelOutboxEvent,
@@ -391,7 +391,6 @@ import {
   serializeFlightDeckPgWorkroomLink,
   serializeFlightDeckPgWorkroomParticipant,
   setFlightDeckPgThreadArchived,
-  touchFlightDeckPgThreadAfterMessage,
   lockFlightDeckPgMessageIdempotencyKey,
   lockFlightDeckPgThreadIdempotencyKey,
   serializeFlightDeckPgEvent,
@@ -6691,158 +6690,135 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/channels/:channelId/messages',
           };
         }
 
-        const createdThread = createThread
-          ? await createFlightDeckPgThread({
-              id: admission.header.thread_uuid,
-              workspaceId: context.workspace.id,
-              channel,
-              title: E1_PLACEHOLDER,
-              latest: E1_PLACEHOLDER,
-              metadata: { e1: { v: 1, encrypted: true, source_message_id: admission.header.record_uuid } },
-              actorId: context.actor.id,
-            }, sql)
-          : null;
-        const message = await createFlightDeckPgMessage({
-          id: admission.header.record_uuid,
-          workspaceId: context.workspace.id,
-          channel,
-          body: E1_PLACEHOLDER,
-          threadId: createdThread?.id ?? requestedThreadId,
-          metadata: { e1: admission.metadataE1 },
-          actorId: context.actor.id,
-          clientRequestId: null,
-          clientRequestHash: null,
-        }, sql);
-        Object.assign(message, {
-          created_by_actor_npub: auth.userNpub,
-          created_by_actor_label: context.actor.display_name,
-        });
-        const thread = createdThread
-          ? await attachFlightDeckPgThreadSourceMessage({
-              workspaceId: context.workspace.id,
-              threadId: createdThread.id,
-              sourceMessageId: message.id,
-              latest: E1_PLACEHOLDER,
-              actorId: context.actor.id,
-            }, sql)
-          : requestedThreadId
-            ? await touchFlightDeckPgThreadAfterMessage({
-                workspaceId: context.workspace.id,
-                threadId: requestedThreadId,
-                latest: E1_PLACEHOLDER,
-                actorId: context.actor.id,
-              }, sql)
-            : null;
-        const activity = thread
-          ? await advanceFlightDeckPgResourceActivity({ workspaceId: context.workspace.id, actorId: context.actor.id, resourceType: 'thread', resourceId: thread.id }, sql)
-          : null;
-        if (activity && thread) thread.activity_version = activity.resource.activity_version;
-        const viewStateOutbox = activity
-          ? await createFlightDeckPgResourceViewStateOutboxEvent({ workspaceId: context.workspace.id, actorId: context.actor.id, state: activity.state, activityVersion: Number(activity.resource.activity_version) }, sql)
-          : null;
-
-        const receipts = await persistE1Write({
-          workspaceId: context.workspace.id,
-          family: 'message',
-          channelId: channel.id,
-          scopeId: channel.scope_id,
-          threadId: message.thread_id,
-          admission,
-          recordRowVersion: message.row_version,
-          actorId: context.actor.id,
-          dispatchedRecipients: writeState.dispatchedRecipients,
-        }, sql);
-
-        const messageAuditId = await writeFlightDeckPgAudit({
-          workspaceId: context.workspace.id,
-          actorId: context.actor.id,
-          action: 'message.create',
-          resourceType: 'message',
-          resourceId: message.id,
-          metadata: { channel_id: channel.id, scope_id: channel.scope_id, thread_id: message.thread_id, e1_encrypted: true },
-        }, sql);
-        const messageOutbox = await createFlightDeckPgChatOutboxEvent({
-          workspaceId: context.workspace.id,
-          scopeId: message.scope_id,
-          channelId: message.channel_id,
-          actorId: context.actor.id,
-          eventType: 'flightdeck_pg.message.created',
-          entityType: 'message',
-          entityId: message.id,
-          operation: 'created',
-          entityRowVersion: message.row_version,
-          payload: {
-            event_type: 'message.created',
-            e1_encrypted: true,
-            workspace_id: message.workspace_id,
-            scope_id: message.scope_id,
-            channel_id: message.channel_id,
-            thread_id: message.thread_id,
-            entity_type: 'message',
-            entity_id: message.id,
-            actor_id: context.actor.id,
-            actor_npub: auth.userNpub,
-            created_at: message.created_at,
-            e1: {
-              v: 1,
-              epoch: admission.header.epoch,
-              key_id: admission.header.key_id,
-              policy_generation: admission.header.policy_generation,
-              revision_write_uuid: admission.header.revision_write_uuid,
-              content_digest: admission.manifest.content_digest,
-              m_event_id: admission.mEvent.id,
-              ...(receipts.instructionReceipt
-                ? {
-                    instruction_uuid: receipts.instructionReceipt.instruction_uuid,
-                    instruction_status: receipts.instructionReceipt.status,
-                  }
-                : {}),
-            },
-            e1_notify_pubkeys: admission.manifest.notify_pubkeys,
-          },
-        }, sql);
-
-        let threadOutbox = null;
-        let threadOperation: 'thread.create' | 'thread.update' | null = null;
-        if (thread) {
-          threadOperation = createdThread ? 'thread.create' : 'thread.update';
-          await writeFlightDeckPgAudit({
+        return postInteractiveMessage(sql, {
+          workspaceId: context.workspace.id, channel, actorId: context.actor.id,
+        }, {
+          requestedThreadId, encryptedE1: true,
+          root: createThread ? {
+            id: admission.header.thread_uuid, title: E1_PLACEHOLDER, latest: E1_PLACEHOLDER,
+            metadata: { e1: { v: 1, encrypted: true, source_message_id: admission.header.record_uuid } },
+          } : null,
+        }, async (threadId) => {
+          const message = await createFlightDeckPgMessage({
+            id: admission.header.record_uuid,
             workspaceId: context.workspace.id,
+            channel,
+            body: E1_PLACEHOLDER,
+            threadId,
+            metadata: { e1: admission.metadataE1 },
             actorId: context.actor.id,
-            action: threadOperation,
-            resourceType: 'thread',
-            resourceId: thread.id,
-            metadata: { channel_id: channel.id, scope_id: channel.scope_id, source_message_id: thread.source_message_id, message_id: message.id, e1_encrypted: true },
+            clientRequestId: null,
+            clientRequestHash: null,
           }, sql);
-          threadOutbox = await createFlightDeckPgChatOutboxEvent({
+          Object.assign(message, {
+            created_by_actor_npub: auth.userNpub,
+            created_by_actor_label: context.actor.display_name,
+          });
+          return { message };
+        }, async ({ message }, thread, viewStateOutbox) => {
+          const receipts = await persistE1Write({
             workspaceId: context.workspace.id,
-            scopeId: thread.scope_id,
-            channelId: thread.channel_id,
+            family: 'message',
+            channelId: channel.id,
+            scopeId: channel.scope_id,
+            threadId: message.thread_id,
+            admission,
+            recordRowVersion: message.row_version,
             actorId: context.actor.id,
-            eventType: createdThread ? 'flightdeck_pg.thread.created' : 'flightdeck_pg.thread.updated',
-            entityType: 'thread',
-            entityId: thread.id,
-            operation: createdThread ? 'created' : 'updated',
-            entityRowVersion: thread.row_version,
+            dispatchedRecipients: writeState.dispatchedRecipients,
+          }, sql);
+
+          const messageAuditId = await writeFlightDeckPgAudit({
+            workspaceId: context.workspace.id,
+            actorId: context.actor.id,
+            action: 'message.create',
+            resourceType: 'message',
+            resourceId: message.id,
+            metadata: { channel_id: channel.id, scope_id: channel.scope_id, thread_id: message.thread_id, e1_encrypted: true },
+          }, sql);
+          const messageOutbox = await createFlightDeckPgChatOutboxEvent({
+            workspaceId: context.workspace.id,
+            scopeId: message.scope_id,
+            channelId: message.channel_id,
+            actorId: context.actor.id,
+            eventType: 'flightdeck_pg.message.created',
+            entityType: 'message',
+            entityId: message.id,
+            operation: 'created',
+            entityRowVersion: message.row_version,
             payload: {
+              event_type: 'message.created',
               e1_encrypted: true,
-              thread_id: thread.id,
-              source_message_id: thread.source_message_id,
-              activity_version: Number(thread.activity_version),
+              workspace_id: message.workspace_id,
+              scope_id: message.scope_id,
+              channel_id: message.channel_id,
+              thread_id: message.thread_id,
+              entity_type: 'message',
+              entity_id: message.id,
+              actor_id: context.actor.id,
+              actor_npub: auth.userNpub,
+              created_at: message.created_at,
+              e1: {
+                v: 1,
+                epoch: admission.header.epoch,
+                key_id: admission.header.key_id,
+                policy_generation: admission.header.policy_generation,
+                revision_write_uuid: admission.header.revision_write_uuid,
+                content_digest: admission.manifest.content_digest,
+                m_event_id: admission.mEvent.id,
+                ...(receipts.instructionReceipt
+                  ? {
+                      instruction_uuid: receipts.instructionReceipt.instruction_uuid,
+                      instruction_status: receipts.instructionReceipt.status,
+                    }
+                  : {}),
+              },
+              e1_notify_pubkeys: admission.manifest.notify_pubkeys,
             },
           }, sql);
-        }
-        return {
-          replayed: false as const,
-          message,
-          thread,
-          receipts: { content: receipts.contentReceipt, instruction: receipts.instructionReceipt },
-          auditId: messageAuditId,
-          outbox: messageOutbox,
-          threadOutbox,
-          viewStateOutbox,
-          threadOperation,
-        };
+
+          let threadOutbox = null;
+          let threadOperation: 'thread.create' | 'thread.update' | null = null;
+          if (thread) {
+            threadOperation = createThread ? 'thread.create' : 'thread.update';
+            await writeFlightDeckPgAudit({
+              workspaceId: context.workspace.id,
+              actorId: context.actor.id,
+              action: threadOperation,
+              resourceType: 'thread',
+              resourceId: thread.id,
+              metadata: { channel_id: channel.id, scope_id: channel.scope_id, source_message_id: thread.source_message_id, message_id: message.id, e1_encrypted: true },
+            }, sql);
+            threadOutbox = await createFlightDeckPgChatOutboxEvent({
+              workspaceId: context.workspace.id,
+              scopeId: thread.scope_id,
+              channelId: thread.channel_id,
+              actorId: context.actor.id,
+              eventType: createThread ? 'flightdeck_pg.thread.created' : 'flightdeck_pg.thread.updated',
+              entityType: 'thread',
+              entityId: thread.id,
+              operation: createThread ? 'created' : 'updated',
+              entityRowVersion: thread.row_version,
+              payload: {
+                e1_encrypted: true,
+                thread_id: thread.id,
+                source_message_id: thread.source_message_id,
+                activity_version: Number(thread.activity_version),
+              },
+            }, sql);
+          }
+          return {
+            replayed: false as const,
+            message,
+            thread,
+            receipts: { content: receipts.contentReceipt, instruction: receipts.instructionReceipt },
+            auditId: messageAuditId,
+            outbox: messageOutbox,
+            threadOutbox,
+            viewStateOutbox,
+            threadOperation,
+          };
+        });
       });
 
       if (e1Payload.replayed) {
@@ -7011,136 +6987,109 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/channels/:channelId/messages',
   try {
     payload = await getDb().begin(async (tx) => {
       const sql = asDbClient(tx);
-    if (syncEnvelope) await assertSyncEncWriteAllowed(context.workspace.id, syncEnvelope.epoch, sql);
-    if (clientRequestId) {
-      await lockFlightDeckPgMessageIdempotencyKey({ workspaceId: context.workspace.id, actorId: context.actor.id, clientRequestId }, sql);
-      const existing = await resolveFlightDeckPgMessageByClientRequestId({ workspaceId: context.workspace.id, actorId: context.actor.id, clientRequestId }, sql);
-      if (existing) {
-        if (existing.client_request_hash !== clientRequestHash) return { conflict: true as const };
-        const thread = existing.thread_id ? await resolveFlightDeckPgThread(context.workspace.id, existing.thread_id, sql) : null;
-        return { replayed: true as const, message: existing, thread };
+      if (syncEnvelope) await assertSyncEncWriteAllowed(context.workspace.id, syncEnvelope.epoch, sql);
+      if (clientRequestId) {
+        await lockFlightDeckPgMessageIdempotencyKey({ workspaceId: context.workspace.id, actorId: context.actor.id, clientRequestId }, sql);
+        const existing = await resolveFlightDeckPgMessageByClientRequestId({ workspaceId: context.workspace.id, actorId: context.actor.id, clientRequestId }, sql);
+        if (existing) {
+          if (existing.client_request_hash !== clientRequestHash) return { conflict: true as const };
+          const thread = existing.thread_id ? await resolveFlightDeckPgThread(context.workspace.id, existing.thread_id, sql) : null;
+          return { replayed: true as const, message: existing, thread };
+        }
       }
-    }
-    const explicitThreadTitle = body.thread_title ?? body.title;
-    const threadTitle = explicitThreadTitle === undefined
-      ? deriveFlightDeckPgThreadTitle(messageBody)
-      : explicitThreadTitleValidation!.title;
-    const createdThread = createThread
-      ? await createFlightDeckPgThread({
-        workspaceId: context.workspace.id,
-        channel,
-        title: threadTitle,
-        latest: messageBody,
-        metadata: {},
-        actorId: context.actor.id,
-      }, sql)
-      : null;
-    const message = await createFlightDeckPgMessage({
-      ...(syncEnvelope ? { id: String(body.id) } : {}),
-      workspaceId: context.workspace.id,
-      channel,
-      body: messageBody,
-      threadId: createdThread?.id ?? requestedThreadId,
-      metadata: messageMetadata,
-      actorId: context.actor.id,
-      clientRequestId,
-      clientRequestHash,
-    }, sql);
-    const attachmentLinks = await syncFlightDeckPgMessageAttachmentLinks({
-      workspaceId: context.workspace.id,
-      channelId: channel.id,
-      messageId: message.id,
-      storageObjectIds: parsedAttachments.storageObjectIds,
-      createdByActorId: context.actor.id,
-    }, sql);
-    Object.assign(message, {
-      created_by_actor_npub: auth.userNpub,
-      created_by_actor_label: context.actor.display_name,
-    });
-    const thread = createdThread
-      ? await attachFlightDeckPgThreadSourceMessage({
-        workspaceId: context.workspace.id,
-        threadId: createdThread.id,
-        sourceMessageId: message.id,
-        latest: message.body,
-        actorId: context.actor.id,
-      }, sql)
-      : requestedThreadId
-        ? await touchFlightDeckPgThreadAfterMessage({
+      const explicitThreadTitle = body.thread_title ?? body.title;
+      const threadTitle = explicitThreadTitle === undefined
+        ? deriveFlightDeckPgThreadTitle(messageBody)
+        : explicitThreadTitleValidation!.title;
+      return postInteractiveMessage(sql, {
+        workspaceId: context.workspace.id, channel, actorId: context.actor.id,
+      }, {
+        requestedThreadId, encryptedE1: false,
+        root: createThread ? {
+          title: threadTitle, latest: messageBody, metadata: {},
+        } : null,
+      }, async (threadId) => {
+        const message = await createFlightDeckPgMessage({
+          ...(syncEnvelope ? { id: String(body.id) } : {}),
           workspaceId: context.workspace.id,
-          threadId: requestedThreadId,
-          latest: message.body,
+          channel,
+          body: messageBody,
+          threadId,
+          metadata: messageMetadata,
           actorId: context.actor.id,
-        }, sql)
-      : null;
-    const activity = thread
-      ? await advanceFlightDeckPgResourceActivity({ workspaceId: context.workspace.id, actorId: context.actor.id, resourceType: 'thread', resourceId: thread.id }, sql)
-      : null;
-    if (activity && thread) thread.activity_version = activity.resource.activity_version;
-    if (activity && thread) {
-      await sql`UPDATE flightdeck_pg_messages SET mention_activity_version=${Number(activity.resource.activity_version)} WHERE workspace_id=${context.workspace.id} AND id=${message.id}`;
-      const [fresh] = await sql`SELECT attention FROM flightdeck_pg_threads WHERE workspace_id=${context.workspace.id} AND id=${thread.id}`;
-      Object.assign(thread, { attention: fresh?.attention });
-    }
-    const viewStateOutbox = activity
-      ? await createFlightDeckPgResourceViewStateOutboxEvent({ workspaceId: context.workspace.id, actorId: context.actor.id, state: activity.state, activityVersion: Number(activity.resource.activity_version) }, sql)
-      : null;
-    const messageAuditId = await writeFlightDeckPgAudit({
-      workspaceId: context.workspace.id,
-      actorId: context.actor.id,
-      action: 'message.create',
-      resourceType: 'message',
-      resourceId: message.id,
-      metadata: { channel_id: channel.id, scope_id: channel.scope_id, thread_id: message.thread_id },
-    }, sql);
-    const messageOutbox = await createFlightDeckPgChatOutboxEvent({
-      workspaceId: context.workspace.id,
-      scopeId: message.scope_id,
-      channelId: message.channel_id,
-      actorId: context.actor.id,
-      eventType: 'flightdeck_pg.message.created',
-      entityType: 'message',
-      entityId: message.id,
-      operation: 'created',
-      entityRowVersion: message.row_version,
-      payload: {
-        event_type: 'message.created',
-        workspace_id: message.workspace_id,
-        scope_id: message.scope_id,
-        channel_id: message.channel_id,
-        thread_id: message.thread_id,
-        entity_type: 'message',
-        entity_id: message.id,
-        actor_id: context.actor.id,
-        actor_npub: auth.userNpub,
-        created_at: message.created_at,
-        mentions: canonicalMentions,
-      },
-    }, sql);
-    if (!thread) return { replayed: false as const, message, thread, auditId: messageAuditId, outbox: messageOutbox, threadOutbox: null, viewStateOutbox, attachmentLinks };
+          clientRequestId,
+          clientRequestHash,
+        }, sql);
+        const attachmentLinks = await syncFlightDeckPgMessageAttachmentLinks({
+          workspaceId: context.workspace.id,
+          channelId: channel.id,
+          messageId: message.id,
+          storageObjectIds: parsedAttachments.storageObjectIds,
+          createdByActorId: context.actor.id,
+        }, sql);
+        Object.assign(message, {
+          created_by_actor_npub: auth.userNpub,
+          created_by_actor_label: context.actor.display_name,
+        });
+        return { message, attachmentLinks };
+      }, async ({ message, attachmentLinks }, thread, viewStateOutbox) => {
+        const messageAuditId = await writeFlightDeckPgAudit({
+          workspaceId: context.workspace.id,
+          actorId: context.actor.id,
+          action: 'message.create',
+          resourceType: 'message',
+          resourceId: message.id,
+          metadata: { channel_id: channel.id, scope_id: channel.scope_id, thread_id: message.thread_id },
+        }, sql);
+        const messageOutbox = await createFlightDeckPgChatOutboxEvent({
+          workspaceId: context.workspace.id,
+          scopeId: message.scope_id,
+          channelId: message.channel_id,
+          actorId: context.actor.id,
+          eventType: 'flightdeck_pg.message.created',
+          entityType: 'message',
+          entityId: message.id,
+          operation: 'created',
+          entityRowVersion: message.row_version,
+          payload: {
+            event_type: 'message.created',
+            workspace_id: message.workspace_id,
+            scope_id: message.scope_id,
+            channel_id: message.channel_id,
+            thread_id: message.thread_id,
+            entity_type: 'message',
+            entity_id: message.id,
+            actor_id: context.actor.id,
+            actor_npub: auth.userNpub,
+            created_at: message.created_at,
+            mentions: canonicalMentions,
+          },
+        }, sql);
+        if (!thread) return { replayed: false as const, message, thread, auditId: messageAuditId, outbox: messageOutbox, threadOutbox: null, viewStateOutbox, attachmentLinks };
 
-    const threadOperation = createdThread ? 'thread.create' : 'thread.update';
-    const threadAuditId = await writeFlightDeckPgAudit({
-      workspaceId: context.workspace.id,
-      actorId: context.actor.id,
-      action: threadOperation,
-      resourceType: 'thread',
-      resourceId: thread.id,
-      metadata: { channel_id: channel.id, scope_id: channel.scope_id, source_message_id: thread.source_message_id, message_id: message.id },
-    }, sql);
-    const threadOutbox = await createFlightDeckPgChatOutboxEvent({
-      workspaceId: context.workspace.id,
-      scopeId: thread.scope_id,
-      channelId: thread.channel_id,
-      actorId: context.actor.id,
-      eventType: createdThread ? 'flightdeck_pg.thread.created' : 'flightdeck_pg.thread.updated',
-      entityType: 'thread',
-      entityId: thread.id,
-      operation: createdThread ? 'created' : 'updated',
-      entityRowVersion: thread.row_version,
-      payload: { thread_id: thread.id, source_message_id: thread.source_message_id, unarchived_by_message_id: createdThread ? null : message.id, activity_version: Number(thread.activity_version) },
-    }, sql);
-      return { replayed: false as const, message, thread, auditId: messageAuditId, threadAuditId, outbox: messageOutbox, threadOutbox, threadOperation, viewStateOutbox, attachmentLinks };
+        const threadOperation = createThread ? 'thread.create' : 'thread.update';
+        const threadAuditId = await writeFlightDeckPgAudit({
+          workspaceId: context.workspace.id,
+          actorId: context.actor.id,
+          action: threadOperation,
+          resourceType: 'thread',
+          resourceId: thread.id,
+          metadata: { channel_id: channel.id, scope_id: channel.scope_id, source_message_id: thread.source_message_id, message_id: message.id },
+        }, sql);
+        const threadOutbox = await createFlightDeckPgChatOutboxEvent({
+          workspaceId: context.workspace.id,
+          scopeId: thread.scope_id,
+          channelId: thread.channel_id,
+          actorId: context.actor.id,
+          eventType: createThread ? 'flightdeck_pg.thread.created' : 'flightdeck_pg.thread.updated',
+          entityType: 'thread',
+          entityId: thread.id,
+          operation: createThread ? 'created' : 'updated',
+          entityRowVersion: thread.row_version,
+          payload: { thread_id: thread.id, source_message_id: thread.source_message_id, unarchived_by_message_id: createThread ? null : message.id, activity_version: Number(thread.activity_version) },
+        }, sql);
+        return { replayed: false as const, message, thread, auditId: messageAuditId, threadAuditId, outbox: messageOutbox, threadOutbox, threadOperation, viewStateOutbox, attachmentLinks };
+      });
     });
   } catch (error) {
     if (error instanceof Error && error.message === 'storage_integrity_unavailable') return c.json({ code: error.message }, 503);
@@ -13743,8 +13692,9 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/workrooms/:workroomId/start', 
   if (Number.isNaN(rowVersion)) return validationError(c, identity, [{ path: 'row_version', code: 'invalid', message: 'row_version must be a positive integer' }]);
   const payload = await getDb().begin(async (tx) => {
     const sql = asDbClient(tx);
-    let workroom = await updateFlightDeckPgWorkroom({ workspaceId: context.workspace.id, workroomId: existing.id, actorId: context.actor.id, rowVersion, patch: { status: 'active' } }, sql);
-    if (!workroom) return null;
+    const started = await updateFlightDeckPgWorkroom({ workspaceId: context.workspace.id, workroomId: existing.id, actorId: context.actor.id, rowVersion, patch: { status: 'active' } }, sql);
+    if (!started) return null;
+    let workroom = started;
     const event = await createFlightDeckPgWorkroomEvent({ workspaceId: context.workspace.id, workroom, event: { eventType: 'started', actorNpub: auth.userNpub, actorId: context.actor.id, title: 'Workroom started' } }, sql);
     const channel = await resolveFlightDeckPgChannel(context.workspace.id, workroom.channel_id, sql);
     const link = `/api/v4/flightdeck-pg/workspaces/${context.workspace.id}/workrooms/${workroom.id}`;
@@ -13758,30 +13708,16 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/workrooms/:workroomId/start', 
       workroom_link: link,
       started_by_npub: auth.userNpub,
     };
-    const thread = channel ? await createFlightDeckPgThread({
-      workspaceId: context.workspace.id,
-      channel,
+    const announcement = channel ? await createThreadPost(sql, {
+      workspaceId: context.workspace.id, channel, actorId: context.actor.id,
       title: `Workroom: ${workroom.title}`.slice(0, 120),
-      latest: announcementBody,
-      metadata: { kind: 'workroom_thread', workroom_id: workroom.id },
-      actorId: context.actor.id,
-    }, sql) : null;
-    const message = channel ? await createFlightDeckPgMessage({
-      workspaceId: context.workspace.id,
-      channel,
-      body: announcementBody,
-      threadId: thread?.id ?? null,
-      metadata: { ...announcementMetadata, workroom_thread_id: thread?.id ?? null },
-      actorId: context.actor.id,
-    }, sql) : null;
-    const announcementThread = thread && message ? await attachFlightDeckPgThreadSourceMessage({
-      workspaceId: context.workspace.id,
-      threadId: thread.id,
-      sourceMessageId: message.id,
-      latest: message.body,
-      actorId: context.actor.id,
-    }, sql) : thread;
-    if (message) {
+      latest: announcementBody, metadata: { kind: 'workroom_thread', workroom_id: workroom.id },
+    }, 'workroom', async (threadId) => ({
+      message: await createFlightDeckPgMessage({
+        workspaceId: context.workspace.id, channel, actorId: context.actor.id,
+        body: announcementBody, threadId, metadata: { ...announcementMetadata, workroom_thread_id: threadId },
+      }, sql),
+    }), async ({ message }, announcementThread) => {
       const previousMetadata = workroom.metadata && typeof workroom.metadata === 'object' && !Array.isArray(workroom.metadata)
         ? workroom.metadata as Record<string, unknown>
         : {};
@@ -13791,42 +13727,45 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/workrooms/:workroomId/start', 
         actorId: context.actor.id,
         rowVersion: workroom.row_version,
         patch: {
-          threadId: announcementThread?.id ?? thread?.id ?? null,
+          threadId: announcementThread.id,
           metadata: {
             ...previousMetadata,
             announcement_message_id: message.id,
-            announcement_thread_id: announcementThread?.id ?? thread?.id ?? null,
+            announcement_thread_id: announcementThread.id,
             announcement_channel_id: workroom.channel_id,
             announcement_link: link,
           },
         },
       }, sql) ?? workroom;
-    }
-    const chatOutbox = message ? await createFlightDeckPgChatOutboxEvent({
-      workspaceId: context.workspace.id,
-      scopeId: workroom.scope_id,
-      channelId: workroom.channel_id,
-      actorId: context.actor.id,
-      eventType: 'flightdeck_pg.message.created',
-      entityType: 'message',
-      entityId: message.id,
-      operation: 'created',
-      entityRowVersion: message.row_version,
-      payload: { message_id: message.id, thread_id: announcementThread?.id ?? thread?.id ?? null, workroom_id: workroom.id },
-    }, sql) : null;
-    const threadOutbox = announcementThread ? await createFlightDeckPgChatOutboxEvent({
-      workspaceId: context.workspace.id,
-      scopeId: announcementThread.scope_id,
-      channelId: announcementThread.channel_id,
-      actorId: context.actor.id,
-      eventType: 'flightdeck_pg.thread.created',
-      entityType: 'thread',
-      entityId: announcementThread.id,
-      operation: 'created',
-      entityRowVersion: announcementThread.row_version,
-      payload: { thread_id: announcementThread.id, source_message_id: announcementThread.source_message_id, workroom_id: workroom.id },
-    }, sql) : null;
-    const outbox = await createFlightDeckPgWorkroomOutboxEvent({ workspaceId: context.workspace.id, scopeId: workroom.scope_id, channelId: workroom.channel_id, actorId: context.actor.id, eventType: 'flightdeck_pg.workroom.started', entityType: 'workroom', entityId: workroom.id, operation: 'started', entityRowVersion: workroom.row_version, payload: { workroom_id: workroom.id, announcement_message_id: message?.id ?? null, announcement_thread_id: announcementThread?.id ?? thread?.id ?? null } }, sql);
+      const chatOutbox = await createFlightDeckPgChatOutboxEvent({
+        workspaceId: context.workspace.id,
+        scopeId: workroom.scope_id,
+        channelId: workroom.channel_id,
+        actorId: context.actor.id,
+        eventType: 'flightdeck_pg.message.created',
+        entityType: 'message',
+        entityId: message.id,
+        operation: 'created',
+        entityRowVersion: message.row_version,
+        payload: { message_id: message.id, thread_id: announcementThread.id, workroom_id: workroom.id },
+      }, sql);
+      const threadOutbox = await createFlightDeckPgChatOutboxEvent({
+        workspaceId: context.workspace.id,
+        scopeId: announcementThread.scope_id,
+        channelId: announcementThread.channel_id,
+        actorId: context.actor.id,
+        eventType: 'flightdeck_pg.thread.created',
+        entityType: 'thread',
+        entityId: announcementThread.id,
+        operation: 'created',
+        entityRowVersion: announcementThread.row_version,
+        payload: { thread_id: announcementThread.id, source_message_id: announcementThread.source_message_id, workroom_id: workroom.id },
+      }, sql);
+      return { message, announcementThread, chatOutbox, threadOutbox };
+    }) : null;
+    const { message, announcementThread, chatOutbox, threadOutbox } = announcement ??
+      { message: null, announcementThread: null, chatOutbox: null, threadOutbox: null };
+    const outbox = await createFlightDeckPgWorkroomOutboxEvent({ workspaceId: context.workspace.id, scopeId: workroom.scope_id, channelId: workroom.channel_id, actorId: context.actor.id, eventType: 'flightdeck_pg.workroom.started', entityType: 'workroom', entityId: workroom.id, operation: 'started', entityRowVersion: workroom.row_version, payload: { workroom_id: workroom.id, announcement_message_id: message?.id ?? null, announcement_thread_id: announcementThread?.id ?? null } }, sql);
     return { workroom, event, message, thread: announcementThread, chatOutbox, threadOutbox, outbox };
   });
   if (!payload) return jsonError(c, 409, 'stale_row_version', 'Workroom row_version is stale', identity);

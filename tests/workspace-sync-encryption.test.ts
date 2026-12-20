@@ -404,6 +404,14 @@ describe('chat roundtrip, stale writes and rotation', () => {
     expect(sent.res.json.message.metadata.sync_enc).toEqual(sent.enc);
     expect(sent.res.json.thread.title).not.toContain('hello');
 
+    const agentRoot = await postMessage(ws, agent, { v: 1, body: 'Agent reply in a new thread' }, { create_thread: true });
+    expect(agentRoot.res.status).toBe(201);
+    expect(agentRoot.res.json.thread.source_message_id).toBe(agentRoot.id);
+    expect(agentRoot.res.json.message.thread_id).toBe(agentRoot.res.json.thread.id);
+    expect(agentRoot.res.json.message.created_by_actor_npub).toBe(agent.npub);
+    expect(agentRoot.res.json.message.metadata.sync_enc).toEqual(agentRoot.enc);
+    expect(agentRoot.res.json.message.body).toBe('[encrypted]');
+
     // Bob (a different member) reads the list, decrypts with his own unwrapped key.
     const list = await api(`${P}/workspaces/${ws.workspaceId}/channels/${ws.channelId}/messages`, 'GET', bob);
     expect(list.status).toBe(200);

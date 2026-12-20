@@ -809,6 +809,38 @@ describe('ENC-03 isolated NStack API pilot (real HTTP + throwaway DB)', () => {
   // ==========================================================================
   // 3. Governance, Grants (same-tx invite permission + membership), Invites, Epoch Roll, Compromise Fence, Historical Reads
   // ==========================================================================
+  test('encrypted thread creation binds the client UUIDs and replays the original receipt', async () => {
+    const author = makeUser();
+    const workspaceId = randomUUID();
+    const gen = await buildGenesisPair(workspaceId, author);
+    const created = await apiReq('/api/v4/flightdeck-pg/workspaces/encrypted', 'POST', author.secret, {
+      workspace_id: workspaceId, name: 'Workspace 1', initial_scope_name: 'Scope 1', initial_channel_name: 'general',
+      epoch_event: gen.epochEvent, policy_event: gen.policyEvent,
+    });
+    expect(created.status).toBe(201);
+    const channelId = created.json.initial_channel_id;
+    const write = await buildEncryptedWrite({
+      workspaceId, channelId, scopeId: created.json.initial_scope_id, family: 'message', purpose: 'record',
+      threadMode: 'root', operation: 'create', epoch: 1, keyId: gen.keyId1, epochKey: gen.key1,
+      policyGeneration: 1, author, plaintext: JSON.stringify({ body: 'Private root', thread_title: 'Private' }),
+      notifyPubkeys: [],
+    });
+    const post = () => apiReq(`/api/v4/flightdeck-pg/workspaces/${workspaceId}/channels/${channelId}/messages`, 'POST', author.secret, {
+      e1: { m_event: write.mEvent, container_b64url: write.containerB64Url },
+      expected_policy_generation: 1, create_thread: true,
+    });
+    const first = await post();
+    expect(first.status).toBe(201);
+    expect(first.json.message.thread_id).toBe(write.threadUuid);
+    expect(first.json.thread.source_message_id).toBe(write.recordUuid);
+    expect(first.json.message.body).toBe('[encrypted]');
+    expect(first.json.thread.title).toBe('[encrypted]');
+    const replay = await post();
+    expect(replay.status).toBe(200);
+    expect(replay.json.replayed).toBe(true);
+    expect(replay.json.e1_receipts.content.m_event_id).toBe(write.mEvent.id);
+  });
+
   test('invite anchor + RP + key grant ACLs/membership, epoch roll, compromise fence, CAS, and historical multi-epoch reads (msg/doc/task)', async () => {
     const alice = makeUser();
     const bob = makeUser();

@@ -820,7 +820,89 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
     console.log('Signed device delivery, private denial, unread state and legacy device repair passed');
     assert.deepEqual((await post('owner',inbox)).pending,[]);
     console.log('Routine direct assignment, paused and archived fences, agent edit and history passed');
+    await checkInteractiveThreads();
     return;
+  }
+  async function checkInteractiveThreads() {
+    const {flightDeckPgRouter}=await tower('src/routes/flightdeck-pg.ts');
+    const signatures=await tower('src/services/flightdeck-pg-message-signatures.ts');
+    const {workspace}=as('writer');
+    async function send(role,path,input) {
+      const url='https://fixture.invalid/workspaces/'+workspace+'/'+
+        (path.startsWith('workrooms/')?'':'channels/'+channel_id+'/')+path;
+      const raw=JSON.stringify(input);
+      const event=finalizeEvent({kind:27235,created_at:now(),content:'',
+        tags:[['u',url],['method','POST'],['payload',hash(raw)],['nonce',id()]]},secrets[role]);
+      const response=await flightDeckPgRouter.request(url,{method:'POST',body:raw,
+        headers:{authorization:'Nostr '+Buffer.from(JSON.stringify(event)).toString('base64'),'content-type':'application/json'}});
+      if(response.status===500) return {status:500,detail:await response.text()};
+      return {...await response.json(),status:response.status};
+    }
+    function signedPost(role,body,threadId=null) {
+      const tags=[['protocol',signatures.AGENT_INSTRUCTION_SIGNATURE_PROTOCOL],['body_sha256',hash(body)],
+        ['workspace_id',workspace],['channel_id',channel_id],['mentions_sha256',signatures.canonicalMentionsSha256([])]];
+      if(threadId) tags.push(['thread_id',threadId]);
+      const nostr_event=finalizeEvent({kind:signatures.AGENT_INSTRUCTION_SIGNATURE_KIND,
+        created_at:now(),content:body,tags},secrets[role]);
+      return {body,client_request_id:id(),...(threadId?{thread_id:threadId}:{create_thread:true}),
+        message_signature:{version:1,signer_npub:actors[role].npub,nostr_event,body_sha256:hash(body)}};
+    }
+    const denied=signedPost('approver','Denied');
+    assert.equal((await send('approver','messages',denied)).status,403);
+    assert.equal((await sql`SELECT id FROM flightdeck_pg_messages WHERE client_request_id=${denied.client_request_id}`).length,0);
+    // A failure in the final thread event must roll back the root, activity,
+    // audit and all earlier message events, leaving the request key reusable.
+    const rollback=signedPost('writer','Rollback root');
+    const counts=async()=> (await sql`SELECT
+      (SELECT count(*) FROM flightdeck_pg_threads) AS threads,
+      (SELECT count(*) FROM flightdeck_pg_messages) AS messages,
+      (SELECT count(*) FROM flightdeck_pg_resource_view_states) AS views,
+      (SELECT count(*) FROM flightdeck_pg_audit_events) AS audits,
+      (SELECT count(*) FROM flightdeck_pg_outbox_events) AS events`)[0];
+    const before=await counts();
+    await sql`ALTER TABLE flightdeck_pg_outbox_events ADD CONSTRAINT fail_thread_event
+      CHECK(event_type <> 'flightdeck_pg.thread.created') NOT VALID`;
+    const failure=await send('writer','messages',rollback);
+    assert.equal(failure.status,500);
+    await sql`ALTER TABLE flightdeck_pg_outbox_events DROP CONSTRAINT fail_thread_event`;
+    assert.deepEqual(await counts(),before);
+    assert.equal((await send('writer','messages',rollback)).status,201);
+    for(const kind of ['human','agent']) {
+      await sql`UPDATE flightdeck_pg_actors SET kind=${kind} WHERE id=${actors.writer.id}`;
+      const input=signedPost('writer','Root '+kind);
+      const attempts=await Promise.all([send('writer','messages',input),send('writer','messages',input)]);
+      assert.deepEqual(attempts.map(r=>r.status).sort(),[200,201],JSON.stringify(attempts.map(r=>r.error??r.code)));
+      const created=attempts.find(r=>r.created);
+      const {thread,message}=created;
+      assert.ok(created.view_state_outbox && created.thread_outbox && created.audit);
+      assert.equal(thread.source_message_id,message.id);
+      assert.equal(message.thread_id,thread.id);
+      assert.equal(message.created_by_actor_npub,actors.writer.npub);
+      assert.equal(message.metadata.agent_instruction_signature.nostr_event.id,input.message_signature.nostr_event.id);
+      assert.ok(attempts.every(r=>r.message.id===message.id && r.thread.id===thread.id));
+      assert.equal((await sql`SELECT id FROM flightdeck_pg_outbox_events WHERE entity_id=${thread.id}
+        AND event_type='flightdeck_pg.thread.created'`).length,1);
+      assert.equal((await sql`SELECT 1 FROM flightdeck_pg_resource_view_states WHERE resource_id=${thread.id}
+        AND viewer_actor_id=${actors.writer.id}`).length,1);
+      const reply=await send('writer','messages',signedPost('writer','Reply',thread.id));
+      assert.equal(reply.status,201);
+      assert.equal(reply.thread.source_message_id,message.id);
+      assert.equal(reply.thread_operation,'thread.update');
+    }
+    await sql`UPDATE flightdeck_pg_actors SET kind='human' WHERE id=${actors.writer.id}`;
+    const standalone=await send('writer','threads',{title:'Standalone'});
+    assert.equal(standalone.status,201);
+    assert.equal(standalone.thread.source_message_id,null);
+    assert.ok(standalone.audit && standalone.outbox);
+    const {createFlightDeckPgWorkroom}=await tower('src/services/flightdeck-pg-api.ts');
+    const room=await createFlightDeckPgWorkroom({workspaceId:workspace,channel,
+      actorId:actors.writer.id,title:'Fixture',goal:'Verify announcement'},sql);
+    const started=await send('writer','workrooms/'+room.id+'/start',{row_version:Number(room.row_version)});
+    assert.equal(started.status,200);
+    assert.equal(started.announcement_thread.source_message_id,started.announcement_message.id);
+    assert.equal(started.announcement_message.thread_id,started.workroom.thread_id);
+    assert.ok(started.thread_outbox && started.outbox);
+    console.log('Signed human and agent roots, retries, denial, rollback, replies, standalone threads and workrooms passed');
   }
   async function assignmentIntent(binding_id,previous_id,subject=subject_id,extra={}) {
     const payload = {[field]:'Reviewed',assigned_device_id:binding_id,subject_id:subject,...extra};
