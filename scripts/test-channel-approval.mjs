@@ -749,6 +749,10 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
       triggers:[{kind:'manual',trigger_key:'manual',config_json:JSON.stringify({channel_id,scope_id:channel.scope_id,post_to_chat:true})}]};
     await mutate('routine_editions',version,{payload});
     const pins={...edit,subject_id:subject,binding_id:key,version_id:version,grant_id:version,decision_id:id(),payload_sha256:digest(payload)};
+    // Assignment is the edition's approval and stays human-only: an agent with the same grants is refused.
+    await sql`UPDATE flightdeck_pg_actors SET kind='agent' WHERE id=${actors.owner.id}`;
+    await post('owner',{intent:{...pins,action:'assign',previous_id:null}},404);
+    await sql`UPDATE flightdeck_pg_actors SET kind='human' WHERE id=${actors.owner.id}`;
     const assigned=await post('owner',{intent:{...pins,action:'assign',previous_id:null}});
     const request={...manual,subject_id:subject,version_id:version,source_id:id(),post_to_chat:false};
     await post('writer',request,404);
