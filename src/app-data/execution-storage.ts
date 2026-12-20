@@ -79,6 +79,7 @@ export async function executionStorage(ctx:Context,body:ExecutionStorageRequest,
   const input=action==='complete'||action==='prepare'?identity:body.input;
   if(creating) fields(input,['file_name','content_type','client_mutation_id']);
   if(action==='status'||action==='abort') fields(input??{},[]);
+  let bound=false;
   let verificationHead:string|undefined;
   let authority:Awaited<ReturnType<typeof appContext>>;
   return multipart(ctx,'execution',d.previous_id,creating?'create':action,object_id,
@@ -104,7 +105,7 @@ export async function executionStorage(ctx:Context,body:ExecutionStorageRequest,
         // Only a private verification lease may finish across a renewal.
         // Never substitute a newer head in a client request or signed publication.
         let check=request;
-        if(finishingVerification && action==='prepare') {
+        if(finishingVerification && action==='prepare' && !bound) {
           const [latest]=await sql`SELECT id FROM nstack_app.execution_events
             WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND channel_id=${d.channel_id}
             AND subject_id=${d.subject_id} ORDER BY seq DESC LIMIT 1`;
@@ -112,6 +113,7 @@ export async function executionStorage(ctx:Context,body:ExecutionStorageRequest,
           check={intent:{...pins,previous_id:latest?.id}};
         }
         deadline=await transition(sql,ctx,w,actor,check,undefined,true);
+        bound=deadline===undefined;
       }
       // execution_occurrence is unique even after expiry, cancellation or reassignment.
       const [root]=staged?await sql`SELECT id FROM nstack_app.execution_events
@@ -120,7 +122,7 @@ export async function executionStorage(ctx:Context,body:ExecutionStorageRequest,
         AND action='claim' AND intent->>'occurrence_id'=${d.occurrence_id}`:[];
       if(staged&&!root) return deny();
       await sql`RESET ROLE`;
-      return {key:root?.id,deadline,actorId:actor.id,ownerNpub:w.workspace_owner_npub,binding:staged?['execution.stage.v1',stable,size_bytes]:['execution.v1',pins,size_bytes]};
+      return {bound,key:root?.id,deadline,actorId:actor.id,ownerNpub:w.workspace_owner_npub,binding:staged?['execution.stage.v1',stable,size_bytes]:['execution.v1',pins,size_bytes]};
     },
     async publish(sql,o) {
       if(action!=='complete'||o.id!==object_id||o.size!==size_bytes||o.sha256!==d.result_sha256) return deny();
@@ -138,6 +140,7 @@ export async function executionStorage(ctx:Context,body:ExecutionStorageRequest,
       await sql`RESET ROLE`;
     },
     async afterPrepare(sql) {
+      if(bound) return;
       if(!verificationHead) return deny();
       await sql`SET LOCAL ROLE nstack_app_runtime`;
       await requireLiveFence(sql,verificationHead);
@@ -147,7 +150,7 @@ export async function executionStorage(ctx:Context,body:ExecutionStorageRequest,
       if(action!=='complete') return deny();
       const [fresh]=await sql`SELECT 1 WHERE abs(extract(epoch FROM clock_timestamp())-${body.proof.created_at}::bigint)<=60`;
       if(!fresh) return fail('execution_conflict',409);
-      await requireLiveFence(sql,d.previous_id);
+      if(!bound) await requireLiveFence(sql,d.previous_id);
     },
   });
 }

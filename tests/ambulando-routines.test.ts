@@ -110,6 +110,30 @@ describe.skipIf(!fixture)('Ambulando Routines on NStack App Data (isolated Postg
     expect(caps.body.tables.map((t: any) => t.name).sort()).toEqual(Object.keys(m.tables).sort());
   });
 
+  test('bound execution ledger preserves expired starts, spends each run once and allows independent starts', async () => {
+    const channel=randomUUID(), subject=randomUUID(), actor=randomUUID(), binding=randomUUID();
+    const append=async(action:string, occurrence:string, previous:string) => {
+      const intent={action,occurrence_id:occurrence,previous_id:previous,subject_id:subject,binding_id:binding};
+      const [event]=await sql`SELECT id,expires_at FROM nstack_app.append_bound_run(
+        ${wsA},${appNpub()},${channel},${actor},${sql.json(intent)},${randomUUID()},floor(extract(epoch from now()))::bigint)`;
+      return event;
+    };
+    const old=randomUUID(), first=randomUUID(), second=randomUUID(), predecessor=randomUUID();
+    const [legacy]=await sql`INSERT INTO nstack_app.execution_events(workspace_id,app_npub,channel_id,
+      actor_id,action,subject_id,binding_id,intent,recorded_at,expires_at) VALUES
+      (${wsA},${appNpub()},${channel},${actor},'claim',${subject},${binding},
+       ${sql.json({occurrence_id:old})},now()-interval '1 day',now()-interval '23 hours') RETURNING id`;
+    const a=await append('claim',first,predecessor), b=await append('claim',second,a.id);
+    expect(a.expires_at).toBeNull();
+    expect(b.expires_at).toBeNull();
+    expect((await append('renew',first,a.id)).id).toBeNull();
+    await expect(append('claim',first,b.id)).rejects.toMatchObject({code:'23505'});
+    for(const [run,start] of [[old,legacy.id],[first,a.id],[second,b.id]]) {
+      expect((await append('complete',run,start)).id).toBeTruthy();
+      await expect(append('complete',run,start)).rejects.toMatchObject({code:'23505'});
+    }
+  });
+
   test('migration rollback: a non-additive change is refused and leaves the approved schema and rows intact', async () => {
     const m = routinesManifest(2); delete (m.tables.run_jobs.columns.state as any).transitions;
     const before = await send({ method: 'GET', path: app('manifest') });

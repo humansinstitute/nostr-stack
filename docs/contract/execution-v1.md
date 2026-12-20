@@ -1,5 +1,32 @@
 # Installation-bound execution for App Data
 
+## Bound execution for Ambulando v6
+
+This section supersedes the lease rules below for the pinned Ambulando v6
+`routine_decisions` profile. Other profiles retain their existing contracts.
+Install the updated App Data execution SQL before activating the server change.
+No existing events or admissions need rewriting.
+
+- The enrolled executor signs one `claim` per occurrence. This immutable start
+  has no expiry. Its signed intent names the observed predecessor. It consumes
+  the admission, leaving the assignment available for edits and later runs.
+  Renewal is rejected. An interrupted run stays in history and cannot restart.
+- Completion names its own start, including the last legacy renewal where
+  present. History returns this as `start_id`. Current decision, binding,
+  membership, grant, admission and proof checks still apply. A stale assignment
+  cannot publish. Proof freshness and private upload deadlines still apply.
+- In addition to local launches, a human with channel read and grants management
+  may submit a manual admission for a workspace device. Posting also requires
+  channel write and a saved opt-in. Repeat the same source ID and unchanged inputs for retry.
+  The executor checks the original request through pending and signs the start.
+  Scheduled admissions still require the executor.
+- A signed admission request with action `pending` and the enrolled device
+  `fingerprint` lists up to 20 readable, outstanding manual requests for that
+  workspace and app. Pass the opaque `next_cursor` as `cursor` to continue,
+  even on an empty page. Knowledge of a fingerprint grants no execution authority.
+  The device must remain enrolled and the decision must still match.
+
+
 A publisher can restrict an approved edition to a rendering workstation.
 An expense app can bind an approved export to a finance workstation. Both need
 a revocable machine identity separate from the signed-in user, an approved

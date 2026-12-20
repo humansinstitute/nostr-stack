@@ -398,7 +398,7 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
     return {intent,proof:finalizeEvent({kind:27236,created_at:now()-age,tags:[],content},key)};
   }
   async function post(role,body,status=200,ctx=as(role),tamper=false,tail='') {
-    const admission=body.action==='history' || (body.action && body.subject_id);
+    const admission=body.action==='history' || body.action==='pending' || (body.action && body.subject_id);
     const url = 'https://fixture.invalid/'+ctx.workspace+'/apps/'+ctx.app+'/execution'+tail+(admission?'/admission':body.action?'/storage':'');
     const raw = JSON.stringify(body);
     const event = finalizeEvent({kind:27235,created_at:now(),content:'',
@@ -491,17 +491,29 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
     await post('reader',tick(pending),404);
     await state('active',3);
     const lease=await post('reader',queued);
+    assert.equal(lease.expires_at,null);
+    await post('reader',signed('reader',{...queued.intent,action:'renew',previous_id:lease.id},device),409);
+    const interrupted=await claim(pending,lease.id);
+    const orphan=await post('reader',interrupted);
+    assert.equal(orphan.expires_at,null);
+    await sql`UPDATE nstack_app.execution_events SET expires_at=now()-interval '1 day' WHERE id=${lease.id}`;
     await state('paused',4);
     const running={...queued.intent,previous_id:lease.id};
-    await post('reader',signed('reader',{...running,action:'renew'},device),404);
+    await post('reader',signed('reader',{...running,action:'renew'},device),409);
     const result={state:'succeeded',post_to_chat:true,scope_id:channel.scope_id,output_step_id:'end',steps:{end:{state:'succeeded',result:'Final @agent'}},delivery:{scope_id:channel.scope_id,body:'Final @agent'}};
     const done=await post('reader',{...signed('reader',{...running,action:'complete',result_sha256:digest(result)},device),result});
     await sql`UPDATE flightdeck_pg_actors SET kind='agent' WHERE id=${actors.writer.id}`;
     const edit=await edition(2);
     await sql`UPDATE flightdeck_pg_actors SET kind='human' WHERE id=${actors.writer.id}`;
-    const next=await post('owner',{intent:{...edit,action:'assign',previous_id:done.id}});
-    await post('reader',tick(edit),404);
     await state('active',5);
+    const old=await claim(pending,done.id);
+    const abandoned=await post('reader',old);
+    await sql`UPDATE nstack_app.execution_events SET expires_at=now()+interval '1 day' WHERE id=${abandoned.id}`;
+    const next=await post('owner',{intent:{...edit,action:'assign',previous_id:abandoned.id}});
+    await post('reader',signed('reader',{...old.intent,previous_id:abandoned.id,action:'complete',result_sha256:digest(result)},device),409);
+    await state('paused',6);
+    await post('reader',tick(edit),404);
+    await state('active',7);
     await post('reader',tick(pending),404);
     const edited=await claim(edit,next.id);
     const started=await post('reader',edited);
@@ -584,14 +596,14 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
     await post('reader',signed('reader',{...resumed,action:'claim',previous_id:restored.id,
       occurrence_id:beforeCancel.intent.occurrence_id},device),404);
     const waiting=await claim(resumed,restored.id);
-    await state('archived',6);
+    await state('archived',8);
     await post('reader',tick(edit),404);
     await post('reader',waiting,404);
     await post('owner',{intent:{...routine,action:'cancel',previous_id:restored.id}});
     await post('reader',tick(edit),404);
     assert.deepEqual((await post('reader',{channel_id,action:'history'})).items.find(x=>x.completion===done.id).result,result);
     const move={client_mutation_id:id(),ops:[{table:'routines',key:subject_id,kind:'update',
-      expected_row_version:'7',container_id:other.id,data:{name,state:'paused'}}]};
+      expected_row_version:'9',container_id:other.id,data:{name,state:'paused'}}]};
     await assert.rejects(service.batch(as('reader'),move),/unavailable/);
     const [destination]=await sql`INSERT INTO flightdeck_pg_scopes(workspace_id,name,kind,created_by_actor_id)
       VALUES(${workspace},'Separate','project',${actors.owner.id}) RETURNING id`;
@@ -612,6 +624,53 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
     assert.equal((await service.read(as('writer'),'routine_editions',edit.version_id)).row.container_id,channel_id);
     await post('reader',deliver,404);
     await sql`DELETE FROM flightdeck_pg_permission_grants WHERE id=${permission.id}`;
+    // An offline workspace device receives a manual request once. The
+    // requesting human cannot sign the start or turn a preview into a post.
+    const manageDevice=intent=>post('owner',{intent},200,as('owner'),false,'/devices');
+    const {nonce}=await manageDevice({action:'challenge'});
+    const fingerprint=enroll.intent.verified_fingerprint;
+    const registration={action:'enroll',device_suite:'nostr-v1',public_key:publicHex(device),
+      verified_fingerprint:fingerprint,name:'Assigned Mac',nonce};
+    const {devices}=await post('owner',signed('owner',registration,device),200,as('owner'),false,'/devices');
+    const key=devices[0].binding_id;
+    const [group]=await sql`INSERT INTO flightdeck_pg_groups(workspace_id,name,kind)
+      VALUES(${workspace},'Routine hosts','custom') RETURNING id`;
+    await manageDevice({action:'add_group',binding_id:key,group_id:group.id});
+    for(const verb of ['channel.read','channel.write']) await sql`INSERT INTO flightdeck_pg_permission_grants
+      (workspace_id,principal_type,principal_group_id,resource_type,resource_channel_id,permission)
+      VALUES(${workspace},'group',${group.id},'channel',${channel_id},${verb})`;
+    const subject=id(), version=id();
+    await mutate('routines',subject,{name:'Remote fixture',state:'active'});
+    const payload={...oldPayload,routine_id:subject,assigned_device_id:key,version_id:version,version_no:1,
+      triggers:[{kind:'manual',trigger_key:'manual',config_json:JSON.stringify({channel_id,scope_id:channel.scope_id,post_to_chat:true})}]};
+    await mutate('routine_editions',version,{payload});
+    const pins={...edit,subject_id:subject,binding_id:key,version_id:version,grant_id:version,decision_id:id(),payload_sha256:digest(payload)};
+    const assigned=await post('owner',{intent:{...pins,action:'assign',previous_id:null}});
+    const request={...manual,subject_id:subject,version_id:version,source_id:id(),post_to_chat:false};
+    await post('writer',request,404);
+    const {occurrence_id}=await post('owner',request);
+    assert.equal((await post('owner',request)).occurrence_id,occurrence_id);
+    await post('owner',{...request,post_to_chat:true},404);
+    const inbox={action:'pending',fingerprint};
+    assert.equal((await post('owner',{...inbox,fingerprint:'0'.repeat(64)})).pending.length,0);
+    assert.equal((await post('owner',inbox)).pending[0].occurrence_id,occurrence_id);
+    const intent={...pins,action:'claim',occurrence_id,previous_id:assigned.id};
+    await post('owner',signed('owner',intent,device),404);
+    const ctx={...as('owner'),actor:nip19.npubEncode(publicHex(device))};
+    const [{checksum}]=await sql`SELECT checksum FROM nstack_app.manifests WHERE workspace_id=${workspace}
+      AND app_npub=${ctx.app} AND approved ORDER BY version DESC LIMIT 1`;
+    const proof=content=>finalizeEvent({kind:27236,created_at:now(),tags:[],content},device);
+    const start=async status=>{
+      const envelope={binding_id:key,manifest_sha256:checksum,path:'execution',
+        body:{intent,proof:proof(executionDigest(ctx,actors.tower.npub,intent))},nonce:randomBytes(32).toString('hex')};
+      const url='https://fixture.invalid/'+workspace+'/apps/'+ctx.app+'/execution/device';
+      const response=await appDataRouter.request(url,{method:'POST',headers:{'content-type':'application/json'},
+        body:JSON.stringify({intent:envelope,proof:proof(digest(['nstack.device.v1',actors.tower.npub,workspace,ctx.app,ctx.actor,envelope]))})});
+      assert.equal(response.status,status,await response.text());
+    };
+    await start(200);
+    await start(409);
+    assert.deepEqual((await post('owner',inbox)).pending,[]);
     console.log('Routine direct assignment, paused and archived fences, agent edit and history passed');
     return;
   }

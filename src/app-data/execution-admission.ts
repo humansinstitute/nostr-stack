@@ -12,7 +12,7 @@ import { verifyRole, type Db } from './connections';
 type Scope = {channel_id:string; subject_id:string};
 type Request = Scope & {action:'admit'; post_to_chat?:boolean; version_id:string; trigger_key:string; source_id:string; inputs:Record<string,unknown>};
 type History = {action:'history'; channel_id:string; limit?:number; cursor?:string};
-export type ExecutionAdmissionRequest = History | Request | (Scope & (
+export type ExecutionAdmissionRequest = {action:"pending";fingerprint:string;cursor?:string} | History | Request | (Scope & (
   {action:'pending'} | {action:'deliver'; occurrence_id:string} | {action:'read'; occurrence_id:string}
 ));
 const uuid = (v:unknown) => typeof v==='string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(v);
@@ -41,7 +41,9 @@ async function current(sql:Db,ctx:Context,w:any,d:Scope) {
   const binding=legacy??await workspaceBinding(sql,ctx,w,head.intent.binding_id,d.channel_id);
   if(!binding || !supportsAdmission(binding.intent.device_suite)) return deny();
   const payload=await checkDecision(sql,ctx,w,head.intent);
-  return {head,payload,executor:binding.intent.executor_id};
+  const {manifest}=await active(sql,ctx);
+  const bound=!!executionSubject(manifest.app_slug,manifest.version,digest(manifest),head.intent.family);
+  return {head,payload,executor:binding.intent.executor_id,bound};
 }
 
 function config(item:any) {
@@ -54,7 +56,7 @@ async function admissionFor(sql:Db,ctx:Context,d:Scope & {occurrence_id:string})
       AND subject_id=${d.subject_id} AND occurrence_id=${d.occurrence_id}`;
   if(!row) return deny();
   return {...row,scope_id:row.scope_id as string|null,channel_id:d.channel_id,subject_id:d.subject_id,source_id:row.source_id as string,
-    decision_id:row.decision_id as string,kind:row.kind as string,actor_id:row.actor_id as string};
+    post_to_chat:row.post_to_chat as boolean,decision_id:row.decision_id as string,kind:row.kind as string,actor_id:row.actor_id as string};
 }
 
 // Completed event sources are immutable. Keep counting their ancestry even
@@ -76,8 +78,8 @@ async function checkHistory(sql:Db,ctx:Context,channel:string,source:string,seen
   }
 }
 
-// Follow original claim IDs, not renewal IDs. Each ancestor must still own
-// that occurrence and a live lease. Cancellation propagates without polling.
+// Follow original start IDs. Bound parents must be unfinished and still assigned.
+// Cancellation propagates without polling.
 async function ancestors(sql:Db,ctx:Context,w:any,d:Scope & {source_id:string},seen:Set<string>) {
   if(seen.size>8) return deny();
   const [claim]=await sql`SELECT subject_id,intent FROM nstack_app.execution_events
@@ -87,9 +89,16 @@ async function ancestors(sql:Db,ctx:Context,w:any,d:Scope & {source_id:string},s
   seen.add(claim.subject_id);
   const scope={channel_id:d.channel_id,subject_id:claim.subject_id};
   const parent=await current(sql,ctx,w,scope);
-  const last=parent.head.intent;
+  if(parent.bound) {
+    if(parent.head.intent.decision_id!==claim.intent.decision_id) return conflict();
+    const [done]=await sql`SELECT 1 FROM nstack_app.execution_events WHERE workspace_id=${ctx.workspace}
+      AND app_npub=${ctx.app} AND channel_id=${d.channel_id} AND subject_id=${claim.subject_id}
+      AND action='complete' AND intent->>'occurrence_id'=${claim.intent.occurrence_id}`;
+    if(done) return conflict();
+  }
+  const last=parent.bound?claim.intent:parent.head.intent;
   if(!['claim','renew'].includes(last.action) || last.occurrence_id!==claim.intent.occurrence_id) return conflict();
-  await requireLiveFence(sql,parent.head.id);
+  if(!parent.bound) await requireLiveFence(sql,parent.head.id);
   const input=await admissionFor(sql,ctx,last);
   if(input.decision_id!==last.decision_id) return deny();
   if(input.kind==='nstack_event') await checkHistory(sql,ctx,d.channel_id,input.source_id,seen);
@@ -109,6 +118,9 @@ export async function checkAdmission(sql:Db,ctx:Context,w:any,d:Scope & {occurre
     WHERE m.workspace_id=${ctx.workspace} AND a.id=${row.actor_id}`;
   if(row.actor_id!==ctx.device?.id &&
     (!origin || !await permission(sql,{...ctx,device:undefined,actor:origin.npub},w,'channel.read',d.channel_id))) return deny();
+  if(row.kind==='manual' && ctx.device && row.actor_id!==ctx.device.id &&
+    (!origin || !await permission(sql,{...ctx,device:undefined,actor:origin.npub},w,'channel.grants.manage',d.channel_id)
+      || (row.post_to_chat && !await permission(sql,{...ctx,device:undefined,actor:origin.npub},w,'channel.write',d.channel_id)))) return deny();
   if(row.kind==='routine') await ancestors(sql,ctx,w,row,new Set([d.subject_id]));
 }
 
@@ -119,7 +131,11 @@ async function authorize(sql:Db,ctx:Context,w:any,actor:string,d:Request,target:
   if(matches.length!==1) return deny();
   const trigger=matches[0];
   switch(trigger.kind) {
-    case 'manual': case 'schedule':
+    case 'manual':
+      if(actor!==executor && (!target.bound || ctx.device || executor!==head.intent.binding_id ||
+         !await permission(sql,ctx,w,'channel.grants.manage',d.channel_id))) return deny();
+      break;
+    case 'schedule':
       if(actor!==executor) return deny();
       break;
     case 'api':
@@ -164,7 +180,11 @@ async function history(sql:Db,ctx:Context,d:History | (Scope & {action:'read';oc
     if(!cursor) return deny();
     filter=sql`AND a.seq < ${cursor.seq}`;
   }
-  const rows=await sql`SELECT to_jsonb(a)-'seq' AS admission, c.id AS claim_id,c.recorded_at AS claimed_at,e.recorded_at AS completed_at,
+  const rows=await sql`SELECT to_jsonb(a)-'seq' AS admission, c.id AS claim_id,
+      (SELECT s.id FROM nstack_app.execution_events s WHERE s.workspace_id=a.workspace_id
+        AND s.app_npub=a.app_npub AND s.channel_id=a.channel_id AND s.subject_id=a.subject_id
+        AND s.action IN ('claim','renew') AND s.intent->>'occurrence_id'=a.occurrence_id::text
+        ORDER BY s.seq DESC LIMIT 1) AS start_id,c.recorded_at AS claimed_at,e.recorded_at AS completed_at,
       p.intent->>'occurrence_id' AS parent_occurrence_id, e.id AS completion,e.intent,r.result
     FROM nstack_app.execution_admissions a
     LEFT JOIN nstack_app.execution_events c ON c.workspace_id=a.workspace_id AND c.app_npub=a.app_npub
@@ -183,6 +203,39 @@ async function history(sql:Db,ctx:Context,d:History | (Scope & {action:'read';oc
 }
 
 export async function executionAdmission(ctx:Context,d:ExecutionAdmissionRequest) {
+  // Discovery is read-only. Only the executor can consume an admission,
+  // after independently checking the signed binding and current assignment.
+  if(d?.action==='pending' && 'fingerprint' in d) {
+    fields(d,['action','fingerprint','cursor']);
+    if('cursor' in d && (typeof d.cursor!=='string' || !/^[a-f0-9]{64}$/.test(d.cursor))) return deny();
+    if(ctx.device || typeof d.fingerprint!=='string' || !/^[a-f0-9]{64}$/.test(d.fingerprint)) return deny();
+    return transaction(ctx,false,async(sql,w,actor)=>{
+      if(!w.app_npub || actor.kind!=='human') return deny();
+      const {manifest}=await active(sql,ctx);
+      if(!executionSubject(manifest.app_slug,manifest.version,digest(manifest),'routine_decisions')) return deny();
+      const rows=await sql`SELECT to_jsonb(a)-'seq' AS admission,
+          encode(sha256(uuid_send(a.occurrence_id)),'hex') AS cursor
+        FROM nstack_app.execution_admissions a
+        JOIN LATERAL (SELECT binding_id,intent FROM nstack_app.execution_events e
+          WHERE e.workspace_id=a.workspace_id AND e.app_npub=a.app_npub AND e.channel_id=a.channel_id
+          AND e.subject_id=a.subject_id ORDER BY seq DESC LIMIT 1) h ON h.intent->>'decision_id'=a.decision_id::text
+        JOIN nstack_app.device_directory b ON b.id=h.binding_id AND b.workspace_id=a.workspace_id
+          AND b.app_npub=a.app_npub AND NOT b.revoked AND b.enrollment->>'verified_fingerprint'=${d.fingerprint}
+        WHERE a.workspace_id=${ctx.workspace} AND a.app_npub=${ctx.app} AND a.kind='manual'
+          AND a.actor_id<>b.id AND NOT EXISTS (SELECT FROM nstack_app.execution_events e
+            WHERE e.workspace_id=a.workspace_id AND e.app_npub=a.app_npub AND e.channel_id=a.channel_id
+            AND e.subject_id=a.subject_id AND e.action='claim' AND e.intent->>'occurrence_id'=a.occurrence_id::text)
+          AND a.seq>COALESCE((SELECT seq FROM nstack_app.execution_admissions WHERE workspace_id=${ctx.workspace}
+            AND app_npub=${ctx.app} AND encode(sha256(uuid_send(occurrence_id)),'hex')=${d.cursor??null}),0)
+        ORDER BY a.seq LIMIT 21`;
+      const pending=[];
+      for(const {admission} of rows.slice(0,20)) {
+        if(await permission(sql,ctx,w,'channel.read',admission.channel_id)) pending.push(admission);
+      }
+      // Never disclose an unreadable occurrence as a cursor.
+      return {pending,next_cursor:rows.length>20 ? rows[19].cursor : null};
+    });
+  }
   const keys=['action','channel_id','subject_id'];
   if(!uuid(d?.channel_id)) return fail('invalid_admission');
   if(d.action==='history') {
@@ -244,6 +297,7 @@ export async function executionAdmission(ctx:Context,d:ExecutionAdmissionRequest
       return {pending:(await pending()).map(row=>row.admission)};
     }
     const kind=await authorize(sql,ctx,w,actor.id,d,target);
+    if(kind==='manual' && actor.id!==target.executor && actor.kind!=='human') return deny();
     let post=false, scope:string|null=null;
     const {manifest}=await active(sql,ctx);
     if(executionSubject(manifest.app_slug,manifest.version,digest(manifest),target.head.intent.family)) {
@@ -251,7 +305,7 @@ export async function executionAdmission(ctx:Context,d:ExecutionAdmissionRequest
       scope=channel.scope_id;
       const manual=target.payload.triggers.find((t:any)=>t.kind==='manual');
       const settings=manual?config(manual):{};
-      if(kind==='manual') post=d.post_to_chat===true;
+      if(kind==='manual') post=d.post_to_chat===true && (actor.id===target.executor || settings?.post_to_chat===true);
       if(kind==='schedule') post=(settings?.post_to_chat??true)===true;
     }
     if(d.post_to_chat!==undefined && d.post_to_chat!==post) return conflict();

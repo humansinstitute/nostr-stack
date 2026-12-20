@@ -19,7 +19,7 @@ export type MultipartAdapter = {
   beforeCommit?: (sql: Db) => Promise<void>;
   staged?: boolean;
   preparedId?: string;
-  authorize: (sql: Db, finishingVerification?: boolean) => Promise<{ key?:string; actorId: string; ownerNpub: string; binding: unknown; deadline?: Date }>;
+  authorize: (sql: Db, finishingVerification?: boolean) => Promise<{ bound?:boolean; key?:string; actorId: string; ownerNpub: string; binding: unknown; deadline?: Date }>;
   publish: (
     sql: Db,
     object: {
@@ -201,7 +201,7 @@ export async function multipart(
           return { response: view(u) };
         fail(u.state, u.state === 'expired' ? 410 : 409);
       }
-      if (staged && (!external?.deadline || +external.deadline<=Date.now())) fail('execution_conflict',409);
+      if (staged && !external?.bound && (!external?.deadline || +external.deadline<=Date.now())) fail('execution_conflict',409);
       if (+u.expires_at <= Date.now()) fail('expired', 410);
       if (((verified && !(staged && action==='complete')) || admission?.uploadId) && (u.lease_id !== lease || !u.busy)) fail('upload_lease_lost', 503);
       const claim = async () => {

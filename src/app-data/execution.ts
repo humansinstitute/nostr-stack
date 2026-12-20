@@ -211,13 +211,18 @@ export async function transition(sql:Db,ctx:Context,w:any,actor:any,body:Executi
        !await permission(sql,ctx,w,'channel.write',channel)))) return deny();
     if(admin && !await permission(sql,ctx,w,'channel.grants.manage',channel)) return deny();
     let head;
+    let bound=false;
     let verified:ReturnType<typeof authenticate>|undefined;
     if('subject_id' in d) {
       [head] = await sql`SELECT id,intent,expires_at,recorded_at FROM nstack_app.execution_events
         WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND channel_id=${channel}
         AND subject_id=${d.subject_id} ORDER BY seq DESC LIMIT 1`;
       if(d.action==='inspect') return {head:head??null};
-      if((head?.id??null)!==d.previous_id) return stale();
+      if('family' in d) {
+        const {manifest}=await active(sql,ctx);
+        bound=!!executionSubject(manifest.app_slug,manifest.version,digest(manifest),d.family);
+      }
+      if(!(bound && d.action==='complete') && (head?.id??null)!==d.previous_id) return stale();
     }
     if(d.action==='enroll') {
       const fingerprint = createHash('sha256').update(Buffer.from(d.public_key,'hex')).digest('hex');
@@ -244,7 +249,7 @@ export async function transition(sql:Db,ctx:Context,w:any,actor:any,body:Executi
         if(d.action==='assign') {
           // The transaction locks keep the head and binding stable through append.
           // Revocation ends a lease immediately, even before its server deadline.
-          if(head && ['claim','renew'].includes(head.intent.action)) {
+          if(!bound && head && ['claim','renew'].includes(head.intent.action)) {
             const [live] = await sql`SELECT 1 FROM nstack_app.execution_events lease
               WHERE lease.id=${head.id} AND lease.expires_at>clock_timestamp()
               AND NOT EXISTS (SELECT FROM nstack_app.execution_events revoked
@@ -264,7 +269,17 @@ export async function transition(sql:Db,ctx:Context,w:any,actor:any,body:Executi
           if(!preflight || body.proof!==undefined) verified=authenticate(ctx,w.tower_service_npub,body,binding.intent);
           const last = head?.intent;
           if(!last || pins.some(k=>last[k] !== (d as any)[k])) return stale();
-          if(d.action==='claim') {
+          if(bound) {
+            if(d.action==='renew') return stale();
+            if(d.action==='complete') {
+              const [start]=await sql`SELECT id,intent FROM nstack_app.execution_events
+                WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND channel_id=${channel}
+                AND subject_id=${d.subject_id} AND intent->>'occurrence_id'=${d.occurrence_id}
+                ORDER BY seq DESC LIMIT 1`;
+              if(!start || start.id!==d.previous_id || !['claim','renew'].includes(start.intent.action)
+                 || pins.some(k=>start.intent[k] !== (d as any)[k])) return stale();
+            } else if(!['assign','complete','claim','renew'].includes(last.action)) return stale();
+          } else if(d.action==='claim') {
             if(!['assign','complete'].includes(last.action)) return stale();
           } else if(!['claim','renew'].includes(last.action) || last.occurrence_id!==d.occurrence_id) return stale();
         }
@@ -272,19 +287,20 @@ export async function transition(sql:Db,ctx:Context,w:any,actor:any,body:Executi
     }
     if(preflight) {
       if(d.action!=='complete') return deny();
-      return requireLiveFence(sql,d.previous_id);
+      return bound ? undefined : requireLiveFence(sql,d.previous_id);
     }
-    const [event] = await sql`SELECT id,recorded_at,expires_at FROM nstack_app.append_execution(
+    const append=bound && d.action!=='assign' ? sql`nstack_app.append_bound_run` : sql`nstack_app.append_execution`;
+    const [event] = await sql`SELECT id,recorded_at,expires_at FROM ${append}(
       ${ctx.workspace},${ctx.app},${channel},${actor.id},${sql.json(d)},${verified?.id??null},${verified?.created_at??null})`;
     if(!event?.id) return stale();
     if(body.result && d.action==='complete') {
       await sql`INSERT INTO nstack_app.execution_results(event_id,result)
         VALUES (${event.id},${sql.json(body.result as any)})`;
-      await requireLiveFence(sql,d.previous_id);
+      if(!bound) await requireLiveFence(sql,d.previous_id);
     }
     if(publish && d.action==='complete') {
       await publish(sql,d);
-      await requireLiveFence(sql,d.previous_id);
+      if(!bound) await requireLiveFence(sql,d.previous_id);
     }
     return event;
 }

@@ -45,6 +45,25 @@ BEGIN
 END $$;
 REVOKE ALL ON FUNCTION nstack_app.append_execution(uuid,text,uuid,uuid,jsonb,text,bigint) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION nstack_app.append_execution(uuid,text,uuid,uuid,jsonb,text,bigint) TO nstack_app_runtime;
+-- Starts reference the assignment in signed intent without consuming its
+-- unique successor. Only completion spends the individual start.
+CREATE OR REPLACE FUNCTION nstack_app.append_bound_run(w uuid,a text,c uuid,actor uuid,
+ d jsonb,proof text,signed_at bigint) RETURNS nstack_app.execution_events
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,nstack_app AS $$
+DECLARE stamp timestamptz; result nstack_app.execution_events; op text:=d->>'action';
+BEGIN
+ stamp:=clock_timestamp();
+ IF signed_at IS NOT NULL AND abs(extract(epoch from stamp)-signed_at)>60 THEN RETURN NULL; END IF;
+ IF op NOT IN ('claim','complete') OR proof IS NULL THEN RETURN NULL; END IF;
+ INSERT INTO execution_events(workspace_id,app_npub,channel_id,actor_id,action,subject_id,
+ binding_id,previous_id,proof_id,intent,recorded_at,expires_at)
+ VALUES(w,a,c,actor,op,(d->>'subject_id')::uuid,(d->>'binding_id')::uuid,
+ CASE WHEN op='complete' THEN (d->>'previous_id')::uuid END,proof,d,stamp,NULL)
+ RETURNING * INTO result;
+ RETURN result;
+END $$;
+REVOKE ALL ON FUNCTION nstack_app.append_bound_run(uuid,text,uuid,uuid,jsonb,text,bigint) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION nstack_app.append_bound_run(uuid,text,uuid,uuid,jsonb,text,bigint) TO nstack_app_runtime;
 RESET ROLE;
 
 -- Immutable inputs are independent of the current lease. Only the signed
