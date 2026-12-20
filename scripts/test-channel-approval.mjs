@@ -1075,6 +1075,11 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
       assert.deepEqual((await listed('reader'))?.model_ids,['claude-sonnet-5-5']);
       await call('models',{model_ids:[]});
       assert.deepEqual((await listed()).model_ids,[]);
+      // Unchanged lists append nothing, even when reported concurrently.
+      const firstEmpty=(await listed()).models_reported_at;
+      assert.equal((await call('models',{model_ids:[]})).models_reported_at,firstEmpty);
+      await Promise.all([1,2,3].map(()=>call('models',{model_ids:[]})));
+      assert.equal((await listed()).models_reported_at,firstEmpty);
       const [models]=await sql`SELECT count(*)::int AS n FROM nstack_app.device_changes WHERE device_id=${key} AND action='models'`;
       assert.equal(models.n,3);
       await assert.rejects(sql`INSERT INTO nstack_app.device_changes(device_id,manager_id,action,request_id,model_ids)
@@ -1083,7 +1088,7 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
         VALUES(${key},'models',${id()})`,{code:'23514'});
       await assert.rejects(sql`INSERT INTO nstack_app.device_changes(device_id,action,request_id)
         VALUES(${key},'revoke',${id()})`,{code:'23514'});
-      console.log('Machine model reports: signed, replay-safe, bounded, append-only and listed');
+      console.log('Machine model reports: signed, replay-safe, bounded, append-only, deduplicated and listed');
     }
     // A second, empty workspace has no channel ledger and reuses the same installation key.
     const [secondWorkspace]=await sql`INSERT INTO flightdeck_pg_workspaces(tower_service_npub,workspace_service_npub,

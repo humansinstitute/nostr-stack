@@ -24,7 +24,7 @@ describe('Workspace installation boundary',()=>{
     expect(supportsDeviceProfile('ambulando',7,checksum)).toBe(false);
     expect(supportsDeviceProfile('ambulando',6,'0'.repeat(64))).toBe(false);
     expect(supportsDeviceProfile('reports',1,'0'.repeat(64))).toBe(true);
-    const seven='30bd03121ca0f9884c1e34057ee5f2d8f43568cc41e27df25eb3ba054b30cc06';
+    const seven='2ab2003e2a4ec6eca74598be63bf9f889925e124aa3c52f420fb3e6860a163f9';
     expect(supportsDeviceProfile('ambulando',7,seven)).toBe(true);
     expect(supportsDeviceProfile('ambulando',6,seven)).toBe(false);
     expect(supportsDeviceProfile('ambulando',8,seven)).toBe(false);

@@ -67,7 +67,7 @@ below still apply to other families and to pins backed by a stored decision.
    and the current predecessor. Existing pending editions can be explicitly
    assigned without rewriting them.
 
-Ambulando storage 7 (`30bd0312…30cc06`, Agents remote configuration) is
+Ambulando storage 7 (`2ab2003e…a163f9`, Agents remote configuration) is
 additive over exactly storage 6 and keeps these Routine tables unchanged. Both
 release pins are accepted for device profiles and direct assignment; hosts that
 pin only storage 6 must be updated before a workspace installs storage 7.
@@ -509,7 +509,7 @@ needs a new envelope even when the inner operation is idempotent.
 | Path | Body and result |
 | --- | --- |
 | `discover` | Empty object returns `{channel_ids:[...]}` for readable live channels. |
-| `models` | `{model_ids:[...]}`: 0–256 unique opaque identifiers matching `^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$` that this installation can use now with its own configured credentials and installed runners. The app defines their form (Ambulando qualifies each by harness). Returns `{binding_id,model_ids,models_reported_at}`. The list replaces the previous report; an empty list means none. Invalid lists return 422 `invalid_model_ids`. Never add endpoints, prices, versions, credentials or other metadata. Stored as an append-only `models` entry in the device change log (`manager_id` null, `request_id` the proof event id). Requires no channel grant. |
+| `models` | `{model_ids:[...]}`: 0–256 unique opaque identifiers matching `^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$` that this installation can use now with its own configured credentials and installed runners. The app defines their form (Ambulando qualifies each by harness). Returns `{binding_id,model_ids,models_reported_at}`. The list replaces the previous report; an empty list means none. Reporting the same list again appends nothing and returns the existing `models_reported_at` (when the current list was first reported). Invalid lists return 422 `invalid_model_ids`. Never add endpoints, prices, versions, credentials or other metadata. Stored as an append-only `models` entry in the device change log (`manager_id` null, `request_id` the proof event id). Requires no channel grant. |
 | `tables/{table}/query`, `sync` | Existing App Data POST bodies and results, container policies only. Reset local snapshots when access changes. |
 | `tables/{table}/rows/{uuid}` | Empty object returns the existing row response. |
 | `doc`, `file` | `{channel_id,id,revision}` with current decimal row version as a string. Requires the corresponding doc.read or file.read grant. Returns `{doc,body}` or `{file,object}` with object_id, content_type, size_bytes, sha256_hex, encoding base64 and base64_data. Maximum 32 KiB. |

@@ -145,8 +145,14 @@ async function reportModels(ctx:Context,body:any,proofId:string):Promise<ModelRe
   if(!validModelIds(body.model_ids)) return fail('invalid_model_ids',422);
   return transaction(ctx,false,async(sql,_w,actor)=>{
     if(actor?.kind!=='device') return deny();
-    const [row]=await sql`INSERT INTO nstack_app.device_changes(device_id,manager_id,group_id,action,request_id,model_ids)
-      VALUES(${actor.id},NULL,NULL,'models',${proofId},${sql.json(body.model_ids)}) RETURNING recorded_at`;
+    // An unchanged list appends nothing: the latest entry already states it. The per-device lock
+    // keeps concurrent identical reports from both appending.
+    await sql`SELECT pg_advisory_xact_lock(hashtextextended('nstack.device.models:'||${actor.id}::text,0))`;
+    const [latest]=await sql`SELECT model_ids,recorded_at FROM nstack_app.device_changes
+      WHERE device_id=${actor.id} AND action='models' ORDER BY seq DESC LIMIT 1`;
+    const row=latest&&JSON.stringify(latest.model_ids)===JSON.stringify(body.model_ids)?latest:
+      (await sql`INSERT INTO nstack_app.device_changes(device_id,manager_id,group_id,action,request_id,model_ids)
+        VALUES(${actor.id},NULL,NULL,'models',${proofId},${sql.json(body.model_ids)}) RETURNING recorded_at`)[0];
     return {binding_id:actor.id,model_ids:body.model_ids,models_reported_at:new Date(row.recorded_at).toISOString()};
   });
 }
