@@ -32,3 +32,20 @@ reset and routine visibility is unchanged. Exercise draft submission,
 reassignment and revocation only on disposable fixtures. If verification
 fails, suspend delegated traffic before rollback because the previous
 server restores grant-based access.
+
+## Delegated writes
+
+The assignment channel needs one active principal with channel.read,
+file.read and file.write together. Every file.write, channel.manage or
+channel.grants.manage principal must be a manager or a system group with
+nonempty, manager-only effective membership, including nested groups.
+Revoked grants count toward neither access nor disqualification.
+
+For a delegated create, the server checks revision one, empty base, a new
+owner-scoped agent ID and exactly one live owner-authored machine row
+for the binding with a matching payload and offered set to true. An edit
+instead requires a stored non-backup base for that owner, agent, workspace
+and binding, and the next revision number. This permits editing after the
+owner disables creation. The check does not resolve competing branches.
+Owner writes bypass both delegation checks. The v7 payloads are JSON.
+An opaque assignment cannot establish delegation.

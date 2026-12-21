@@ -1,4 +1,4 @@
-import { agentTable, designation } from './agent-designation';
+import { agentTable, designation, validDelegateEdition } from './agent-designation';
 import { executionSubject } from '../apps/execution-profiles';
 import { deviceAuthority, deviceProfile, permitted, type DeviceAuthority } from './device-authority';
 import { verifyCreatorBoundReferences } from './creator-bound-references';
@@ -420,6 +420,10 @@ async function apply(sql:Db,ctx:Context,w:any,actor:any,r:any,op:Op) {
  const data=input.data??{};fields(data,Object.keys(t.columns).filter(c=>c!=='id'&&!t.columns[c].server));
  if(kind==='delete'&&Object.keys(data).length) fail('delete_data_forbidden');
  for(const [c,v] of Object.entries(data)) {value(t.columns[c],v);if(current&&t.columns[c].immutable&&digest(current[c])!==digest(v)) fail('immutable_column');}
+ if(name==='agent_editions' && agentTable(r.manifest,t) && scope.owner_id!==actor.id) {
+  if(kind!=='insert' || !t.columns.payload || !await validDelegateEdition(sql,ctx.workspace,
+    await location(sql,r,name),await location(sql,r,'agent_machines'),data)) fail('unavailable',404);
+ }
  // A grantor cannot grant themselves access: grants must name another actor.
  if(kind!=='delete') for(const o of Object.values((r.manifest as Manifest).tables)) if(o.policy.grants?.table===name&&data[o.policy.grants.grantee_column]===actor.id) fail('self_grant',422);
  const now=new Date().toISOString();
