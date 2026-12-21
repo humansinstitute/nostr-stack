@@ -10,6 +10,9 @@ import { setDb } from '../src/db';
 import { closeAppData } from '../src/app-data/connections';
 import { resolveOrCreateFlightDeckPgActor } from '../src/services/flightdeck-pg-authorization';
 import { inventory,adoptIdentityTable } from '../src/app-data/migration';
+import { digest } from '../src/app-data/manifest';
+import { deviceRequest } from '../src/app-data/execution-devices';
+import { executionSubject } from '../src/apps/execution-profiles';
 import { importRows } from '../src/app-data/import';
 import { recordVisibility } from '../src/services/flightdeck-record-visibility';
 const url=process.env.APP_DATA_FIXTURE_DATABASE_URL;
@@ -21,11 +24,11 @@ const npub=(s:string)=>nip19.npubEncode(getPublicKey(sk(s)));
 let w:any,channel:any,scope:any,actors:any={},apps=['inventory','notes'];
 const app=createApp();
 const external=process.env.APP_DATA_CANDIDATE_URL;
-const request=async(label:string,path:string,body?:any,actor='owner',method='POST',workspace=w.id)=>{
+const request=async(label:string,path:string,body?:any,actor='owner',method='POST',workspace=w.id,readVersion?:number)=>{
  const target=(external??'http://localhost')+`/api/v5/workspaces/${workspace}/apps/${npub(label)}/${path}`;
  const bytes=body===undefined?undefined:JSON.stringify(body);
  const event=finalizeEvent({kind:27235,created_at:Math.floor(Date.now()/1000),content:'',tags:[['u',target],['method',method],...(bytes?[['payload',createHash('sha256').update(bytes).digest('hex')]]:[])]},sk(actor));
- const init={method,headers:{'content-type':'application/json',authorization:'Nostr '+Buffer.from(JSON.stringify(event)).toString('base64')},body:bytes};
+ const init={method,headers:{...(readVersion?{'x-nstack-app-data-manifest-version':String(readVersion)}:{}),'content-type':'application/json',authorization:'Nostr '+Buffer.from(JSON.stringify(event)).toString('base64')},body:bytes};
  const response=external?await fetch(target,init):await app.request(target,init);
  const result=await response.json() as any;return {...result,status:response.status,commit_status:result.status};
 };
@@ -900,6 +903,12 @@ test.skipIf(!!external)('Ambulando designation replaces agent grants and invalid
  expect(await request(app,'registration',{})).toMatchObject({status:200});
  expect(await request(app,'manifest',{expected_manifest_version:0,manifest:{version:1,app_slug:'ambulando',verbs:{},tables}},'owner','PUT')).toMatchObject({status:200});
  expect(await request(app,'manifest/approve',{manifest_version:1})).toMatchObject({status:200});
+ const target={workspace_id:w.id,app_npub:npub(app),logical_table:'agent_remote_events',migration_id:randomUUID()};
+ const [binding]=await sql`SELECT * FROM nstack_app.bindings WHERE workspace_id=${w.id} AND app_npub=${npub(app)} AND logical_table='agent_remote_events'`;
+ await sql.unsafe(`CREATE TABLE public.remote_source (LIKE "${binding.schema_name}"."${binding.physical_table}" INCLUDING ALL)`);
+ await expect(sql.begin(tx=>adoptIdentityTable(tx as any,{...target,schema:'public',table:'remote_source'})))
+   .rejects.toMatchObject({code:'approval_adoption_forbidden'});
+ await expect(sql.begin(tx=>importRows(tx as any,target,[{}]))).rejects.toMatchObject({code:'approval_import_forbidden'});
  const insert=(table:string,key:string,actor='agent',data:any={owner_id})=>request(app,`tables/${table}/rows/${key}`,{client_mutation_id:randomUUID(),expected_row_version:'0',data},actor);
  const list=()=>request(app,'tables/agent_machines/query',{},'agent');
  const mac=randomUUID(),binding_id=randomUUID(),agent_id=randomUUID(),root=randomUUID();
@@ -972,6 +981,64 @@ test.skipIf(!!external)('Ambulando designation replaces agent grants and invalid
   expect(await event('approve',second,2,approval)).toMatchObject({status:200,replayed:true});
   const waiting=await request(app,'tables/agent_remote_events/query',{});
   expect(waiting.rows.find((row:any)=>row.id===approval)).toMatchObject({action:'approve',previous_id:second});
+  // Same app, owner and signer in a second workspace. Bootstrap with
+  // a minimal read profile through 5, then install exact Sol releases 6–8.
+  const [other]=await sql`INSERT INTO flightdeck_pg_workspaces(tower_service_npub,workspace_service_npub,workspace_owner_npub,app_npub,name,created_by_actor_id)
+    VALUES(${npub('tower')},${npub('other-service')},${npub('owner')},${npub(app)},'Second',${owner_id}) RETURNING id`;
+  await sql`INSERT INTO flightdeck_pg_workspace_memberships(workspace_id,actor_id,role,created_by_actor_id) VALUES(${other.id},${owner_id},'member',${owner_id})`;
+  await sql`INSERT INTO flightdeck_pg_permission_grants(workspace_id,principal_type,principal_actor_id,resource_type,permission,created_by_actor_id)
+    VALUES(${other.id},'actor',${owner_id},'workspace','workspace.manage',${owner_id})`;
+  const call=(path:string,body:any,method='POST')=>request(app,path,body,'owner',method,other.id,path.startsWith('tables/')?9:undefined);
+  expect(await call('registration',{})).toMatchObject({status:200});
+  const eight=JSON.parse(readFileSync(new URL('./fixtures/ambulando-routine-step-data-v8.json',import.meta.url),'utf8'));
+  const prior={...eight.tables};
+  delete prior.routine_step_data;
+  const seven={...eight,version:7,tables:prior};
+  expect(digest(seven)).toBe('2ab2003e2a4ec6eca74598be63bf9f889925e124aa3c52f420fb3e6860a163f9');
+  expect(digest(eight)).toBe('7f490205ddfcfd5a486dda6809de9a965a705f5113cb68ea0e4beefcdaf8dc09');
+  const install=async(manifest:any)=>{
+    expect(await call('manifest',{expected_manifest_version:manifest.version-1,manifest},'PUT')).toMatchObject({status:200});
+    expect(await call('manifest/approve',{manifest_version:manifest.version,manifest_sha256:digest(manifest)})).toMatchObject({status:200,checksum:digest(manifest)});
+  };
+  const six={...seven,version:6,tables:{...prior}};
+  for(const name of ['agent_editions','agent_grants','agent_machines','agent_status','routine_trigger_consents'])delete six.tables[name];
+  expect(digest(six)).toBe('687eda7ca74f4dc323fb5510400b199b7c4d39afc58ce043bd33050fa91e724c');
+  for(let version=1;version<=5;version++){
+    await install({app_slug:'ambulando',version,verbs:six.verbs,tables:{resource_view_states:prior.resource_view_states}});
+  }
+  await install(six);
+  const [device]=await sql`INSERT INTO nstack_app.execution_devices(workspace_id,app_npub,signer_npub,enrollment,manager_id,proof_id)
+    VALUES(${other.id},${npub(app)},${npub('device')},'{}',${owner_id},${randomUUID()}) RETURNING id`;
+  const discover=(manifest_sha256:string)=>{
+    const intent={binding_id:device.id,path:'discover',body:{},nonce:digest(randomUUID()),manifest_sha256};
+    const content=digest(['nstack.device.v1',npub('tower'),other.id,npub(app),npub('device'),intent]);
+    const proof=finalizeEvent({kind:27236,tags:[],created_at:Math.floor(Date.now()/1000),content},sk('device'));
+    return deviceRequest(other.id,npub(app),{intent,proof});
+  };
+  expect(await discover(digest(six))).toEqual({channel_ids:[]});
+  await install(seven);
+  expect(await discover(digest(seven))).toEqual({channel_ids:[]});
+  await expect(discover(digest(eight))).rejects.toThrow('unavailable');
+  expect(executionSubject('ambulando',7,digest(seven),'routine_decisions')?.eligible({state:'paused'},'assign')).toBe(true);
+  await install(eight);
+  // Android review candidate only. A successful schema upgrade is independent of device authorization.
+  const candidate={...eight,version:9,tables:{...eight.tables,agent_remote_events:tables.agent_remote_events}};
+  expect(digest(candidate)).toBe('3e9873ce354fb553d1c301665ec2d81e663a3fddb7ed1b9e2ef3022932b970b3');
+  await install(candidate);
+  // Explicit release gate for the candidate. Run before accepting a production pin.
+  if(process.env.APP_DATA_REQUIRE_REMOTE_EXECUTION==='1'){
+    expect(await discover(digest(candidate))).toEqual({channel_ids:[]});
+    const direct=executionSubject('ambulando',candidate.version,digest(candidate),'routine_decisions');
+    expect(direct).toMatchObject({table:'routines',field:'routine_id',versionField:'version_id'});
+    expect(direct?.eligible({state:'active'},'assign')).toBe(true);
+    expect(direct?.eligible({state:'paused'},'assign')).toBe(true);
+    expect(direct?.eligible({state:'archived'},'assign')).toBe(false);
+  }
+  await expect(discover(digest(seven))).rejects.toThrow('unavailable');
+  expect(executionSubject('ambulando',candidate.version,digest(seven),'routine_decisions')).toBeUndefined();
+  expect(await call('tables/agent_remote_events/query',{})).toMatchObject({status:200,rows:[]});
+  expect(await call('tables/agent_remote_events/rows/'+randomUUID(),{client_mutation_id:randomUUID(),expected_row_version:'0',
+    data:{agent_id:remote,owner_id,action:'claim',previous_id:approval,revision_no:2,reason:'',spec:null}})).toMatchObject({status:409,code:'stale_agent_event'});
   const toggle=(offeredFlag:boolean,version:string)=>request(app,`tables/agent_machines/rows/${offeredRow}`,
     {client_mutation_id:randomUUID(),expected_row_version:version,data:{payload:machine(offered,offeredFlag).payload}},'owner','PATCH');
   expect(await toggle(false,'1')).toMatchObject({status:200});
@@ -1013,5 +1080,5 @@ test.skipIf(!!external)('Ambulando designation replaces agent grants and invalid
   expect((await list()).rows).toEqual([]);
   expect((await insert('agent_editions',randomUUID())).status).toBe(404);
  } finally {resetInMemoryStorageForTest();}
-});
+},120000);
 });
