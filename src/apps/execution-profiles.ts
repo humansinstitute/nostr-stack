@@ -5,6 +5,8 @@ const releases = new Map([
     [6, '687eda7ca74f4dc323fb5510400b199b7c4d39afc58ce043bd33050fa91e724c'],
     // Agents storage 7: additive over exactly 6 (Ambulando sol release-7 fixture).
     [7, '2ab2003e2a4ec6eca74598be63bf9f889925e124aa3c52f420fb3e6860a163f9'],
+    [8, '7f490205ddfcfd5a486dda6809de9a965a705f5113cb68ea0e4beefcdaf8dc09'],
+    [9, '3e9873ce354fb553d1c301665ec2d81e663a3fddb7ed1b9e2ef3022932b970b3'],
   ])],
 ]);
 
@@ -13,11 +15,9 @@ export function supportsDeviceProfile(slug:string,version:number,checksum:string
   return !profiles || profiles.get(version)===checksum;
 }
 
-// Only these installed releases support direct assignment. Storage 7 keeps the
-// storage 6 Routine tables unchanged. The decision table remains intact for
-// historical pins and applications requiring review.
+// Storage 6–9 share the same direct Routine assignment contract.
 export function executionSubject(slug:string,version:number,checksum:string,family:string) {
-  if(slug==='ambulando' && (version===6 || version===7) && supportsDeviceProfile(slug,version,checksum) &&
+  if(slug==='ambulando' && version>=6 && version<=9 && supportsDeviceProfile(slug,version,checksum) &&
      family==='routine_decisions') {
     return {table:'routines',field:'routine_id',versionField:'version_id',
       eligible:(row:{state:string},action:string)=>row.state==='active' ||

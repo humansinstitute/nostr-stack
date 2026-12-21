@@ -1,5 +1,6 @@
 // Run with Bun and PostgreSQL 16 binaries on PATH. Never accepts a DB URL.
-// Pass the native TypedInbox directory as argument 1 to include the pinned v6 Routine tests.
+// Pass the native TypedInbox directory as argument 1 to include the signed Routine tests.
+// ROUTINE_STORAGE_VERSION selects the final approved storage release (6–9, default 6).
 // Exercise service checks and signed execution requests with disposable identities.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -222,10 +223,24 @@ async function exercise(sql) {
   await corrupt(pin(storage).version);
   console.log('Read 1 / read 2 replay, stale CAS and digest checks passed on storage',pin(storage).version);
 
+  const target=Number(process.env.ROUTINE_STORAGE_VERSION ?? 6);
+  assert([6,7,8,9].includes(target) && (typed || !process.env.ROUTINE_STORAGE_VERSION),
+    'ROUTINE_STORAGE_VERSION requires TypedInbox and a supported release');
   if(typed) {
     const manifest=await Bun.file(resolve(typed,'Resources/ambulando-routines-v6.json')).json();
     await publish({manifest,checksum:'687eda7ca74f4dc323fb5510400b199b7c4d39afc58ce043bd33050fa91e724c'});
-    await checkExecution({sql,as:role=>ctx(role,6),actors,secrets,channel,other,field:'routine'});
+    if(target>=7){
+      const eight=await Bun.file(resolve('tests/fixtures/ambulando-routine-step-data-v8.json')).json();
+      const {routine_step_data,...tables}=eight.tables;
+      await publish({manifest:{...eight,version:7,tables},checksum:'2ab2003e2a4ec6eca74598be63bf9f889925e124aa3c52f420fb3e6860a163f9'});
+      if(target>=8) await publish({manifest:eight,checksum:'7f490205ddfcfd5a486dda6809de9a965a705f5113cb68ea0e4beefcdaf8dc09'});
+      if(target===9){
+        const agent_remote_events=await Bun.file(resolve('docs/contract/agent_remote_events.json')).json();
+        await publish({manifest:{...eight,version:9,tables:{...eight.tables,agent_remote_events}},
+          checksum:'3e9873ce354fb553d1c301665ec2d81e663a3fddb7ed1b9e2ef3022932b970b3'});
+      }
+    }
+    await checkExecution({sql,as:role=>ctx(role,target),actors,secrets,channel,other,field:'routine'});
   }
 
   // Two independent apps reuse the policy with different immutable payload schemas.

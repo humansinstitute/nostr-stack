@@ -982,7 +982,7 @@ test.skipIf(!!external)('Ambulando designation replaces agent grants and invalid
   const waiting=await request(app,'tables/agent_remote_events/query',{});
   expect(waiting.rows.find((row:any)=>row.id===approval)).toMatchObject({action:'approve',previous_id:second});
   // Same app, owner and signer in a second workspace. Bootstrap with
-  // a minimal read profile through 5, then install exact Sol releases 6–8.
+  // a minimal read profile through 5, then install exact Sol releases 6–9.
   const [other]=await sql`INSERT INTO flightdeck_pg_workspaces(tower_service_npub,workspace_service_npub,workspace_owner_npub,app_npub,name,created_by_actor_id)
     VALUES(${npub('tower')},${npub('other-service')},${npub('owner')},${npub(app)},'Second',${owner_id}) RETURNING id`;
   await sql`INSERT INTO flightdeck_pg_workspace_memberships(workspace_id,actor_id,role,created_by_actor_id) VALUES(${other.id},${owner_id},'member',${owner_id})`;
@@ -1020,22 +1020,25 @@ test.skipIf(!!external)('Ambulando designation replaces agent grants and invalid
   expect(await discover(digest(seven))).toEqual({channel_ids:[]});
   await expect(discover(digest(eight))).rejects.toThrow('unavailable');
   expect(executionSubject('ambulando',7,digest(seven),'routine_decisions')?.eligible({state:'paused'},'assign')).toBe(true);
-  await install(eight);
-  // Android review candidate only. A successful schema upgrade is independent of device authorization.
-  const candidate={...eight,version:9,tables:{...eight.tables,agent_remote_events:tables.agent_remote_events}};
-  expect(digest(candidate)).toBe('3e9873ce354fb553d1c301665ec2d81e663a3fddb7ed1b9e2ef3022932b970b3');
-  await install(candidate);
-  // Explicit release gate for the candidate. Run before accepting a production pin.
-  if(process.env.APP_DATA_REQUIRE_REMOTE_EXECUTION==='1'){
-    expect(await discover(digest(candidate))).toEqual({channel_ids:[]});
-    const direct=executionSubject('ambulando',candidate.version,digest(candidate),'routine_decisions');
+  const nine={...eight,version:9,tables:{...eight.tables,agent_remote_events:tables.agent_remote_events}};
+  // Sol agents-channel/release-9.json adds only agent_remote_events to storage 8.
+  expect(digest(nine)).toBe('3e9873ce354fb553d1c301665ec2d81e663a3fddb7ed1b9e2ef3022932b970b3');
+  expect(await call('manifest',{expected_manifest_version:7,manifest:nine},'PUT'))
+    .toMatchObject({status:409,code:'manifest_conflict'});
+  for(const [manifest,previous] of [[eight,seven],[nine,eight]]){
+    await install(manifest);
+    const checksum=digest(manifest);
+    expect(await discover(checksum)).toEqual({channel_ids:[]});
+    const direct=executionSubject('ambulando',manifest.version,checksum,'routine_decisions');
     expect(direct).toMatchObject({table:'routines',field:'routine_id',versionField:'version_id'});
     expect(direct?.eligible({state:'active'},'assign')).toBe(true);
     expect(direct?.eligible({state:'paused'},'assign')).toBe(true);
     expect(direct?.eligible({state:'archived'},'assign')).toBe(false);
+    for(const wrong of [digest(previous),'0'.repeat(64)]){
+      await expect(discover(wrong)).rejects.toThrow('unavailable');
+      expect(executionSubject('ambulando',manifest.version,wrong,'routine_decisions')).toBeUndefined();
+    }
   }
-  await expect(discover(digest(seven))).rejects.toThrow('unavailable');
-  expect(executionSubject('ambulando',candidate.version,digest(seven),'routine_decisions')).toBeUndefined();
   expect(await call('tables/agent_remote_events/query',{})).toMatchObject({status:200,rows:[]});
   expect(await call('tables/agent_remote_events/rows/'+randomUUID(),{client_mutation_id:randomUUID(),expected_row_version:'0',
     data:{agent_id:remote,owner_id,action:'claim',previous_id:approval,revision_no:2,reason:'',spec:null}})).toMatchObject({status:409,code:'stale_agent_event'});
