@@ -1,3 +1,4 @@
+import { agentTable, designation } from './agent-designation';
 import { executionSubject } from '../apps/execution-profiles';
 import { deviceAuthority, deviceProfile, permitted, type DeviceAuthority } from './device-authority';
 import { verifyCreatorBoundReferences } from './creator-bound-references';
@@ -257,9 +258,14 @@ function table(m:Manifest,name:string):Table {ident(name);if(!Object.hasOwn(m.ta
 /** Owners whose records `actorId` may reach under the table's declared authority. Never granted or edited here:
  * either a named legacy platform adapter, or live rows of an owner_only grants table in the same namespace
  * (the grantor is the row's creator, so delegates cannot re-delegate and revoked/tombstoned rows deny). */
-async function delegators(sql:Db,ctx:Context,t:Table,actorId:string,access:'read'|'write',owner?:string):Promise<string[]> {
+async function delegators(sql:Db,ctx:Context,m:Manifest,t:Table,actorId:string,access:'read'|'write',owner?:string):Promise<string[]> {
  if(owner!==undefined&&!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(owner)) return [];
  const p=t.policy;
+ if(agentTable(m,t)) {
+  if(access==='write' && t!==m.tables.agent_editions) return [];
+  const current=await designation(sql,ctx);
+  return current && (!owner || owner===current.owner) ? [current.owner] : [];
+ }
  if(p.delegation) {
   const rows=await sql.unsafe(`SELECT owner_actor_id::text AS owner FROM ${delegations[p.delegation]} WHERE workspace_id=$1 AND agent_actor_id=$2::uuid AND can_read AND ($3='read' OR can_write) AND revoked_at IS NULL${owner?' AND owner_actor_id=$4::uuid':''} ORDER BY 1 LIMIT 1001`,owner?[ctx.workspace,actorId,access,owner]:[ctx.workspace,actorId,access]);
   return rows.map(r=>r.owner);
@@ -274,7 +280,7 @@ async function rowAllowed(sql:Db,ctx:Context,w:any,actor:any,t:Table,m:Manifest,
  if(t.policy.mode==='owner_only') return row.created_by_actor_id===actor.id;
  if(t.policy.mode==='owner_or_grant') {
   const owner=row[t.policy.owner_column!];
-  return typeof owner==='string'&&(owner===actor.id||(await delegators(sql,ctx,t,actor.id,op==='read'?'read':'write',owner)).length>0);
+  return typeof owner==='string'&&(owner===actor.id||(await delegators(sql,ctx,m,t,actor.id,op==='read'?'read':'write',owner)).length>0);
  }
  const own=row.created_by_actor_id===actor.id;
  const verb=t.policy[op==='read'?'read':op==='insert'?'insert':`${op}_${own?'own':'any'}` as keyof Table['policy']];
@@ -561,7 +567,7 @@ async function visibility(sql:Db,ctx:Context,w:any,actor:any,t:Table,m:Manifest)
  if(ctx.device && t.policy.mode!=='container') return ()=>'false';
  if(t.policy.mode==='owner_only') return (ref,bind)=>`${ref('created_by_actor_id')}=${bind(actor.id)}::uuid`;
  if(t.policy.mode==='owner_or_grant') {
-  const owners=await delegators(sql,ctx,t,actor.id,'read');
+  const owners=await delegators(sql,ctx,m,t,actor.id,'read');
   if(owners.length>1000) fail('scope_query_limit',413);
   const allowed=[actor.id,...owners];
   return (ref,bind)=>`${ref(t.policy.owner_column!)}=ANY(${bind(allowed)}::uuid[])`;
@@ -596,7 +602,7 @@ export async function query(ctx:Context,name:string,input:any) {
   const indexes=[tie(t),...(t.policy.mode==='container'?[['container_id',...tie(t)]]:[]),...t.indexes.map(i=>[...i,...tie(t).filter(c=>!i.includes(c))])];
   const used=[...new Set([...where.map((f:any)=>f.column),column])];
   if(!indexes.some(i=>{const eq=equality.filter(c=>c!==column);return eq.every(c=>i.slice(0,eq.length).includes(c))&&i[eq.length]===column&&used.every(c=>[...eq,column].includes(c));})) fail('index_required');
-  const vis=await visibility(sql,ctx,w,actor,t,r.manifest),params:any[]=[];
+  const vis=await visibility(sql,ctx,w,actor,table(r.manifest,name),r.manifest),params:any[]=[];
   const bind=(v:any)=>{params.push(v);return '$'+params.length;};
   const clauses=[vis(ident,bind),`workspace_id=${bind(ctx.workspace)}::uuid`,'deleted_at IS NULL'];
   for(const f of where) {
@@ -633,6 +639,8 @@ export async function sync(ctx:Context,input:any) {
   const [clock]=await sql`SELECT position::text,epoch,access_revision::text,journal_floor::text FROM flightdeck_pg_record_clock WHERE workspace_id=${ctx.workspace}`;
   const k=clock??{position:'0',epoch:null,access_revision:'0',journal_floor:'0'};
   if(ctx.device) k.access_revision=digest([k.access_revision,[...ctx.device.grants].map(([id,set])=>[id,[...set]])]);
+  if(!ctx.device && Object.values(r.reader.tables).some(t=>agentTable(r.reader,t)))
+    k.access_revision=digest([k.access_revision,'agent-designation-v1',await designation(sql,ctx)]);
   const state=input.cursor?await cursor(sql,ctx,actor,input.cursor):{kind:'snapshot',position:k.position,epoch:k.epoch,access:k.access_revision,version:r.version,readerVersion:r.readerVersion,last_table:'',last_id:''};
   if(!['snapshot','delta'].includes(state.kind)) fail('cursor_kind_mismatch');
   if(state.epoch!==k.epoch||state.version!==r.version||(state.readerVersion??state.version)!==r.readerVersion||BigInt(state.position)<BigInt(k.journal_floor)) fail('reset_required',409);

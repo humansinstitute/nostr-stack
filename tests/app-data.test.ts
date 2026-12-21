@@ -886,4 +886,57 @@ describe('read-only capabilities status',()=>{
   expect((await request(label,'capabilities',undefined,'owner','GET')).ready).toBe(true);
  });
 });
+test.skipIf(!!external)('Ambulando designation replaces agent grants and invalidates sync independently of routines',async()=>{
+ const {enableInMemoryStorageForTest,resetInMemoryStorageForTest,writeAuthorizedStorageBytes}=await import('../src/services/storage');
+ const {createFlightDeckPgFile}=await import('../src/services/flightdeck-pg-api');
+ const app='routing', owner_id=actors.owner.id;
+ await sql`INSERT INTO workspace_apps(workspace_owner_npub,app_npub,app_name,created_by_npub) VALUES(${npub('owner')},${npub(app)},'ambulando',${npub('owner')})`;
+ const id={type:'text',max_len:128},ref={type:'uuid',immutable:true};
+ const personal=(write=true)=>({profile:'MR',columns:{id,owner_id:ref},indexes:[],policy:{mode:'owner_or_grant',owner_column:'owner_id',
+   grants:{table:'agent_grants',grantee_column:'grantee_id',read_column:'can_read',...(write?{write_column:'can_write'}:{})}}});
+ const tables={agent_grants:{profile:'MR',columns:{id,grantee_id:ref,can_read:{type:'bool'},can_write:{type:'bool'}},indexes:[],policy:{mode:'owner_only'}},
+   agent_editions:personal(),agent_machines:personal(false),agent_status:personal(false),routine_trigger_consents:personal()};
+ expect(await request(app,'registration',{})).toMatchObject({status:200});
+ expect(await request(app,'manifest',{expected_manifest_version:0,manifest:{version:1,app_slug:'ambulando',verbs:{},tables}},'owner','PUT')).toMatchObject({status:200});
+ expect(await request(app,'manifest/approve',{manifest_version:1})).toMatchObject({status:200});
+ const insert=(table:string,key:string,actor='agent',data:any={owner_id})=>request(app,`tables/${table}/rows/${key}`,{client_mutation_id:randomUUID(),expected_row_version:'0',data},actor);
+ const list=()=>request(app,'tables/agent_machines/query',{},'agent');
+ expect((await insert('agent_machines','mac','owner')).status).toBe(200);
+ expect((await insert('agent_editions','before')).status).toBe(404);
+ const chief_of_staff={kind:'assignment',schema_version:1,workspace_id:w.id,app_npub:npub(app)};
+ const [ch]=await sql`INSERT INTO flightdeck_pg_channels(workspace_id,scope_id,name,kind,created_by_actor_id,metadata)
+ VALUES(${w.id},${scope.id},'Assignment','channel',${owner_id},${sql.json({system_key:'ambulando.chief_of_staff',chief_of_staff})}) RETURNING *`;
+ const payload={schema:'ambulando.chief_of_staff.assignment',...chief_of_staff,workspace_owner_npub:npub('owner'),assignment_revision:2,
+   updated_by_actor_id:actors.agent.id,updated_by_npub:npub('agent'),assigned_actor_id:actors.agent.id,assigned_npub:npub('agent')};
+ const bytes=new TextEncoder().encode(JSON.stringify({envelope_version:1,encryption:{mode:'none'},payload}));
+ enableInMemoryStorageForTest();
+ try {
+  const [obj]=await sql`INSERT INTO v4_storage_objects(owner_npub,created_by_npub,content_type,storage_path,completed_at,size_bytes,sha256_hex)
+    VALUES(${npub('owner')},${npub('owner')},'application/vnd.ambulando.chief-of-staff-assignment+json',${randomUUID()},now(),${bytes.length},${createHash('sha256').update(bytes).digest('hex')}) RETURNING *`;
+  await writeAuthorizedStorageBytes(obj as any,bytes);
+  const file=await createFlightDeckPgFile({workspaceId:w.id,channel:ch as any,actorId:actors.agent.id,storageObjectId:obj.id,metadata:{chief_of_staff}},sql);
+  expect((await list()).rows).toEqual([]);
+  const grantManager=()=>sql`INSERT INTO flightdeck_pg_permission_grants(workspace_id,principal_type,principal_actor_id,resource_type,permission,created_by_actor_id)
+    VALUES(${w.id},'actor',${actors.agent.id},'workspace','workspace.manage',${owner_id}) RETURNING id`;
+  const [manager]=await grantManager();
+  expect(await list()).toMatchObject({status:200,rows:[{id:'mac'}]});
+  expect((await insert('agent_editions','draft')).status).toBe(200);
+  expect((await insert('agent_machines','other')).status).toBe(404);
+  expect((await insert('routine_trigger_consents','no')).status).toBe(404);
+  expect((await insert('agent_grants','legacy','owner',{grantee_id:actors.agent.id,can_read:true,can_write:true})).status).toBe(200);
+  expect((await insert('routine_trigger_consents','yes')).status).toBe(200);
+  const sync=await request(app,'sync',{},'agent');
+  expect(sync.cursor).toBeTruthy();
+  await sql`DELETE FROM flightdeck_pg_permission_grants WHERE id=${manager.id}`;
+  expect((await list()).rows).toEqual([]);
+  await grantManager();
+  expect((await insert('agent_editions','wrong-owner','agent',{owner_id:actors.member.id})).status).toBe(404);
+  const restored=await request(app,'sync',{},'agent');
+  await sql`UPDATE flightdeck_pg_files SET archived_at=now() WHERE id=${file.id}`;
+  expect(await request(app,'sync',{cursor:restored.cursor},'agent')).toMatchObject({reset_required:true,rows:[]});
+  expect(await request(app,'sync',{cursor:sync.cursor},'agent')).toMatchObject({reset_required:true,rows:[]});
+  expect((await list()).rows).toEqual([]);
+  expect((await insert('agent_editions','stale')).status).toBe(404);
+ } finally {resetInMemoryStorageForTest();}
+});
 });

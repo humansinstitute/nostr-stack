@@ -5103,6 +5103,8 @@ export async function createFlightDeckPgFile(
   },
   sql: DbClient = getDb(),
 ): Promise<FlightDeckPgFileRow> {
+  // Coordinate File changes with App Data designation checks. Writers may overlap.
+  await sql`SELECT pg_advisory_xact_lock_shared(hashtextextended(${input.workspaceId}::uuid::text, 7047))`;
   const [file] = await sql<FlightDeckPgFileRow[]>`
     INSERT INTO flightdeck_pg_files (
       id,
@@ -5195,6 +5197,8 @@ export async function replaceFlightDeckPgFileContent(
   },
   sql: DbClient = getDb(),
 ): Promise<ReplaceFlightDeckPgFileContentResult> {
+  // Coordinate File changes with App Data designation checks. Writers may overlap.
+  await sql`SELECT pg_advisory_xact_lock_shared(hashtextextended(${input.workspaceId}::uuid::text, 7047))`;
   const [lockedFile] = await sql<FlightDeckPgFileRow[]>`
     SELECT *
     FROM flightdeck_pg_files
@@ -5268,6 +5272,8 @@ export async function deleteFlightDeckPgFile(
   input: { workspaceId: string; fileId: string; actorId: string; rowVersion?: number | null },
   sql: DbClient = getDb(),
 ): Promise<DeleteFlightDeckPgFileResult> {
+  // Coordinate File changes with App Data designation checks. Writers may overlap.
+  await sql`SELECT pg_advisory_xact_lock_shared(hashtextextended(${input.workspaceId}::uuid::text, 7047))`;
   const [lockedFile] = await sql<FlightDeckPgFileRow[]>`
     SELECT *
     FROM flightdeck_pg_files
@@ -5348,6 +5354,8 @@ export async function updateFlightDeckPgFile(
   },
   sql: DbClient = getDb(),
 ): Promise<FlightDeckPgFileRow | null> {
+  // Coordinate File changes with App Data designation checks. Writers may overlap.
+  await sql`SELECT pg_advisory_xact_lock_shared(hashtextextended(${input.workspaceId}::uuid::text, 7047))`;
   const [file] = await sql<FlightDeckPgFileRow[]>`
     UPDATE flightdeck_pg_files
     SET
