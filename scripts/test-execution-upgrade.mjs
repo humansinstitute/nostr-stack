@@ -2,7 +2,7 @@
 // Proves the App Data installer upgrades an existing database in place:
 // installs the schema of <base-ref> (for example the deployed commit) on a
 // disposable cluster, seeds every execution table (events, admissions,
-// results, deliveries, step attempts and data when present, live and revoked devices, changes, nonces), then runs
+// results, deliveries, live and revoked devices, changes, nonces), then runs
 // this checkout's installer three times. After each run every existing row of
 // every nstack_app table is unchanged, and the nstack_app catalog is stable and
 // equal to a fresh install of this checkout (also run three times).
@@ -140,18 +140,6 @@ async function seed(sql) {
     trigger_key,kind,source_id,actor_id,inputs) VALUES(${workspace},${app},${channel},${subject},${id()},${id()},'schedule:daily','schedule',
     ${id()},${manager},${sql.json({ at: '2026-12-20T00:00:00Z' })}) RETURNING occurrence_id::text`;
   const [claim] = await event('claim', { previous: assign.id, occurrence: admission.occurrence_id });
-  if ((await columns(sql)).execution_step_attempts) {
-    const [attempt] = await sql`INSERT INTO nstack_app.execution_step_attempts
-      (workspace_id,app_npub,channel_id,subject_id,occurrence_id,step_key,attempt_no,start_event_id,
-       executor_id,agent_actor_id,agent_npub,state,closed_at)
-      VALUES (${workspace},${app},${channel},${subject},${admission.occurrence_id},'draft',1,${claim.id},
-        ${live},${manager},${app},'succeeded',now()) RETURNING attempt_id`;
-    await sql`INSERT INTO nstack_app.execution_step_data
-      (workspace_id,app_npub,channel_id,subject_id,occurrence_id,step_key,attempt_id,attempt_no,revision,
-       writer_actor_id,writer_npub,data,data_sha256,size_bytes)
-      VALUES (${workspace},${app},${channel},${subject},${admission.occurrence_id},'draft',${attempt.attempt_id},1,1,
-        ${manager},${app},'{}',encode(sha256('{}'::bytea),'hex'),2)`;
-  }
   const [complete] = await event('complete', { previous: claim.id, occurrence: admission.occurrence_id });
   await sql`INSERT INTO nstack_app.execution_results VALUES(${complete.id},${sql.json({ status: 'ok', text: 'done' })})`;
   await sql`INSERT INTO nstack_app.execution_deliveries(occurrence_id,message_id) VALUES(${admission.occurrence_id},${id()})`;

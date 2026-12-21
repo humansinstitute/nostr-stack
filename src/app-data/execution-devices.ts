@@ -9,7 +9,6 @@ import { fields, fail, digest } from './manifest';
 import { lockAppContext, permission, transaction, query, read, sync, type Context } from './service';
 import { authenticate, execution } from './execution';
 import { executionAdmission } from './execution-admission';
-import { executionStepData } from './execution-step-data';
 import { executionStorage } from './execution-storage';
 import { deny, deviceProfile, permitted, uuid } from './device-authority';
 import { resolveFlightDeckPgDoc, resolveFlightDeckPgFile, serializeFlightDeckPgFile, serializeFlightDeckPgDoc } from '../services/flightdeck-pg-api';
@@ -200,7 +199,6 @@ export async function deviceRequest(workspace:string,app:string,request:DeviceRe
     case 'sync': return sync(ctx,body);
     case 'execution': return execution(ctx,body as any);
     case 'execution/admission': return executionAdmission(ctx,body as any);
-    case 'execution/step-data': return executionStepData(ctx,body as any);
     case 'execution/storage': return executionStorage(ctx,body as any);
   }
   const match=/^tables\/([a-z][a-z0-9_]*)\/(query|rows\/([a-f0-9-]{36}))$/.exec(path);
