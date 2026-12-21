@@ -296,6 +296,11 @@ export async function transition(sql:Db,ctx:Context,w:any,actor:any,body:Executi
     const [event] = await sql`SELECT id,recorded_at,expires_at FROM ${append}(
       ${ctx.workspace},${ctx.app},${channel},${actor.id},${sql.json(d)},${verified?.id??null},${verified?.created_at??null})`;
     if(!event?.id) return stale();
+    if(d.action==='complete') {
+      await sql`UPDATE nstack_app.execution_step_attempts SET state='failed',closed_at=clock_timestamp()
+        WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND channel_id=${channel}
+          AND subject_id=${d.subject_id} AND occurrence_id=${d.occurrence_id} AND state='active'`;
+    }
     if(body.result && d.action==='complete') {
       await sql`INSERT INTO nstack_app.execution_results(event_id,result)
         VALUES (${event.id},${sql.json(body.result as any)})`;

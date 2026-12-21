@@ -80,14 +80,14 @@ function stepGraphInfo(payload: any, stepKey: string): { configuredAgent: string
     if (step && typeof step.step_key === 'string') byKey.set(step.step_key, step);
   }
   const target = byKey.get(stepKey);
-  if (!target || typeof target.config_json !== 'string') return null;
+  if (!target || target.kind !== 'agent' || typeof target.config_json !== 'string') return null;
   let config: any;
   try {
     config = JSON.parse(target.config_json);
   } catch {
     return null;
   }
-  if (!config || typeof config !== 'object' || typeof config.agent !== 'string' || !NPUB_RE.test(config.agent)) {
+  if (!config || typeof config !== 'object' || config.provider === 'apple_on_device' || typeof config.agent !== 'string' || !NPUB_RE.test(config.agent)) {
     return null;
   }
   const ancestors = new Set<string>();
@@ -127,8 +127,9 @@ async function occurrenceState(sql: Db, ctx: Context, d: Scope) {
   return { admission, claim, start, completion };
 }
 
-async function activeClaimed(sql: Db, ctx: Context, w: any, d: Scope) {
-  const state = await occurrenceState(sql, ctx, d);
+async function activeClaimed(sql: Db, ctx: Context, w: any, d: Scope,
+  knownState?: Awaited<ReturnType<typeof occurrenceState>>) {
+  const state = knownState ?? await occurrenceState(sql, ctx, d);
   if (!state.claim || !state.start) return conflict('occurrence_not_claimed');
   if (state.completion) return conflict('occurrence_completed');
   const [head] = await sql`SELECT id, intent FROM nstack_app.execution_events
@@ -141,7 +142,7 @@ async function activeClaimed(sql: Db, ctx: Context, w: any, d: Scope) {
       AND NOT EXISTS (SELECT FROM nstack_app.execution_events WHERE action='revoke' AND binding_id=${head.intent.binding_id})`;
   const binding = legacy ?? await workspaceBinding(sql, ctx, w, head.intent.binding_id, d.channel_id);
   if (!binding || !supportsAdmission(binding.intent.device_suite)) return deny();
-  const payload = await checkDecision(sql, ctx, w, head.intent, 'claim');
+  const payload = await checkDecision(sql, ctx, w, head.intent, 'complete');
   if (head.intent.decision_id !== state.admission.decision_id ||
       head.intent.version_id !== state.admission.version_id ||
       state.claim.intent.decision_id !== state.admission.decision_id ||
@@ -236,20 +237,23 @@ export async function executionStepData(ctx: Context, d: ExecutionStepDataReques
       }
       const [agent] = await sql`SELECT a.id, a.npub FROM flightdeck_pg_actors a
         JOIN flightdeck_pg_workspace_memberships m ON m.actor_id=a.id
-        WHERE m.workspace_id=${ctx.workspace} AND a.npub=${d.agent_npub}`;
+        WHERE m.workspace_id=${ctx.workspace} AND a.kind='agent' AND a.npub=${d.agent_npub}`;
       if (!agent || !await permission(sql, { ...ctx, device: undefined, actor: agent.npub }, w, 'channel.read', d.channel_id)) {
         return deny();
       }
       await sql`SELECT pg_advisory_xact_lock(hashtextextended('nstack.step_data:'||${d.occurrence_id}||':'||${d.step_key},0))`;
       await sql`UPDATE nstack_app.execution_step_attempts
         SET state='superseded', closed_at=clock_timestamp()
-        WHERE occurrence_id=${d.occurrence_id} AND step_key=${d.step_key} AND state='active'`;
+        WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND channel_id=${d.channel_id}
+          AND subject_id=${d.subject_id} AND occurrence_id=${d.occurrence_id} AND step_key=${d.step_key} AND state='active'`;
       const [prevAttempt] = await sql`SELECT COALESCE(MAX(attempt_no),0)::int AS max_no
         FROM nstack_app.execution_step_attempts
-        WHERE occurrence_id=${d.occurrence_id} AND step_key=${d.step_key}`;
+        WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND channel_id=${d.channel_id}
+          AND subject_id=${d.subject_id} AND occurrence_id=${d.occurrence_id} AND step_key=${d.step_key}`;
       const [prevRev] = await sql`SELECT COALESCE(MAX(revision),0)::int AS max_rev
         FROM nstack_app.execution_step_data
-        WHERE occurrence_id=${d.occurrence_id} AND step_key=${d.step_key}`;
+        WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND channel_id=${d.channel_id}
+          AND subject_id=${d.subject_id} AND occurrence_id=${d.occurrence_id} AND step_key=${d.step_key}`;
       const attemptNo = Number(prevAttempt.max_no) + 1;
       const [inserted] = await sql`INSERT INTO nstack_app.execution_step_attempts
         (workspace_id, app_npub, channel_id, subject_id, occurrence_id, step_key, attempt_no,
@@ -286,7 +290,7 @@ export async function executionStepData(ctx: Context, d: ExecutionStepDataReques
     }
 
     if (d.action === 'write') {
-      if (ctx.device && !await permission(sql, ctx, w, 'channel.write', d.channel_id)) return deny();
+      if (!await permission(sql, ctx, w, 'channel.write', d.channel_id)) return deny();
       const claimed = await activeClaimed(sql, ctx, w, d);
       await sql`SELECT pg_advisory_xact_lock(hashtextextended('nstack.step_data:'||${d.occurrence_id}||':'||${d.step_key},0))`;
       const [attempt] = await sql`SELECT * FROM nstack_app.execution_step_attempts
@@ -300,7 +304,8 @@ export async function executionStepData(ctx: Context, d: ExecutionStepDataReques
       if (attempt.state !== 'active') return conflict('step_data_conflict', { attempt_state: attempt.state });
       const [revRow] = await sql`SELECT COALESCE(MAX(revision),0)::int AS current_revision
         FROM nstack_app.execution_step_data
-        WHERE occurrence_id=${d.occurrence_id} AND step_key=${d.step_key}`;
+        WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND channel_id=${d.channel_id}
+          AND subject_id=${d.subject_id} AND occurrence_id=${d.occurrence_id} AND step_key=${d.step_key}`;
       const currentRevision = Number(revRow.current_revision);
       if (currentRevision !== d.expected_revision) {
         return conflict('step_data_conflict', { current_revision: currentRevision });
@@ -329,7 +334,7 @@ export async function executionStepData(ctx: Context, d: ExecutionStepDataReques
 
     // Read / List access enforcement
     const state = await occurrenceState(sql, ctx, d);
-    const isClaimedExecutor = Boolean(state.claim && actor.id === state.claim.actor_id);
+    const isClaimedExecutor = actor.kind !== 'agent' && actor.id === state.claim?.actor_id;
     const isHuman = actor.kind === 'human';
     let allowedStepKeys: Set<string> | null = null;
 
@@ -339,18 +344,21 @@ export async function executionStepData(ctx: Context, d: ExecutionStepDataReques
           AND channel_id=${d.channel_id} AND subject_id=${d.subject_id}
           AND occurrence_id=${d.occurrence_id}`;
       if (!attempt) return deny();
-      if (actor.id !== attempt.agent_actor_id && !isClaimedExecutor) return deny();
+      if (!isHuman && actor.id !== attempt.agent_actor_id && !isClaimedExecutor) return deny();
+      await activeClaimed(sql, ctx, w, d, state);
       if (attempt.state !== 'active') return conflict('step_data_conflict', { attempt_state: attempt.state });
       allowedStepKeys = new Set<string>([attempt.step_key as string, ...(Array.isArray(attempt.upstream_steps) ? attempt.upstream_steps : [])]);
-    } else if (!isHuman && !isClaimedExecutor && !state.completion) {
-      // In-progress occurrences require active-attempt binding for non-human, non-executor actors.
-      return deny();
+    } else if (!isHuman && !state.completion) {
+      // A legacy agent identity can also be the claimant. Keep it attempt-scoped.
+      if (!isClaimedExecutor) return deny();
+      await activeClaimed(sql, ctx, w, d, state);
     }
 
     if (d.action === 'read') {
       if (allowedStepKeys && !allowedStepKeys.has(d.step_key)) return deny();
       const attemptRows = await sql`SELECT * FROM nstack_app.execution_step_attempts
-        WHERE occurrence_id=${d.occurrence_id} AND step_key=${d.step_key}
+        WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND channel_id=${d.channel_id}
+          AND subject_id=${d.subject_id} AND occurrence_id=${d.occurrence_id} AND step_key=${d.step_key}
         ORDER BY attempt_no ASC`;
       const [latest] = await sql`SELECT d.*, a.state AS attempt_state
         FROM nstack_app.execution_step_data d
@@ -369,6 +377,7 @@ export async function executionStepData(ctx: Context, d: ExecutionStepDataReques
             attempt_state: latest.attempt_state as string,
             writer_npub: latest.writer_npub as string,
             data: latest.data,
+            data_canonical: nativeCanonicalJson(latest.data),
             data_sha256: latest.data_sha256 as string,
             size_bytes: Number(latest.size_bytes),
             recorded_at: new Date(latest.recorded_at).toISOString(),
@@ -384,6 +393,7 @@ export async function executionStepData(ctx: Context, d: ExecutionStepDataReques
             attempt_state: latestAttempt ? (latestAttempt.state as string) : null,
             writer_npub: null,
             data: null,
+            data_canonical: null,
             data_sha256: null,
             size_bytes: 0,
             recorded_at: null,
@@ -421,7 +431,8 @@ export async function executionStepData(ctx: Context, d: ExecutionStepDataReques
       WHERE d.occurrence_id=${d.occurrence_id}
       ORDER BY d.step_key ASC, d.revision DESC`;
     const attemptRows = await sql`SELECT * FROM nstack_app.execution_step_attempts
-      WHERE occurrence_id=${d.occurrence_id}
+      WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND channel_id=${d.channel_id}
+          AND subject_id=${d.subject_id} AND occurrence_id=${d.occurrence_id}
       ORDER BY step_key ASC, attempt_no ASC`;
     const steps = latestRows
       .filter(r => !allowedStepKeys || allowedStepKeys.has(r.step_key as string))

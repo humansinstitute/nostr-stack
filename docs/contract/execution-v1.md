@@ -675,30 +675,36 @@ version change (compatible with Ambulando storage 6 and 7):
 POST to `/api/v5/workspaces/{workspaceId}/apps/{appNpub}/execution/step-data`
 with NIP-98 auth, or send `path: "execution/step-data"` inside the signed
 `execution/device` envelope. All actions require an enabled app, active
-manifest and `channel.read`; executor attempt management also requires
+manifest and `channel.read`; open, close and write also require
 `channel.write`.
 
 - `open_attempt` (claimed active executor only): `{action,channel_id,subject_id,occurrence_id,step_key,agent_npub,upstream_steps,repair_only?}`.
   Verifies the occurrence is claimed and uncompleted, the assignment/decision
   and admission remain current, `step_key` exists in the immutable edition with
-  matching configured `agent`, every entry in `upstream_steps` is a transitive
+  kind `agent`, a provider other than `apple_on_device`, a matching configured `agent`, every entry in `upstream_steps` is a transitive
   dependency of `step_key`, and `agent_npub` is a current workspace member with
   `channel.read`. Supersedes any prior active attempt for that step and opens
   the next `attempt_no`.
 - `close_attempt` (claimed active executor only): `{action,channel_id,subject_id,occurrence_id,step_key,attempt_id,state}`
   (`succeeded` or `failed`). Fences the attempt against further writes while
-  preserving all saved data revisions.
+  preserving all saved data revisions. Completion atomically marks any remaining
+  active attempts failed. Pausing or archiving permits already claimed work to
+  finish. Cancellation invalidates attempt access.
 - `write` (bound active attempt agent or claimed active executor): `{action,channel_id,subject_id,occurrence_id,step_key,attempt_id,expected_revision,data}`.
   Requires `attempt.state === 'active'`, an uncompleted claimed occurrence, and
   exact optimistic concurrency (`expected_revision === current_revision`, else
   `409 step_data_conflict` with `current_revision`).
 - `read`: `{action,channel_id,subject_id,occurrence_id,step_key,attempt_id?,include_history?}`.
-  When `attempt_id` is supplied (or when a non-human, non-executor caller reads
-  an uncompleted occurrence), the server requires an active `attempt_id` bound
-  to that caller and restricts reads to `attempt.step_key` and
-  `attempt.upstream_steps`. Humans with `channel.read`, the claimed executor,
-  and channel readers on completed occurrences may read any step (live or
-  historical, succeeded or failed).
+  A supplied attempt must be active on a live claim. The bound agent, humans
+  and the claimed device can inspect that step and its upstream steps only.
+  During a run, agents must supply an attempt even when also legacy claimants.
+  Without an attempt, humans and the live claimed executor (excluding agents)
+  can inspect the run. After completion, channel readers can inspect all steps
+  without an attempt. These rules also apply to `list`.
+
+  A single read returns `data_canonical` alongside `data` for the latest revision.
+  Hash the decoded string's UTF-8 bytes directly to verify `data_sha256`.
+  When `found` is false the field is null. List and history entries are unchanged.
 - `list`: `{action,channel_id,subject_id,occurrence_id,attempt_id?,include_data?}`.
   Returns the latest revision of every authorized step plus attempt history.
 

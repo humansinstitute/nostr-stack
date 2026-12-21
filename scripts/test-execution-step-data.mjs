@@ -331,6 +331,14 @@ try {
     episode_count: 2,
     notes: 'x'.repeat(90_000), // > 64 KiB!
   };
+  await req(agent1, 'POST', 'execution/step-data', {
+    action: 'write', channel_id: channelId, subject_id: routineId, occurrence_id: occ1,
+    step_key: 'extract_ideas', attempt_id: att1.attempt_id, expected_revision: 0, data: largePayload,
+  }, 404);
+  for (const a of [agent1, agent2]) {
+    await sql`INSERT INTO flightdeck_pg_permission_grants(workspace_id, principal_type, principal_actor_id, resource_type, resource_channel_id, permission, created_by_actor_id)
+      VALUES (${workspace}, 'actor', ${a.id}, 'channel', ${channelId}, 'channel.write', ${owner.id})`;
+  }
   const w1 = await req(agent1, 'POST', 'execution/step-data', {
     action: 'write', channel_id: channelId, subject_id: routineId, occurrence_id: occ1,
     step_key: 'extract_ideas', attempt_id: att1.attempt_id, expected_revision: 0, data: largePayload,
@@ -376,7 +384,7 @@ try {
   assert.equal(att2.current_revision, 1);
   assert.equal(att2.repair_only, true);
 
-  const repairedPayload = { ...largePayload, confidence: 85 };
+  const repairedPayload = { ...largePayload, confidence: 85.1, small: 1e-7, score: 0.3 };
   const w2 = await req(agent1, 'POST', 'execution/step-data', {
     action: 'write', channel_id: channelId, subject_id: routineId, occurrence_id: occ1,
     step_key: 'extract_ideas', attempt_id: att2.attempt_id, expected_revision: 1, data: repairedPayload,
@@ -413,7 +421,16 @@ try {
   });
   assert.equal(upstreamRead.found, true);
   assert.equal(upstreamRead.revision, 2);
-  assert.equal(upstreamRead.data.confidence, 85);
+  assert.equal(upstreamRead.data.confidence, 85.1);
+  assert.equal(upstreamRead.data_canonical, nativeCanonicalJson(repairedPayload));
+  assert.equal(createHash('sha256').update(upstreamRead.data_canonical).digest('hex'), upstreamRead.data_sha256);
+  const scoped = { action: 'list', channel_id: channelId, subject_id: routineId, occurrence_id: occ1,
+    attempt_id: rankAtt.attempt_id, include_data: true };
+  for (const caller of [agent2, owner]) {
+    const view = await req(caller, 'POST', 'execution/step-data', scoped);
+    assert.deepEqual(view.steps.map(r => r.step_key), ['extract_ideas']);
+    assert.deepEqual(view.attempts.map(r => r.step_key).sort(), ['extract_ideas','extract_ideas','rank_ideas']);
+  }
   assert.equal(upstreamRead.data_sha256, digest(repairedPayload));
 
   // Agent 2 CANNOT read non-upstream side_branch (with or without attempt_id while running!)
@@ -491,19 +508,25 @@ try {
     content: digest(['nstack.execution.v1', towerSvc.npub, workspace, appNpub, device.npub, claimIntent2]),
   }, device.sk);
   const claimRes2 = await deviceReq('execution', { intent: claimIntent2, proof: claimProof2 });
+  async function changeRoutineState(state, expected_row_version) {
+    const result = await req(owner, 'POST', 'batch', {
+      client_mutation_id: id(), ops: [{ kind: 'update', table: 'routines', key: routineId,
+        expected_row_version, data: { state } }],
+    }, 200, { 'x-nstack-app-data-manifest-version': '6' });
+    assert.equal(result.results[0].row.state, state);
+  }
+  await changeRoutineState('paused', '1');
   const failAtt = await deviceReq('execution/step-data', {
     action: 'open_attempt', channel_id: channelId, subject_id: routineId, occurrence_id: occ2,
     step_key: 'extract_ideas', agent_npub: agent1.npub, upstream_steps: [],
   });
+  await changeRoutineState('archived', '2');
   await req(agent1, 'POST', 'execution/step-data', {
     action: 'write', channel_id: channelId, subject_id: routineId, occurrence_id: occ2,
     step_key: 'extract_ideas', attempt_id: failAtt.attempt_id, expected_revision: 0,
     data: { ideas: ['Partial'], confidence: 999 },
   });
-  await deviceReq('execution/step-data', {
-    action: 'close_attempt', channel_id: channelId, subject_id: routineId, occurrence_id: occ2,
-    step_key: 'extract_ideas', attempt_id: failAtt.attempt_id, state: 'failed',
-  });
+  // Simulate an executor that missed close_attempt.
   const failSummary = { state: 'failed', error: 'Validation failed', failed_step: 'extract_ideas', outputs: {}, steps: { extract_ideas: { state: 'failed', error_code: 'validation_failed' } } };
   const failCompleteIntent = { action: 'complete', ...pins, occurrence_id: occ2, previous_id: claimRes2.id, result_sha256: digest(failSummary) };
   const failCompleteProof = finalizeEvent({
@@ -518,6 +541,9 @@ try {
   assert.equal(preservedFail.attempt_state, 'failed');
   assert.equal(preservedFail.data.confidence, 999);
 
+  await req(agent1, 'POST', 'execution/step-data', {
+    ...scoped, occurrence_id: occ2, attempt_id: failAtt.attempt_id,
+  }, 409);
   await closeAppData();
   await sql.end();
   console.log('execution/step-data E2E passed: >64KiB durable data, active-attempt binding, revision CAS, upstream boundary, failed-attempt preservation, and post-completion readback verified.');
