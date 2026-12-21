@@ -58,14 +58,41 @@ below still apply to other families and to pins backed by a stored decision.
    pending admissions. Do not create grant or decision rows. Keep all pins
    unchanged for claim, renewal and completion.
 3. Only an active Routine can admit, claim or renew work. A paused Routine may
-   retain its assignment. Resume only on explicit request. Cancel the head
-   when retiring an assignment. Delete by archiving the Routine and cancelling
-   the head. The v6 manifest does not grant row deletion. A still-valid lease
-   can record completion after pause or archive until cancellation. Set state
+   retain its assignment. Resume only on explicit request. Set state
    explicitly to paused when creating a dormant schedule because v6 defaults
    to active. A replacement requires a new assignment ID
    and the current predecessor. Existing pending editions can be explicitly
    assigned without rewriting them.
+
+**Delete Routine** uses one App Data batch update in storage 6 and 7.
+The confirmed parent supplies the key and decimal row version. The caller
+needs `ambulando.routine_write` in its channel. Neither manifest grants
+physical row deletion.
+
+```json
+{
+  "client_mutation_id": "<fresh UUID>",
+  "ops": [{
+    "table": "routines",
+    "key": "<routine UUID>",
+    "kind": "update",
+    "expected_row_version": "8",
+    "data": { "state": "archived" }
+  }]
+}
+```
+
+Refresh and confirm again on conflict. Treat archived parents as deleted
+in lists, editors, schedules and launch selectors. Keep immutable editions,
+run history and chat. A pending admission may still be visible, but the
+server denies new admissions and claims, including previously queued work.
+A bound run that already claimed may still complete. Do not automatically
+cancel the assignment on deletion. Cancellation invalidates completion,
+and the latest head alone cannot prove that all concurrent starts finished.
+Explicit assignment retirement remains a separate management operation.
+The manifest allows an authorized transition from archived to paused with
+the current version. Never automatically restore an archived row when
+rebasing a draft. Discard unpublished local drafts locally.
 
 Ambulando storage 7 (`2ab2003e…a163f9`, Agents remote configuration) is
 additive over exactly storage 6 and keeps these Routine tables unchanged. Both

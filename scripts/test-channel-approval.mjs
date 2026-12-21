@@ -700,10 +700,22 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
     await post('reader',signed('reader',{...resumed,action:'claim',start_mode:'bound-v1',previous_id:restored.id,
       occurrence_id:beforeCancel.intent.occurrence_id},device),404);
     const waiting=await claim(resumed,restored.id);
-    await state('archived',8);
-    await post('reader',tick(edit),404);
-    await post('reader',waiting,404);
-    await post('owner',{intent:{...routine,action:'cancel',previous_id:restored.id}});
+    const activeRun=await claim(resumed,restored.id);
+    const startEvent=await post('reader',activeRun);
+    const archive=version=>({client_mutation_id:id(),ops:[{table:'routines',key:subject_id,
+      kind:'update',expected_row_version:version,data:{state:'archived'}}]});
+    await assert.rejects(service.batch(as('approver'),archive('8')),/unavailable/);
+    assert.equal((await service.batch(as('writer'),archive('7'))).conflict,true);
+    const deletion=archive('8');
+    assert.equal((await service.batch(as('writer'),deletion)).results[0].row.state,'archived');
+    assert.equal((await service.batch(as('writer'),deletion)).replayed,true);
+    assert.equal((await state('paused',8)).conflict,true);
+    assert.equal((await service.read(as('reader'),'routines',subject_id)).row.state,'archived');
+    await post('reader',tick(resumed),404);
+    await post('reader',signed('reader',{...waiting.intent,previous_id:startEvent.id},device),404);
+    const lastRun=await post('reader',{...signed('reader',{...resumed,action:'complete',
+      occurrence_id:activeRun.intent.occurrence_id,previous_id:startEvent.id,result_sha256:digest(result)},device),result});
+    await post('owner',{intent:{...routine,action:'cancel',previous_id:lastRun.id}});
     await post('reader',tick(edit),404);
     assert.deepEqual((await post('reader',{channel_id,action:'history'})).items.find(x=>x.completion===done.id).result,result);
     const move={client_mutation_id:id(),ops:[{table:'routines',key:subject_id,kind:'update',
