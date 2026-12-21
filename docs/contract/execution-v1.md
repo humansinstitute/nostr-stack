@@ -648,3 +648,57 @@ retain the migrated constraints, receipts and columns. Disable postback clients.
 Never restore the old membership-only constraints over service messages or
 activate an intermediate build that creates guest memberships. Coordinate
 any database restoration with the operator to preserve subsequent writes.
+
+## Occurrence-scoped step data (`execution/step-data`)
+
+Multi-step execution runs (such as research/extract -> rank/draft pipelines or
+finance extract -> validate -> export workflows) need durable structured data
+per occurrence and step, independent of the 64 KiB signed inline completion
+summary (`execution_results`). Agents or step workers also need server-enforced
+active-attempt write binding and upstream-only read boundaries without holding
+executor or installation keys.
+
+The App Data installer adds two tables in `execution.sql` with no manifest
+version change (compatible with Ambulando storage 6 and 7):
+
+- `nstack_app.execution_step_attempts`: tracks each `(occurrence_id, step_key, attempt_no)`
+  opened by the claimed executor, bound to a single workspace member `agent_actor_id`
+  (`agent_npub`) and explicit `upstream_steps`, with `state` in
+  `active | succeeded | failed | superseded` and optional `repair_only`. At most
+  one attempt per `(occurrence_id, step_key)` may be `active`.
+- `nstack_app.execution_step_data`: append-only revisions per
+  `(occurrence_id, step_key, revision)` storing canonical JSON up to **512 KiB**
+  (524,288 UTF-8 bytes, max depth 32, finite numbers and safe integers only)
+  plus `data_sha256` and `size_bytes`. Revisions survive completion, failure,
+  re-attempts and summary trimming.
+
+POST to `/api/v5/workspaces/{workspaceId}/apps/{appNpub}/execution/step-data`
+with NIP-98 auth, or send `path: "execution/step-data"` inside the signed
+`execution/device` envelope. All actions require an enabled app, active
+manifest and `channel.read`; executor attempt management also requires
+`channel.write`.
+
+- `open_attempt` (claimed active executor only): `{action,channel_id,subject_id,occurrence_id,step_key,agent_npub,upstream_steps,repair_only?}`.
+  Verifies the occurrence is claimed and uncompleted, the assignment/decision
+  and admission remain current, `step_key` exists in the immutable edition with
+  matching configured `agent`, every entry in `upstream_steps` is a transitive
+  dependency of `step_key`, and `agent_npub` is a current workspace member with
+  `channel.read`. Supersedes any prior active attempt for that step and opens
+  the next `attempt_no`.
+- `close_attempt` (claimed active executor only): `{action,channel_id,subject_id,occurrence_id,step_key,attempt_id,state}`
+  (`succeeded` or `failed`). Fences the attempt against further writes while
+  preserving all saved data revisions.
+- `write` (bound active attempt agent or claimed active executor): `{action,channel_id,subject_id,occurrence_id,step_key,attempt_id,expected_revision,data}`.
+  Requires `attempt.state === 'active'`, an uncompleted claimed occurrence, and
+  exact optimistic concurrency (`expected_revision === current_revision`, else
+  `409 step_data_conflict` with `current_revision`).
+- `read`: `{action,channel_id,subject_id,occurrence_id,step_key,attempt_id?,include_history?}`.
+  When `attempt_id` is supplied (or when a non-human, non-executor caller reads
+  an uncompleted occurrence), the server requires an active `attempt_id` bound
+  to that caller and restricts reads to `attempt.step_key` and
+  `attempt.upstream_steps`. Humans with `channel.read`, the claimed executor,
+  and channel readers on completed occurrences may read any step (live or
+  historical, succeeded or failed).
+- `list`: `{action,channel_id,subject_id,occurrence_id,attempt_id?,include_data?}`.
+  Returns the latest revision of every authorized step plus attempt history.
+

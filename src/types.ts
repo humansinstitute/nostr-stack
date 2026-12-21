@@ -4191,6 +4191,7 @@ export type { DeviceManagement, DeviceRequest, ExecutionDevice, DeviceResponse }
 export type { ExecutionDeviceSuite, ExecutionIntent, ExecutionRequest, ExecutionProof, P256Proof } from './app-data/execution';
 export type { ExecutionStorageRequest } from './app-data/execution-storage';
 export type { ExecutionAdmissionRequest } from './app-data/execution-admission';
+export type { ExecutionStepDataRequest } from './app-data/execution-step-data';
 
 // Agent-to-device registration (docs/contract/agent-devices-v1.md). Grants no access.
 export type AgentDeviceAction = 'register' | 'transfer';
