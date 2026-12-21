@@ -895,6 +895,7 @@ test.skipIf(!!external)('Ambulando designation replaces agent grants and invalid
  const personal=(write=true)=>({profile:'MR',columns:{id,owner_id:ref},indexes:[],policy:{mode:'owner_or_grant',owner_column:'owner_id',
    grants:{table:'agent_grants',grantee_column:'grantee_id',read_column:'can_read',...(write?{write_column:'can_write'}:{})}}});
  const tables={...JSON.parse(readFileSync(new URL('./fixtures/ambulando-agent-tables-v7.json',import.meta.url),'utf8')),
+   agent_remote_events:JSON.parse(readFileSync(new URL("../docs/contract/agent_remote_events.json",import.meta.url),"utf8")),
    routine_trigger_consents:personal()};
  expect(await request(app,'registration',{})).toMatchObject({status:200});
  expect(await request(app,'manifest',{expected_manifest_version:0,manifest:{version:1,app_slug:'ambulando',verbs:{},tables}},'owner','PUT')).toMatchObject({status:200});
@@ -941,19 +942,70 @@ test.skipIf(!!external)('Ambulando designation replaces agent grants and invalid
   expect(await draft(edition(randomUUID(),binding_id,root))).toMatchObject({status:404});
   expect(await draft(edition(agent_id,binding_id,randomUUID()))).toMatchObject({status:404});
   const offered=randomUUID();
-  expect(await insert('agent_machines',randomUUID(),'owner',machine(offered,true))).toMatchObject({status:200});
+  const offeredRow=randomUUID();
+  expect(await insert('agent_machines',offeredRow,'owner',machine(offered,true))).toMatchObject({status:200});
   expect(await draft(edition(agent_id,offered,root))).toMatchObject({status:404});
   expect(await draft(edition(randomUUID(),offered))).toMatchObject({status:200});
   expect((await insert('agent_machines',randomUUID())).status).toBe(404);
   expect((await insert('routine_trigger_consents','no')).status).toBe(404);
   expect((await insert('agent_grants',randomUUID(),'owner',{grantee_id:actors.agent.id,can_read:true,can_write:true})).status).toBe(200);
   expect((await insert('routine_trigger_consents','yes')).status).toBe(200);
+  let remote=randomUUID();
+  const first=randomUUID(), changes=randomUUID(), second=randomUUID(), approval=randomUUID();
+  const spec={machine_binding_id:offered,name:'Scout',model_id:'test',instructions:'Read',working_folder:'/work',
+    folders:[{path:'/work',mode:'read_only'}],internet:'off',instructors:[],harness:'codex'};
+  const event=(action:string,previous_id:string,revision_no:number,key=randomUUID(),who=action==='propose'?'agent':'owner',reason='')=>
+    request(app,`tables/agent_remote_events/rows/${key}`,{client_mutation_id:key,expected_row_version:'0',
+      data:{agent_id:remote,owner_id,action,previous_id,revision_no,reason,spec:action==='propose'?spec:null}},who);
+  spec.working_folder='/other';
+  expect(await event('propose','',1)).toMatchObject({status:422});
+  spec.working_folder='/work';
+  expect(await event('propose','',1,randomUUID(),'owner')).toMatchObject({status:404});
+  expect(await event('propose','',1,first)).toMatchObject({status:200});
+  expect(await event('approve',first,1,randomUUID(),'agent')).toMatchObject({status:404});
+  expect(await event('request_changes',first,1,changes,'owner','Revise')).toMatchObject({status:200});
+  spec.instructions='Read the local docs only';
+  expect(await event('propose',changes,2,second)).toMatchObject({status:200});
+  expect(await event('approve',first,1)).toMatchObject({status:409});
+  expect(await event('approve',second,2,approval)).toMatchObject({status:200});
+  expect(await event('approve',second,2)).toMatchObject({status:409});
+  expect(await event('approve',second,2,approval)).toMatchObject({status:200,replayed:true});
+  const waiting=await request(app,'tables/agent_remote_events/query',{});
+  expect(waiting.rows.find((row:any)=>row.id===approval)).toMatchObject({action:'approve',previous_id:second});
+  const toggle=(offeredFlag:boolean,version:string)=>request(app,`tables/agent_machines/rows/${offeredRow}`,
+    {client_mutation_id:randomUUID(),expected_row_version:version,data:{payload:machine(offered,offeredFlag).payload}},'owner','PATCH');
+  expect(await toggle(false,'1')).toMatchObject({status:200});
+  expect(await event('claim',approval,2)).toMatchObject({status:404});
+  expect(await toggle(true,'2')).toMatchObject({status:200});
+  const claims=await Promise.all([event('claim',approval,2),event('claim',approval,2)]);
+  expect(claims.map(c=>c.status).sort()).toEqual([200,409]);
+  expect(await event('provisioned',claims.find(c=>c.status===200).row.id,2,randomUUID(),'owner',npub('new'))).toMatchObject({status:200});
+  remote=randomUUID();
+  const pending=randomUUID(), approved=randomUUID();
+  expect(await event('propose','',1,pending)).toMatchObject({status:200});
+  expect(await event('approve',pending,1,approved)).toMatchObject({status:200});
   const sync=await request(app,'sync',{},'agent');
   expect(sync.cursor).toBeTruthy();
   await sql`DELETE FROM flightdeck_pg_permission_grants WHERE id=${manager.id}`;
   expect((await list()).rows).toEqual([]);
+  expect(await event('claim',approved,1)).toMatchObject({status:404});
+  expect(await event('revoke',approved,1)).toMatchObject({status:200});
   await grantManager();
+  expect(await event('claim',approved,1)).toMatchObject({status:409});
+  remote=randomUUID();
+  const refused=randomUUID();
+  expect(await event('propose','',1,refused)).toMatchObject({status:200});
+  expect(await event('reject',refused,1)).toMatchObject({status:200});
+  expect(await event('approve',refused,1)).toMatchObject({status:409});
   expect((await insert('agent_editions',randomUUID(),'agent',{owner_id:actors.member.id})).status).toBe(404);
+  remote=randomUUID();
+  const retryDraft=randomUUID(), grant=randomUUID(), claim=randomUUID();
+  expect(await event('propose','',1,retryDraft)).toMatchObject({status:200});
+  expect(await event('approve',retryDraft,1,grant)).toMatchObject({status:200});
+  expect(await event('claim',grant,1,claim)).toMatchObject({status:200});
+  expect(await event('claim',grant,1,claim)).toMatchObject({status:200,replayed:true});
+  expect(await event('failed',claim,1,randomUUID(),'owner','Path denied')).toMatchObject({status:200});
+  expect(await event('claim',grant,1)).toMatchObject({status:409});
   const restored=await request(app,'sync',{},'agent');
   await sql`UPDATE flightdeck_pg_files SET archived_at=now() WHERE id=${file.id}`;
   expect(await request(app,'sync',{cursor:restored.cursor},'agent')).toMatchObject({reset_required:true,rows:[]});

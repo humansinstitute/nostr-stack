@@ -1,0 +1,163 @@
+{
+  "columns": {
+    "agent_id": {
+      "immutable": true,
+      "type": "uuid"
+    },
+    "id": {
+      "type": "uuid"
+    },
+    "owner_id": {
+      "immutable": true,
+      "type": "uuid"
+    },
+    "previous_id": {
+      "type": "text",
+      "max_len": 36
+    },
+    "revision_no": {
+      "type": "int"
+    },
+    "action": {
+      "type": "text",
+      "max_len": 24,
+      "enum": [
+        "propose",
+        "approve",
+        "reject",
+        "request_changes",
+        "revoke",
+        "claim",
+        "provisioned",
+        "failed"
+      ]
+    },
+    "reason": {
+      "type": "text",
+      "max_len": 500
+    },
+    "spec": {
+      "max_bytes": 32768,
+      "schema": {
+        "additionalProperties": false,
+        "properties": {
+          "machine_binding_id": {
+            "maxLength": 36,
+            "minLength": 36,
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 80,
+            "minLength": 1,
+            "type": "string"
+          },
+          "harness": {
+            "enum": [
+              "pi",
+              "claude_code",
+              "codex",
+              "opencode",
+              "antigravity"
+            ],
+            "type": "string"
+          },
+          "model_id": {
+            "maxLength": 128,
+            "type": "string",
+            "minLength": 1
+          },
+          "folders": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "mode": {
+                  "enum": [
+                    "read_only",
+                    "read_write"
+                  ],
+                  "type": "string"
+                },
+                "path": {
+                  "maxLength": 1024,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path",
+                "mode"
+              ],
+              "type": "object"
+            },
+            "maxItems": 50,
+            "type": "array"
+          },
+          "internet": {
+            "enum": [
+              "off",
+              "24h",
+              "7d",
+              "always"
+            ],
+            "type": "string"
+          },
+          "instructors": {
+            "items": {
+              "maxLength": 64,
+              "minLength": 63,
+              "type": "string"
+            },
+            "maxItems": 50,
+            "type": "array"
+          },
+          "instructions": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 8192
+          },
+          "working_folder": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          }
+        },
+        "required": [
+          "machine_binding_id",
+          "name",
+          "harness",
+          "model_id",
+          "folders",
+          "internet",
+          "instructors",
+          "instructions",
+          "working_folder"
+        ],
+        "type": "object"
+      },
+      "type": "json",
+      "nullable": true
+    }
+  },
+  "indexes": [
+    [
+      "agent_id"
+    ]
+  ],
+  "policy": {
+    "grants": {
+      "grantee_column": "grantee_id",
+      "read_column": "can_read",
+      "table": "agent_grants",
+      "write_column": "can_write"
+    },
+    "mode": "owner_or_grant",
+    "owner_column": "owner_id"
+  },
+  "profile": "IH",
+  "unique": [
+    [
+      "agent_id",
+      "previous_id"
+    ]
+  ]
+}

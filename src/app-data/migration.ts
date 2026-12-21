@@ -53,7 +53,8 @@ export async function adoptIdentityTable(sql:Db,target:AdoptionTarget) {
  if(foreign)fail('shared_adoption_requires_scoped_guard',409);
  const [manifest]=await sql`SELECT manifest FROM nstack_app.manifests WHERE workspace_id=${target.workspace_id} AND app_npub=${target.app_npub} AND approved ORDER BY version DESC LIMIT 1`;
  if(!manifest?.manifest.tables[target.logical_table])fail('manifest_not_active',409);
- if(manifest.manifest.tables[target.logical_table].policy.approval)fail('approval_adoption_forbidden',409);
+ if(manifest.manifest.tables[target.logical_table].policy.approval ||
+    (manifest.manifest.app_slug==='ambulando' && target.logical_table==='agent_remote_events'))fail('approval_adoption_forbidden',409);
  const policy=manifest.manifest.tables[target.logical_table].policy.mode;
  await sql`UPDATE nstack_app.bindings SET state='fenced' WHERE workspace_id=${target.workspace_id} AND app_npub=${target.app_npub} AND logical_table=${target.logical_table}`;
  // Fence the previous physical table permanently; it is retained, never dropped.

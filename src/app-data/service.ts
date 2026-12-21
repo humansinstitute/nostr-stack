@@ -1,3 +1,4 @@
+import { checkRemoteEvent } from './remote-agent';
 import { agentTable, designation, validDelegateEdition } from './agent-designation';
 import { executionSubject } from '../apps/execution-profiles';
 import { deviceAuthority, deviceProfile, permitted, type DeviceAuthority } from './device-authority';
@@ -262,7 +263,7 @@ async function delegators(sql:Db,ctx:Context,m:Manifest,t:Table,actorId:string,a
  if(owner!==undefined&&!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(owner)) return [];
  const p=t.policy;
  if(agentTable(m,t)) {
-  if(access==='write' && t!==m.tables.agent_editions) return [];
+  if(access==='write' && t!==m.tables.agent_editions && t!==m.tables.agent_remote_events) return [];
   const current=await designation(sql,ctx);
   return current && (!owner || owner===current.owner) ? [current.owner] : [];
  }
@@ -420,6 +421,10 @@ async function apply(sql:Db,ctx:Context,w:any,actor:any,r:any,op:Op) {
  const data=input.data??{};fields(data,Object.keys(t.columns).filter(c=>c!=='id'&&!t.columns[c].server));
  if(kind==='delete'&&Object.keys(data).length) fail('delete_data_forbidden');
  for(const [c,v] of Object.entries(data)) {value(t.columns[c],v);if(current&&t.columns[c].immutable&&digest(current[c])!==digest(v)) fail('immutable_column');}
+ if(name==='agent_remote_events' && r.manifest.app_slug==='ambulando') {
+  await verifyBinding(sql,ctx,r,'agent_machines');
+  await checkRemoteEvent(sql,ctx,t,actor.id,data,await location(sql,r,name),await location(sql,r,'agent_machines'));
+ }
  if(name==='agent_editions' && agentTable(r.manifest,t) && scope.owner_id!==actor.id) {
   if(kind!=='insert' || !t.columns.payload || !await validDelegateEdition(sql,ctx.workspace,
     await location(sql,r,name),await location(sql,r,'agent_machines'),data)) fail('unavailable',404);

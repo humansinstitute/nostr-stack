@@ -9,7 +9,7 @@ import type { Context } from './service';
 // v7 also uses agent_grants for routine consent. Keep that independent policy.
 export function agentTable(m: Manifest, t: Table) {
   return m.app_slug === 'ambulando' && t.policy.grants?.table === 'agent_grants' &&
-    ['agent_machines', 'agent_editions', 'agent_status'].some(name => m.tables[name] === t);
+    ['agent_remote_events', 'agent_machines', 'agent_editions', 'agent_status'].some(name => m.tables[name] === t);
 }
 
 type Authority = { owner: string; version: string } | null;
@@ -17,11 +17,11 @@ const decisions = new WeakMap<Db, Promise<Authority>>();
 
 export function designation(sql: Db, ctx: Context) {
   // The key is the transaction handle, never a pooled connection or client token.
-  if (!decisions.has(sql)) decisions.set(sql, resolve(sql, ctx));
+  if (!decisions.has(sql)) decisions.set(sql, resolveDesignation(sql, ctx));
   return decisions.get(sql)!;
 }
 
-async function resolve(sql: Db, ctx: Context): Promise<Authority> {
+export async function resolveDesignation(sql: Db, ctx: Context): Promise<Authority> {
   const [subject] = await sql`
     SELECT a.id, o.id AS owner, o.npub AS owner_npub
     FROM flightdeck_pg_workspaces w
