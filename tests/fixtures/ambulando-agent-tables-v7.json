@@ -1,0 +1,397 @@
+{
+  "agent_editions": {
+    "columns": {
+      "agent_id": {
+        "immutable": true,
+        "type": "uuid"
+      },
+      "id": {
+        "type": "uuid"
+      },
+      "owner_id": {
+        "immutable": true,
+        "type": "uuid"
+      },
+      "payload": {
+        "max_bytes": 16384,
+        "schema": {
+          "additionalProperties": false,
+          "properties": {
+            "agent_id": {
+              "maxLength": 36,
+              "minLength": 36,
+              "type": "string"
+            },
+            "base_edition_id": {
+              "maxLength": 36,
+              "type": "string"
+            },
+            "folders": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "mode": {
+                    "enum": [
+                      "read_only",
+                      "read_write"
+                    ],
+                    "type": "string"
+                  },
+                  "path": {
+                    "maxLength": 1024,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path",
+                  "mode"
+                ],
+                "type": "object"
+              },
+              "maxItems": 50,
+              "type": "array"
+            },
+            "harness": {
+              "enum": [
+                "pi",
+                "claude_code",
+                "codex",
+                "opencode",
+                "antigravity"
+              ],
+              "type": "string"
+            },
+            "home_workspace_id": {
+              "maxLength": 36,
+              "minLength": 36,
+              "type": "string"
+            },
+            "instructors": {
+              "items": {
+                "maxLength": 64,
+                "minLength": 63,
+                "type": "string"
+              },
+              "maxItems": 50,
+              "type": "array"
+            },
+            "internet": {
+              "enum": [
+                "off",
+                "24h",
+                "7d",
+                "always"
+              ],
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "create",
+                "adopt",
+                "edit",
+                "backup",
+                "promote"
+              ],
+              "type": "string"
+            },
+            "machine_binding_id": {
+              "maxLength": 36,
+              "minLength": 36,
+              "type": "string"
+            },
+            "model_id": {
+              "maxLength": 128,
+              "type": "string"
+            },
+            "name": {
+              "maxLength": 80,
+              "minLength": 1,
+              "type": "string"
+            },
+            "revision_no": {
+              "maximum": 2147483647,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "schema": {
+              "enum": [
+                "ambulando.agent-edition.v1"
+              ],
+              "type": "string"
+            },
+            "template": {
+              "additionalProperties": false,
+              "properties": {
+                "ref": {
+                  "enum": [
+                    "ambulando-agent"
+                  ],
+                  "type": "string"
+                },
+                "version": {
+                  "maxLength": 32,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "ref",
+                "version"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "schema",
+            "agent_id",
+            "revision_no",
+            "kind",
+            "base_edition_id",
+            "home_workspace_id",
+            "machine_binding_id",
+            "name",
+            "harness",
+            "model_id",
+            "instructors",
+            "internet",
+            "folders",
+            "template"
+          ],
+          "type": "object"
+        },
+        "type": "json"
+      }
+    },
+    "indexes": [
+      [
+        "owner_id",
+        "agent_id"
+      ]
+    ],
+    "policy": {
+      "grants": {
+        "grantee_column": "grantee_id",
+        "read_column": "can_read",
+        "table": "agent_grants",
+        "write_column": "can_write"
+      },
+      "mode": "owner_or_grant",
+      "owner_column": "owner_id"
+    },
+    "profile": "IH"
+  },
+  "agent_grants": {
+    "columns": {
+      "can_read": {
+        "type": "bool"
+      },
+      "can_write": {
+        "type": "bool"
+      },
+      "grantee_id": {
+        "immutable": true,
+        "type": "uuid"
+      },
+      "id": {
+        "type": "uuid"
+      }
+    },
+    "indexes": [
+      [
+        "grantee_id"
+      ]
+    ],
+    "policy": {
+      "mode": "owner_only"
+    },
+    "profile": "MR"
+  },
+  "agent_machines": {
+    "columns": {
+      "binding_id": {
+        "immutable": true,
+        "type": "uuid"
+      },
+      "id": {
+        "type": "uuid"
+      },
+      "owner_id": {
+        "immutable": true,
+        "type": "uuid"
+      },
+      "payload": {
+        "max_bytes": 49152,
+        "schema": {
+          "additionalProperties": false,
+          "properties": {
+            "binding_id": {
+              "maxLength": 36,
+              "minLength": 36,
+              "type": "string"
+            },
+            "label": {
+              "maxLength": 80,
+              "minLength": 1,
+              "type": "string"
+            },
+            "model_ids": {
+              "items": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "maxItems": 256,
+              "type": "array"
+            },
+            "models_reported_at": {
+              "maxLength": 40,
+              "type": "string"
+            },
+            "offered": {
+              "type": "boolean"
+            },
+            "schema": {
+              "enum": [
+                "ambulando.agent-machine.v1"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "schema",
+            "binding_id",
+            "label",
+            "offered",
+            "model_ids",
+            "models_reported_at"
+          ],
+          "type": "object"
+        },
+        "type": "json"
+      }
+    },
+    "indexes": [
+      [
+        "owner_id",
+        "binding_id"
+      ]
+    ],
+    "policy": {
+      "grants": {
+        "grantee_column": "grantee_id",
+        "read_column": "can_read",
+        "table": "agent_grants"
+      },
+      "mode": "owner_or_grant",
+      "owner_column": "owner_id"
+    },
+    "profile": "MR"
+  },
+  "agent_status": {
+    "columns": {
+      "agent_id": {
+        "immutable": true,
+        "type": "uuid"
+      },
+      "id": {
+        "type": "uuid"
+      },
+      "owner_id": {
+        "immutable": true,
+        "type": "uuid"
+      },
+      "payload": {
+        "max_bytes": 4096,
+        "schema": {
+          "additionalProperties": false,
+          "properties": {
+            "agent_id": {
+              "maxLength": 36,
+              "minLength": 36,
+              "type": "string"
+            },
+            "agent_npub": {
+              "maxLength": 63,
+              "type": "string"
+            },
+            "applied_edition_id": {
+              "maxLength": 36,
+              "type": "string"
+            },
+            "applied_revision_no": {
+              "maximum": 2147483647,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "machine_binding_id": {
+              "maxLength": 36,
+              "minLength": 36,
+              "type": "string"
+            },
+            "reason": {
+              "maxLength": 500,
+              "type": "string"
+            },
+            "requested_edition_id": {
+              "maxLength": 36,
+              "minLength": 36,
+              "type": "string"
+            },
+            "requested_revision_no": {
+              "maximum": 2147483647,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "schema": {
+              "enum": [
+                "ambulando.agent-status.v1"
+              ],
+              "type": "string"
+            },
+            "state": {
+              "enum": [
+                "awaiting_local_approval",
+                "provisioned",
+                "applied",
+                "blocked",
+                "rejected"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "schema",
+            "agent_id",
+            "machine_binding_id",
+            "requested_edition_id",
+            "requested_revision_no",
+            "applied_edition_id",
+            "applied_revision_no",
+            "state",
+            "reason",
+            "agent_npub"
+          ],
+          "type": "object"
+        },
+        "type": "json"
+      }
+    },
+    "indexes": [
+      [
+        "owner_id",
+        "agent_id"
+      ]
+    ],
+    "policy": {
+      "grants": {
+        "grantee_column": "grantee_id",
+        "read_column": "can_read",
+        "table": "agent_grants"
+      },
+      "mode": "owner_or_grant",
+      "owner_column": "owner_id"
+    },
+    "profile": "IH"
+  }
+}

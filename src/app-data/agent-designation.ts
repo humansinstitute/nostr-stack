@@ -45,6 +45,7 @@ async function resolve(sql: Db, ctx: Context): Promise<Authority> {
       AND c.metadata->'chief_of_staff' @> ${sql.json(meta)} LIMIT 2`;
   if (channels.length !== 1) return null;
   const [channel] = channels;
+  if (!await safeAssignmentAcl(sql, ctx, channel.id, subject.owner)) return null;
   const files = await db`
     SELECT f.created_by_actor_id, f.updated_by_actor_id, v.created_by_actor_id AS writer,
            v.id, v.storage_object_id
@@ -78,4 +79,67 @@ async function resolve(sql: Db, ctx: Context): Promise<Authority> {
       p.updated_by_actor_id !== file.writer || p.updated_by_npub !== writer?.npub ||
       p.assigned_actor_id !== subject.id || p.assigned_npub !== ctx.actor) return null;
   return {owner:subject.owner, version:file.id};
+}
+
+// Channel permissions are stored one per row. Combine only within one principal.
+async function safeAssignmentAcl(sql: Db, ctx: Context, channel: string, owner: string) {
+  const grants = await sql`
+    WITH RECURSIVE members(root,id) AS (
+      SELECT id,id FROM flightdeck_pg_groups WHERE workspace_id=${ctx.workspace} AND kind='system'
+      UNION
+      SELECT m.root,e.child_group_id FROM members m JOIN flightdeck_pg_group_edges e
+        ON e.parent_group_id=m.id AND e.workspace_id=${ctx.workspace}
+    )
+    SELECT principal_type,principal_actor_id,
+      array_agg(permission) AS perms,
+      ARRAY(SELECT DISTINCT gm.actor_id FROM members m JOIN flightdeck_pg_group_memberships gm
+        ON gm.group_id=m.id AND gm.workspace_id=${ctx.workspace}
+        WHERE m.root=g.principal_group_id) AS members
+    FROM flightdeck_pg_permission_grants g
+    WHERE workspace_id=${ctx.workspace} AND revoked_at IS NULL AND resource_type='channel' AND resource_channel_id=${channel}
+    GROUP BY principal_type,principal_actor_id,principal_group_id`;
+  const writers = new Set<string>();
+  let complete = false;
+  for (const g of grants) {
+    if (!['actor','group'].includes(g.principal_type)) return false;
+    if (!['file.write','channel.manage','channel.grants.manage'].some(p => g.perms.includes(p))) continue;
+    const ids = g.principal_type === 'actor' ? [g.principal_actor_id] : g.members;
+    if (!ids.length || ids.some((id:string) => !id)) return false;
+    for (const id of ids) writers.add(id);
+    if (['channel.read','file.read','file.write'].every(p => g.perms.includes(p))) complete = true;
+  }
+  if (!complete) return false;
+  const managers = await listFlightDeckPgActorsWithWorkspacePermission({
+    workspaceId:ctx.workspace, appNpub:ctx.app, permission:'workspace.manage', actorIds:[...writers],
+  }, sql);
+  return [...writers].every(id => id === owner || managers.has(id));
+}
+
+// The namespace transaction lock serializes these reads with machine changes.
+export async function validDelegateEdition(sql: Db, workspace: string, editions: string, machines: string, data: any) {
+  const p = data.payload;
+  if (p?.schema !== 'ambulando.agent-edition.v1' || p.agent_id !== data.agent_id ||
+      p.home_workspace_id !== workspace || !Number.isSafeInteger(p.revision_no) ||
+      typeof p.machine_binding_id !== 'string') return false;
+  const keys = [workspace, data.owner_id, data.agent_id];
+  if (p.kind === 'edit') {
+    if (p.revision_no < 2 || !p.base_edition_id) return false;
+    const [base] = await sql.unsafe(`SELECT payload FROM ${editions}
+      WHERE workspace_id=$1 AND owner_id=$2 AND agent_id=$3 AND id::text=$4 AND deleted_at IS NULL`,
+      [...keys, p.base_edition_id]);
+    const prior = base?.payload;
+    return prior?.schema === p.schema && prior.agent_id === data.agent_id &&
+      prior.home_workspace_id === workspace && prior.machine_binding_id === p.machine_binding_id &&
+      prior.kind !== 'backup' && prior.revision_no === p.revision_no - 1;
+  }
+  if (p.kind !== 'create' || p.revision_no !== 1 || p.base_edition_id !== '') return false;
+  const offers = await sql.unsafe(`SELECT payload FROM ${machines}
+    WHERE workspace_id=$1 AND owner_id=$2 AND created_by_actor_id=$2 AND binding_id::text=$3
+      AND deleted_at IS NULL LIMIT 2`, [workspace, data.owner_id, p.machine_binding_id]);
+  const offer = offers[0]?.payload;
+  if (offers.length !== 1 || offer?.schema !== 'ambulando.agent-machine.v1' ||
+      offer.binding_id !== p.machine_binding_id || offer.offered !== true) return false;
+  const existing = await sql.unsafe(`SELECT 1 FROM ${editions}
+    WHERE workspace_id=$1 AND owner_id=$2 AND agent_id=$3 LIMIT 1`, keys);
+  return existing.length === 0;
 }

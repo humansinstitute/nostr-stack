@@ -894,15 +894,22 @@ test.skipIf(!!external)('Ambulando designation replaces agent grants and invalid
  const id={type:'text',max_len:128},ref={type:'uuid',immutable:true};
  const personal=(write=true)=>({profile:'MR',columns:{id,owner_id:ref},indexes:[],policy:{mode:'owner_or_grant',owner_column:'owner_id',
    grants:{table:'agent_grants',grantee_column:'grantee_id',read_column:'can_read',...(write?{write_column:'can_write'}:{})}}});
- const tables={agent_grants:{profile:'MR',columns:{id,grantee_id:ref,can_read:{type:'bool'},can_write:{type:'bool'}},indexes:[],policy:{mode:'owner_only'}},
-   agent_editions:personal(),agent_machines:personal(false),agent_status:personal(false),routine_trigger_consents:personal()};
+ const tables={...JSON.parse(readFileSync(new URL('./fixtures/ambulando-agent-tables-v7.json',import.meta.url),'utf8')),
+   routine_trigger_consents:personal()};
  expect(await request(app,'registration',{})).toMatchObject({status:200});
  expect(await request(app,'manifest',{expected_manifest_version:0,manifest:{version:1,app_slug:'ambulando',verbs:{},tables}},'owner','PUT')).toMatchObject({status:200});
  expect(await request(app,'manifest/approve',{manifest_version:1})).toMatchObject({status:200});
  const insert=(table:string,key:string,actor='agent',data:any={owner_id})=>request(app,`tables/${table}/rows/${key}`,{client_mutation_id:randomUUID(),expected_row_version:'0',data},actor);
  const list=()=>request(app,'tables/agent_machines/query',{},'agent');
- expect((await insert('agent_machines','mac','owner')).status).toBe(200);
- expect((await insert('agent_editions','before')).status).toBe(404);
+ const mac=randomUUID(),binding_id=randomUUID(),agent_id=randomUUID(),root=randomUUID();
+ const machine=(binding_id:string,offered:boolean)=>({owner_id,binding_id,payload:{schema:'ambulando.agent-machine.v1',binding_id,
+   label:'Mac',offered,model_ids:[],models_reported_at:''}});
+ const edition=(id=agent_id,binding=binding_id,base='')=>({owner_id,agent_id:id,payload:{schema:'ambulando.agent-edition.v1',
+   agent_id:id,revision_no:base?2:1,kind:base?'edit':'create',base_edition_id:base,home_workspace_id:w.id,
+   machine_binding_id:binding,name:'Agent',harness:'codex',model_id:'',instructors:[],internet:'off',folders:[],
+   template:{ref:'ambulando-agent',version:'1'}}});
+ expect(await insert('agent_machines',mac,'owner',machine(binding_id,false))).toMatchObject({status:200});
+ expect((await insert('agent_editions',randomUUID())).status).toBe(404);
  const chief_of_staff={kind:'assignment',schema_version:1,workspace_id:w.id,app_npub:npub(app)};
  const [ch]=await sql`INSERT INTO flightdeck_pg_channels(workspace_id,scope_id,name,kind,created_by_actor_id,metadata)
  VALUES(${w.id},${scope.id},'Assignment','channel',${owner_id},${sql.json({system_key:'ambulando.chief_of_staff',chief_of_staff})}) RETURNING *`;
@@ -919,24 +926,40 @@ test.skipIf(!!external)('Ambulando designation replaces agent grants and invalid
   const grantManager=()=>sql`INSERT INTO flightdeck_pg_permission_grants(workspace_id,principal_type,principal_actor_id,resource_type,permission,created_by_actor_id)
     VALUES(${w.id},'actor',${actors.agent.id},'workspace','workspace.manage',${owner_id}) RETURNING id`;
   const [manager]=await grantManager();
-  expect(await list()).toMatchObject({status:200,rows:[{id:'mac'}]});
-  expect((await insert('agent_editions','draft')).status).toBe(200);
-  expect((await insert('agent_machines','other')).status).toBe(404);
+  expect((await list()).rows).toEqual([]);
+  const acl=async(id:string,permission:string)=>(await sql`INSERT INTO flightdeck_pg_permission_grants(workspace_id,principal_type,principal_actor_id,resource_type,resource_channel_id,permission,created_by_actor_id)
+    VALUES(${w.id},'actor',${id},'channel',${ch.id},${permission},${owner_id}) RETURNING id`)[0].id;
+  for(const permission of ['channel.read','file.read','file.write']) await acl(owner_id,permission);
+  const unsafe=await acl(actors.member.id,'channel.manage');
+  expect((await list()).rows).toEqual([]);
+  await sql`UPDATE flightdeck_pg_permission_grants SET revoked_at=now() WHERE id=${unsafe}`;
+  expect(await list()).toMatchObject({status:200,rows:[{id:mac}]});
+  const draft=(data:any)=>insert('agent_editions',randomUUID(),'agent',data);
+  expect(await draft(edition())).toMatchObject({status:404});
+  expect(await insert('agent_editions',root,'owner',edition())).toMatchObject({status:200});
+  expect(await draft(edition(agent_id,binding_id,root))).toMatchObject({status:200});
+  expect(await draft(edition(randomUUID(),binding_id,root))).toMatchObject({status:404});
+  expect(await draft(edition(agent_id,binding_id,randomUUID()))).toMatchObject({status:404});
+  const offered=randomUUID();
+  expect(await insert('agent_machines',randomUUID(),'owner',machine(offered,true))).toMatchObject({status:200});
+  expect(await draft(edition(agent_id,offered,root))).toMatchObject({status:404});
+  expect(await draft(edition(randomUUID(),offered))).toMatchObject({status:200});
+  expect((await insert('agent_machines',randomUUID())).status).toBe(404);
   expect((await insert('routine_trigger_consents','no')).status).toBe(404);
-  expect((await insert('agent_grants','legacy','owner',{grantee_id:actors.agent.id,can_read:true,can_write:true})).status).toBe(200);
+  expect((await insert('agent_grants',randomUUID(),'owner',{grantee_id:actors.agent.id,can_read:true,can_write:true})).status).toBe(200);
   expect((await insert('routine_trigger_consents','yes')).status).toBe(200);
   const sync=await request(app,'sync',{},'agent');
   expect(sync.cursor).toBeTruthy();
   await sql`DELETE FROM flightdeck_pg_permission_grants WHERE id=${manager.id}`;
   expect((await list()).rows).toEqual([]);
   await grantManager();
-  expect((await insert('agent_editions','wrong-owner','agent',{owner_id:actors.member.id})).status).toBe(404);
+  expect((await insert('agent_editions',randomUUID(),'agent',{owner_id:actors.member.id})).status).toBe(404);
   const restored=await request(app,'sync',{},'agent');
   await sql`UPDATE flightdeck_pg_files SET archived_at=now() WHERE id=${file.id}`;
   expect(await request(app,'sync',{cursor:restored.cursor},'agent')).toMatchObject({reset_required:true,rows:[]});
   expect(await request(app,'sync',{cursor:sync.cursor},'agent')).toMatchObject({reset_required:true,rows:[]});
   expect((await list()).rows).toEqual([]);
-  expect((await insert('agent_editions','stale')).status).toBe(404);
+  expect((await insert('agent_editions',randomUUID())).status).toBe(404);
  } finally {resetInMemoryStorageForTest();}
 });
 });
