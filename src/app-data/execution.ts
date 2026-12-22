@@ -41,11 +41,7 @@ const stale = ():never => fail('execution_conflict',409);
 function validate(body:ExecutionRequest) {
   fields(body,['intent','proof','result']);
   if('result' in body) {
-    // A Routine stores both the final output and signed delivery body.
-    // JSON escaping can cost six bytes per input byte for each copy.
-    const routinePost=body.intent?.action==='complete' && body.intent.family==='routine_decisions' &&
-      body.result?.post_to_chat===true;
-    boundedObject(body.result,routinePost ? 1_310_720 : undefined);
+    boundedObject(body.result);
     if(body.intent?.action!=='complete' || 'object_id' in body.intent ||
        digest(body.result)!==body.intent.result_sha256) fail('invalid_execution_result');
   }

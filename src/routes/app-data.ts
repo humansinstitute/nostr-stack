@@ -9,11 +9,7 @@ import { AppDbError } from '../services/app-db';
 import { execution } from '../app-data/execution';
 import * as service from '../app-data/service';
 export const appDataRouter=new Hono();
-const requestLimit=(maxSize:number)=>bodyLimit({maxSize,onError:c=>c.json({code:'request_too_large'},413)});
-const standardLimit=requestLimit(1_000_000);
-const executionLimit=requestLimit(1_400_000);
-appDataRouter.use('*',(c,next)=>c.req.method==='POST' && /\/apps\/[^/]+\/execution$/.test(c.req.path)
-  ? executionLimit(c,next) : standardLimit(c,next));
+appDataRouter.use('*',bodyLimit({maxSize:1_000_000,onError:c=>c.json({code:'request_too_large'},413)}));
 appDataRouter.all('/:workspaceId/apps/:appNpub/*',async c=>{
  if(c.req.method==='DELETE') {
   try {

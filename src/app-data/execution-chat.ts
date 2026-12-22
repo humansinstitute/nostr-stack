@@ -12,26 +12,14 @@ import { digest, fail, fields } from './manifest';
 import type { Db } from './connections';
 import type { Context } from './service';
 
-const maxRoutineBodyBytes=100_000;
-
-function finalReply(result:unknown) {
-  return (typeof result==='string'?result.trim():'')||'Routine completed without text output.';
-}
-
-// Already signed completions can only be retried with their original body.
 export function routineMessageText(result:unknown) {
-  const text=finalReply(result);
+  const text=(typeof result==='string'?result.trim():'')||'Routine completed without text output.';
   if(Buffer.byteLength(text)<=8000) return text;
   const suffix='… (See Run for the full result.)';
   const bytes=Buffer.from(text);
   let cut=8000-Buffer.byteLength(suffix);
   while((bytes[cut]!&0xc0)===0x80) cut--;
   return bytes.subarray(0,cut).toString()+suffix;
-}
-
-export function matchesRoutineReply(result:unknown,body:string) {
-  return Buffer.byteLength(body)<=maxRoutineBodyBytes &&
-    (body===finalReply(result) || body===routineMessageText(result));
 }
 
 // Maintenance only. Never populated from the HTTP request.
@@ -44,7 +32,7 @@ export async function publishExecution(sql:Db,ctx:Context,service:string,row:any
      intent.decision_id!==a.decision_id) return fail('delivery_unavailable',409);
   fields(result.delivery,['scope_id','body']);
   const {scope_id,body}=result.delivery;
-  if(typeof body!=='string'||!body.trim()||Buffer.byteLength(body)>maxRoutineBodyBytes) return fail('invalid_delivery_body');
+  if(typeof body!=='string'||!body.trim()||Buffer.byteLength(body)>8000) return fail('invalid_delivery_body');
   const [channel]=await sql<FlightDeckPgChannelRow[]>`SELECT c.* FROM flightdeck_pg_channels c
     JOIN flightdeck_pg_scopes s ON s.id=c.scope_id AND s.workspace_id=c.workspace_id
     WHERE c.workspace_id=${ctx.workspace} AND c.id=${a.channel_id} AND c.archived_at IS NULL AND s.archived_at IS NULL`;
@@ -61,7 +49,7 @@ export async function publishExecution(sql:Db,ctx:Context,service:string,row:any
   } else {
     const step=result.steps?.[result.output_step_id];
     if(result.state!=='succeeded'||step?.state!=='succeeded') return fail('invalid_delivery_output');
-    if(!matchesRoutineReply(step.result,body)) return fail('invalid_delivery_body');
+    if(body!==routineMessageText(step.result)) return fail('invalid_delivery_body');
   }
   // Same transaction and locks as the execution ACL check. Only platform
   // code may touch chat, and the restricted app role cannot forge receipts.
