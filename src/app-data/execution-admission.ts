@@ -19,14 +19,14 @@ const uuid = (v:unknown) => typeof v==='string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-
 const deny = ():never => fail('unavailable',404);
 const conflict = ():never => fail('admission_conflict',409);
 
-export function boundedObject(value:unknown) {
+export function boundedObject(value:unknown,maxBytes=65536) {
   function valid(item:unknown,depth:number):boolean {
     if(depth>32) return false;
     if(typeof item==='number') return Number.isFinite(item) && (!Number.isInteger(item)||Number.isSafeInteger(item));
     return !item || typeof item!=='object' || Object.values(item).every(child=>valid(child,depth+1));
   }
   if(!value || typeof value!=='object' || Array.isArray(value) || !valid(value,0) ||
-    Buffer.byteLength(nativeCanonicalJson(value))>65536) fail('invalid_execution_object');
+    Buffer.byteLength(nativeCanonicalJson(value))>maxBytes) fail('invalid_execution_object');
 }
 
 async function current(sql:Db,ctx:Context,w:any,d:Scope) {

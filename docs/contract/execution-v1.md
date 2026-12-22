@@ -456,7 +456,7 @@ first. Pass the returned UUID until null. Refresh incomplete entries by ID.
 On ordinary `/execution` completion, optionally include a top-level
 `result` object alongside intent and proof. Its canonical SHA-256 must
 match the signed result_sha256. Publication commits with completion.
-Inputs and results allow at most 65536 canonical UTF-8 bytes and 32 levels
+Except for posted Routine results described below, inputs and results allow at most 65536 canonical UTF-8 bytes and 32 levels
 of nesting. Use safe integers and finite numbers. Channel readers can see
 these objects. Keep secrets out. File references confer no access.
 Multipart completion remains a separate alternative and records its
@@ -570,7 +570,7 @@ Schedule admission must match the edition setting. Reuse source_id for
 reconciliation. Changing the posting choice on replay conflicts. Read returns
 admission.scope_id, admission.post_to_chat, claimed_at and completed_at.
 Pre-upgrade admissions remain silent. Step inputs, outputs, timestamps and
-errors travel in the signed inline result, limited to 65536 canonical bytes.
+errors travel in the signed inline result under the bounds below.
 
 After confirming completion the executor retries execution/admission with
 `{action:"deliver",channel_id,subject_id,occurrence_id}` through its usual
@@ -579,8 +579,12 @@ Do not retry execution. Delivery requires the current assignment, binding,
 read/write rights, matching scope and a signed result containing post_to_chat
 true, scope_id, output_step_id and delivery {scope_id,body}. For succeeded
 runs body must match the trimmed steps[output_step_id].result. Empty text
-becomes “Routine completed without text output.” Over 8000 UTF-8 bytes,
-take the longest scalar prefix fitting with “… (See Run for the full result.)”.
+becomes “Routine completed without text output.” Send complete replies through 100,000 UTF-8 bytes.
+For posted Routine completions the canonical result may occupy 1,310,720 bytes
+including both JSON-escaped copies. Inputs retain their existing bound.
+Deploy server support before updating senders. For compatibility with signed
+legacy deliveries exceeding 8000 bytes, also accept the exact 8000-byte-budget
+scalar prefix fitting with “… (See Run for the full result.)”.
 Failed runs allow only “Routine failed. Open See Run for details.”
 
 The platform signs a root message as the tower service. First delivery
