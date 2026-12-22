@@ -1,3 +1,4 @@
+import { authorizeRoutineChat } from '../app-data/execution-admission';
 import { createThreadPost, postInteractiveMessage } from '../services/flightdeck-pg-thread-post';
 import { adoptFlightDeckPgThreadSource, ThreadAdoptionError } from '../services/flightdeck-pg-thread-adoption';
 import { isE1EncryptedWorkspace } from '../services/workspace-e1-presence';
@@ -6599,6 +6600,7 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/channels/:channelId/messages',
   if (!e1State && body.e1 !== undefined) {
     return jsonError(c, 409, 'unsupported_crypto_capability', 'workspace is not encrypted; E1 writes require a greenfield encrypted workspace', identity);
   }
+  if (e1State && body.routine_run !== undefined) return jsonError(c,409,'invalid_routine_chat','Routine requires standard chat',identity);
   if (e1State) {
     const decision = await authorizeFlightDeckPgOperation({
       actorNpub: auth.userNpub,
@@ -6898,6 +6900,12 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/channels/:channelId/messages',
   fields.push(...parsedMentions.errors);
   const originNotificationId = parseOriginNotificationId(body);
   if (originNotificationId === null) fields.push(originValidationError);
+  const run = optionalObject(body.routine_run);
+  if (body.routine_run !== undefined && (!run || !createThread || !clientRequestId ||
+      clientRequestId !== run.run_id || hasAttachments || originNotificationId ||
+      parsedMentions.mentions.length || explicitThreadTitleValidation || body.body !== messageBody)) {
+    fields.push({path:'routine_run',code:'invalid',message:'Expected an exact Routine result in a new thread'});
+  }
   if (fields.length) return validationError(c, identity, fields);
 
   const decision = await authorizeFlightDeckPgOperation({
@@ -6964,9 +6972,11 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/channels/:channelId/messages',
   if (signatureValidation.errors.length || !signatureValidation.signature) {
     return validationError(c, identity, signatureValidation.errors);
   }
+  const signedTags = signatureValidation.signature.nostr_event.tags;
   const { [AGENT_ORIGIN_METADATA_KEY]: _clientOrigin, routine_run: _clientRun, ...clientMetadata } = metadata ?? {};
   const messageMetadata = {
     ...clientMetadata,
+    ...(run ? {routine_run:run} : {}),
     ...(mentionSource !== undefined ? { mentions: canonicalMentions } : {}),
     [AGENT_INSTRUCTION_SIGNATURE_METADATA_KEY]: signatureValidation.signature,
     ...(originNotificationId ? { [AGENT_ORIGIN_METADATA_KEY]: originNotificationId } : {}),
@@ -6988,15 +6998,19 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/channels/:channelId/messages',
     payload = await getDb().begin(async (tx) => {
       const sql = asDbClient(tx);
       if (syncEnvelope) await assertSyncEncWriteAllowed(context.workspace.id, syncEnvelope.epoch, sql);
+      const receipt = run ? await authorizeRoutineChat(sql,context.workspace.id,channelId,{
+        signer:auth.userNpub,body:messageBody,run,tags:signedTags,
+      }) : null;
       if (clientRequestId) {
         await lockFlightDeckPgMessageIdempotencyKey({ workspaceId: context.workspace.id, actorId: context.actor.id, clientRequestId }, sql);
         const existing = await resolveFlightDeckPgMessageByClientRequestId({ workspaceId: context.workspace.id, actorId: context.actor.id, clientRequestId }, sql);
         if (existing) {
-          if (existing.client_request_hash !== clientRequestHash) return { conflict: true as const };
+          if ((run && receipt !== existing.id) || existing.client_request_hash !== clientRequestHash) return { conflict: true as const };
           const thread = existing.thread_id ? await resolveFlightDeckPgThread(context.workspace.id, existing.thread_id, sql) : null;
           return { replayed: true as const, message: existing, thread };
         }
       }
+      if (receipt) return { conflict: true as const };
       const explicitThreadTitle = body.thread_title ?? body.title;
       const threadTitle = explicitThreadTitle === undefined
         ? deriveFlightDeckPgThreadTitle(messageBody)
@@ -7020,6 +7034,10 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/channels/:channelId/messages',
           clientRequestId,
           clientRequestHash,
         }, sql);
+        if (run) {
+          await sql`INSERT INTO nstack_app.execution_deliveries(occurrence_id,message_id)
+            VALUES(${clientRequestId},${message.id})`;
+        }
         const attachmentLinks = await syncFlightDeckPgMessageAttachmentLinks({
           workspaceId: context.workspace.id,
           channelId: channel.id,
@@ -7063,6 +7081,7 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/channels/:channelId/messages',
             actor_npub: auth.userNpub,
             created_at: message.created_at,
             mentions: canonicalMentions,
+            ...(run ? {routine_postback:true} : {}),
           },
         }, sql);
         if (!thread) return { replayed: false as const, message, thread, auditId: messageAuditId, outbox: messageOutbox, threadOutbox: null, viewStateOutbox, attachmentLinks };
@@ -7092,6 +7111,7 @@ flightDeckPgRouter.post('/workspaces/:workspaceId/channels/:channelId/messages',
       });
     });
   } catch (error) {
+    if (run && error instanceof AppDbError) return Response.json({code:error.code},{status:error.status});
     if (error instanceof Error && error.message === 'storage_integrity_unavailable') return c.json({ code: error.message }, 503);
     const syncMapped = syncEncJsonError(c, error, identity);
     if (syncMapped) return syncMapped;
@@ -7414,6 +7434,9 @@ flightDeckPgRouter.patch('/workspaces/:workspaceId/messages/:messageId', async (
   const effectiveMentionSource = mentionSource === undefined ? previousMentions : mentionSource;
   const parsedMentions = parseAgentMentionInputs(effectiveMentionSource, body.mentions !== undefined ? 'mentions' : 'metadata.mentions');
   fields.push(...parsedMentions.errors);
+  // A verified Routine source must continue to match its signed completion.
+  // Deletion still follows ordinary chat policy and never removes the receipt.
+  if (message.metadata?.routine_run) return jsonError(c,409,'routine_source_immutable','Routine results cannot be edited',identity);
   // The origin is per revision and server-owned: never carried over from an earlier revision or set via metadata.
   const { [AGENT_ORIGIN_METADATA_KEY]: _previousOrigin, routine_run: _previousRun, ...mergedMetadata } = { ...message.metadata, ...(metadata ?? {}) };
   const originNotificationId = parseOriginNotificationId(body);

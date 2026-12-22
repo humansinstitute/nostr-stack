@@ -1,7 +1,7 @@
 import { getDb } from '../db';
 import { executionSubject } from '../apps/execution-profiles';
 import { normalizeWorkspaceContext } from './workspace-context';
-import { publishExecution, type DeliveryRepair } from './execution-chat';
+import { publishExecution, type AgentChat, type DeliveryRepair } from './execution-chat';
 import { workspaceBinding } from './device-authority';
 import { nativeCanonicalJson } from '../services/app-db-native';
 import { digest, fail, fields } from './manifest';
@@ -13,7 +13,7 @@ type Scope = {channel_id:string; subject_id:string};
 type Request = Scope & {action:'admit'; post_to_chat?:boolean; version_id:string; trigger_key:string; source_id:string; inputs:Record<string,unknown>};
 type History = {action:'history'; channel_id:string; limit?:number; cursor?:string};
 export type ExecutionAdmissionRequest = {action:"pending";fingerprint:string;cursor?:string} | History | Request | (Scope & (
-  {action:'pending'} | {action:'deliver'; occurrence_id:string} | {action:'read'; occurrence_id:string}
+  {action:'pending'} | {action:'deliver'; occurrence_id:string} | {action:'prepare_chat'; occurrence_id:string} | {action:'read'; occurrence_id:string}
 ));
 const uuid = (v:unknown) => typeof v==='string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(v);
 const deny = ():never => fail('unavailable',404);
@@ -249,52 +249,16 @@ export async function executionAdmission(ctx:Context,d:ExecutionAdmissionRequest
     if(!uuid(d.version_id)||!uuid(d.source_id)||typeof d.trigger_key!=='string'||!d.trigger_key.length||d.trigger_key.length>64)
       return fail('invalid_admission');
     boundedObject(d.inputs);
-  } else if((d.action==='read'||d.action==='deliver') && uuid(d.occurrence_id)) keys.push('occurrence_id');
+  } else if((d.action==='read'||d.action==='deliver'||d.action==='prepare_chat') && uuid(d.occurrence_id)) keys.push('occurrence_id');
   else if(d.action!=='pending' && d.action!=='history') return fail('invalid_admission');
   if(d.action!=='history') fields(d,keys);
-  if(d.action==='deliver') {
+  if(d.action==='deliver'||d.action==='prepare_chat') {
     normalizeWorkspaceContext(ctx);
     return getDb().begin(async tx=>{
       const sql=tx as unknown as Db;
       await sql`SET LOCAL ROLE nstack_app_runtime`;
       await verifyRole(sql);
-      // Serialize first-use service actor creation before taking shared ACL locks.
-      // Two concurrent upgrades of those locks would otherwise deadlock.
-      const [serviceActor]=await sql`SELECT 1 FROM flightdeck_pg_workspaces w
-        JOIN flightdeck_pg_actors a ON a.npub=w.tower_service_npub
-        WHERE w.id=${ctx.workspace}`;
-      if(!serviceActor) await sql`SELECT pg_advisory_xact_lock(hashtextextended('nstack.execution.service',5))`;
-      const {w,actor}=await lockAppContext(sql,ctx);
-      if(!w.app_npub || !await permission(sql,ctx,w,'channel.read',d.channel_id)) return deny();
-      const target=await current(sql,ctx,w,d);
-      const decision=target.head.intent.decision_id;
-      if(actor.id!==target.executor || !await permission(sql,ctx,w,'channel.write',d.channel_id)) return deny();
-      const row=await history(sql,ctx,{...d,action:'read'});
-      if(row.admission.decision_id!==decision || row.intent?.binding_id!==target.head.intent.binding_id ||
-         row.admission.version_id!==target.head.intent.version_id) return deny();
-      await checkAdmission(sql,ctx,w,{...d,decision_id:decision});
-      const {manifest}=await active(sql,ctx);
-      if(!executionSubject(manifest.app_slug,manifest.version,digest(manifest),row.intent.family)) return deny();
-      // Workspace devices have no actor or membership. Use the authorizing
-      // member for bookkeeping, without giving the device their permissions.
-      let memberId=actor.id;
-      if(ctx.device) {
-        const origin=row.admission.actor_id;
-        const member=origin!==ctx.device.id ? sql`a.id=${origin}` :
-          sql`a.id=(SELECT actor_id FROM nstack_app.execution_events
-            WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND channel_id=${d.channel_id}
-            AND subject_id=${d.subject_id} AND action='assign' AND intent->>'decision_id'=${decision}
-            ORDER BY seq DESC LIMIT 1)`;
-        const [author]=await sql`SELECT a.id,a.npub FROM flightdeck_pg_actors a
-          JOIN flightdeck_pg_workspace_memberships m ON m.actor_id=a.id
-          WHERE m.workspace_id=${ctx.workspace} AND ${member}`;
-        if(!author) return deny();
-        const memberCtx={...ctx,actor:author.npub,device:undefined};
-        if(!await permission(sql,memberCtx,w,'channel.read',d.channel_id) ||
-           !await permission(sql,memberCtx,w,'channel.write',d.channel_id)) return deny();
-        memberId=author.id;
-      }
-      return publishExecution(sql,ctx,w.tower_service_npub,row,target.payload,memberId,repair);
+      return verifyDelivery(sql,ctx,d,repair);
     });
   }
   return transaction(ctx,false,async(sql,w,actor)=>{
@@ -343,4 +307,69 @@ export async function executionAdmission(ctx:Context,d:ExecutionAdmissionRequest
         ${d.trigger_key},${kind},${d.source_id},${actor.id},${sql.json(d.inputs as any)},${post},${scope}) RETURNING occurrence_id`;
     return row;
   });
+}
+
+type Delivery=Scope & {action:'deliver'|'prepare_chat';occurrence_id:string};
+async function verifyDelivery(sql:Db,ctx:Context,d:Delivery,repair?:DeliveryRepair,chat?:AgentChat) {
+  const {w,actor}=await lockAppContext(sql,ctx);
+  if(!w.app_npub || !await permission(sql,ctx,w,'channel.read',d.channel_id)) return deny();
+  const target=await current(sql,ctx,w,d);
+  const decision=target.head.intent.decision_id;
+  if(actor.id!==target.executor || !await permission(sql,ctx,w,'channel.write',d.channel_id)) return deny();
+  const row=await history(sql,ctx,{...d,action:'read'});
+  if(row.admission.decision_id!==decision || row.intent?.binding_id!==target.head.intent.binding_id ||
+     row.admission.version_id!==target.head.intent.version_id) return deny();
+  await checkAdmission(sql,ctx,w,{...d,decision_id:decision});
+  const {manifest}=await active(sql,ctx);
+  if(!executionSubject(manifest.app_slug,manifest.version,digest(manifest),row.intent.family)) return deny();
+  // Workspace devices have no actor or membership. Use the authorizing
+  // member for bookkeeping, without giving the device their permissions.
+  let memberId=actor.id;
+  if(ctx.device) {
+    const origin=row.admission.actor_id;
+    const member=origin!==ctx.device.id ? sql`a.id=${origin}` :
+      sql`a.id=(SELECT actor_id FROM nstack_app.execution_events
+        WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND channel_id=${d.channel_id}
+        AND subject_id=${d.subject_id} AND action='assign' AND intent->>'decision_id'=${decision}
+        ORDER BY seq DESC LIMIT 1)`;
+    const [author]=await sql`SELECT a.id,a.npub FROM flightdeck_pg_actors a
+      JOIN flightdeck_pg_workspace_memberships m ON m.actor_id=a.id
+      WHERE m.workspace_id=${ctx.workspace} AND ${member}`;
+    if(!author) return deny();
+    const memberCtx={...ctx,actor:author.npub,device:undefined};
+    if(!await permission(sql,memberCtx,w,'channel.read',d.channel_id) ||
+       !await permission(sql,memberCtx,w,'channel.write',d.channel_id)) return deny();
+    memberId=author.id;
+  }
+  return publishExecution(sql,ctx,w.tower_service_npub,row,target.payload,memberId,repair,chat,d.action==='prepare_chat');
+}
+
+// Recheck the principal of the accepted, signed completion, never a device
+// identity supplied by the chat request. Keep these locks through message commit.
+export async function authorizeRoutineChat(sql:Db,workspace:string,channel:string,chat:AgentChat) {
+  const {run,signer}=chat;
+  const {app_npub:app,run_id:occurrence, routine_id:subject}=run;
+  if(typeof app!=='string' || typeof occurrence!=='string' || !uuid(occurrence) ||
+     typeof subject!=='string' || !uuid(subject)) return deny();
+  await sql`SET LOCAL ROLE nstack_app_runtime`;
+  await verifyRole(sql);
+  const agent={workspace,app,actor:signer};
+  const {w,actor}=await lockAppContext(sql,agent);
+  if(actor.kind!=='agent' || !await permission(sql,agent,w,'channel.read',channel) ||
+     !await permission(sql,agent,w,'channel.write',channel)) return deny();
+  const [source]=await sql`SELECT e.actor_id,d.signer_npub,a.npub FROM nstack_app.execution_events e
+    LEFT JOIN nstack_app.device_directory d ON d.id=e.actor_id AND d.workspace_id=e.workspace_id AND d.app_npub=e.app_npub
+    LEFT JOIN flightdeck_pg_actors a ON a.id=e.actor_id
+    WHERE e.workspace_id=${workspace} AND e.app_npub=${app} AND e.channel_id=${channel}
+    AND e.subject_id=${subject} AND e.action='complete' AND e.intent->>'occurrence_id'=${occurrence}`;
+  if(!source || !!source.npub===!!source.signer_npub) return deny();
+  const ctx:Context={workspace,app,actor:source.signer_npub??source.npub};
+  if(source.signer_npub) {
+    const {manifest}=await active(sql,agent);
+    ctx.deviceManifest=digest(manifest);
+    ctx.device={id:source.actor_id,grants:new Map()};
+  }
+  const receipt=await verifyDelivery(sql,ctx,{action:'deliver',channel_id:channel,
+    subject_id:subject,occurrence_id:occurrence},undefined,chat);
+  return receipt?.message_id??null;
 }

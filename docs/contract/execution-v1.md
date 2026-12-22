@@ -572,43 +572,33 @@ admission.scope_id, admission.post_to_chat, claimed_at and completed_at.
 Pre-upgrade admissions remain silent. Step inputs, outputs, timestamps and
 errors travel in the signed inline result under the bounds below.
 
-After confirming completion the executor retries execution/admission with
-`{action:"deliver",channel_id,subject_id,occurrence_id}` through its usual
-authenticated transport. Persist that locator until message_id returns.
-Do not retry execution. Delivery requires the current assignment, binding,
-read/write rights, matching scope and a signed result containing post_to_chat
-true, scope_id, output_step_id and delivery {scope_id,body}. For succeeded
-runs body must match the trimmed steps[output_step_id].result. Empty text
-becomes “Routine completed without text output.” Send complete replies through 100,000 UTF-8 bytes.
-For posted Routine completions the canonical result may occupy 1,310,720 bytes
-including both JSON-escaped copies. Inputs retain their existing bound.
-Deploy server support before updating senders. For compatibility with signed
-legacy deliveries exceeding 8000 bytes, also accept the exact 8000-byte-budget
-scalar prefix fitting with “… (See Run for the full result.)”.
-Failed runs allow only “Routine failed. Open See Run for details.”
+After completion the executor uses execution/admission with
+`{action:"prepare_chat",channel_id,subject_id,occurrence_id}` through its
+authenticated transport. Keep the locator until message_id returns.
+A prior receipt (including a historical service post) ends delivery. A null
+message_id authorizes the client to proceed to normal chat. Older servers
+reject the new action. Never fall back to deliver, which can now only read
+existing receipts. Do not rerun the agent.
 
-The platform signs a root message as the tower service. First delivery
-may create a service actor. A conflicting human or agent identity fails closed.
-Delivery never creates workspace membership, group membership or grants.
-Ordinary messages retain both membership foreign keys through the generated
-member_workspace_id. A service message instead requires matching creator,
-updater and routine_author_id plus a platform receipt for this message and
-actor, enforced at commit. Existing receipts cannot confer authorship.
-One flightdeck_pg.message.created outbox event commits in the same transaction.
-Its platform-set routine_postback flag suppresses agent addressing even in DMs.
-The signed tags and metadata.routine_run identify workspace_id,
-scope_id, channel_id, routine_id, version_id and run_id (occurrence_id).
-No structured mentions or instruction dispatch. A private receipt commits
-with the message and survives deletion. Links confer no read access.
+The final agent authenticates an ordinary channel messages POST with
+create_thread true, client_request_id equal to occurrence_id, the normal
+root message_signature, and top-level routine_run containing app_npub,
+workspace_id, scope_id, channel_id, routine_id, version_id and run_id
+(occurrence_id). Sign scope_id, routine_id, version_id, run_id and the empty
+mentions_sha256 digest once each alongside the standard chat tags.
+No attachments, mentions or custom title. Only a successful
+configured agent leaf may post its own complete trimmed result (1–100,000
+UTF-8 bytes), exactly as recorded in the signed delivery. The signed result
+limit remains 1,310,720 bytes. Failures, empty output and previews cannot
+be published as agent responses.
 
-The delivery transaction creates a normal channel thread. Its source_message_id
-points to the signed root and the root's thread_id points back. Both creation
-events include the thread ID. Automated activity leaves human read positions
-alone. The executor member owns thread bookkeeping. For a workspace device
-the requesting member, or the current assigner for a device-originated run,
-must still have channel read and write permission. The audit records the
-executor separately. Retrying delivery returns the same message_id and does
-not repair or republish older posts.
+The chat transaction rechecks assignment, executor binding, original member
+authority, agent membership and channel permissions, opted-in admission,
+destination, version and signed result. It sets metadata.routine_run and
+routine_postback on the outbox event to suppress automatic agent dispatch.
+A private receipt commits with the ordinary root and thread. The source
+cannot be edited. Deleting it leaves the receipt intact. No new service
+authors, grants or membership exceptions are created.
 
 For an authorized legacy repair, use a dedicated, attributable database login
 with the platform database configuration. Run
