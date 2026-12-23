@@ -1,6 +1,5 @@
 import { checkRemoteEvent } from './remote-agent';
 import { agentTable, designation, validDelegateEdition } from './agent-designation';
-import { executionSubject } from '../apps/execution-profiles';
 import { deviceAuthority, deviceProfile, permitted, type DeviceAuthority } from './device-authority';
 import { verifyCreatorBoundReferences } from './creator-bound-references';
 import { requireManagePolicyEngine } from './member-authority';
@@ -438,22 +437,7 @@ async function apply(sql:Db,ctx:Context,w:any,actor:any,r:any,op:Op) {
   value(t.columns.id,key);Object.assign(d,{id:key,workspace_id:ctx.workspace,container_id:t.policy.mode==='container'?input.container_id:null,created_at:now,created_by_actor_id:actor.id});
   for(const [c,def] of Object.entries(t.columns)) if(c!=='id'&&!(c in d)) {if('default' in def) d[c]=def.default;else if(def.nullable) d[c]=null;else fail('required_column');}
  } else if(input.container_id!==undefined&&input.container_id!==current.container_id) {
-  const profile=executionSubject(r.manifest.app_slug,r.manifest.version,digest(r.manifest),'routine_decisions');
-  if(kind!=='update'||name!==profile?.table||data.state!=='paused'||typeof data.name!=='string'||typeof input.container_id!=='string') fail('immutable_scope');
-  value(t.columns.id,input.container_id);
-  const destination={...current,container_id:input.container_id};
-  if(!await rowAllowed(sql,ctx,w,actor,t,r.manifest,destination,'insert') ||
-     !await rowAllowed(sql,ctx,w,actor,t,r.manifest,destination)) fail('unavailable',404);
-  const [target]=await sql`SELECT 1 FROM flightdeck_pg_channels c JOIN flightdeck_pg_scopes s
-    ON s.workspace_id=c.workspace_id AND c.scope_id=s.id WHERE c.workspace_id=${ctx.workspace}
-    AND c.id=${input.container_id} AND c.archived_at IS NULL AND s.archived_at IS NULL`;
-  if(!target) fail('unavailable',404);
-  const [head]=await sql`SELECT action FROM nstack_app.execution_events WHERE workspace_id=${ctx.workspace}
-    AND app_npub=${ctx.app} AND channel_id=${current.container_id} AND subject_id=${key} ORDER BY seq DESC LIMIT 1`;
-  if(head && head.action!=='cancel') fail('cancel_assignment_before_move',409);
-  d.container_id=input.container_id;
-  d.assigned_device_id=null;
-  if(!('description' in data)) d.description='';
+  fail('immutable_scope');
  }
  if(t.profile==='MR') Object.assign(d,{updated_at:now,updated_by_actor_id:actor.id});
  if(Buffer.byteLength(JSON.stringify(d))>262144) fail('row_too_large',413);

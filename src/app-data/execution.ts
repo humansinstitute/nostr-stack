@@ -1,4 +1,3 @@
-import { executionSubject } from '../apps/execution-profiles';
 import { workspaceBinding } from './device-authority';
 import { boundedObject, checkAdmission } from './execution-admission';
 import { nativeCanonicalJson } from '../services/app-db-native';
@@ -28,7 +27,7 @@ export type ExecutionIntent = {channel_id:string} & (
   | {action:'binding'; binding_id:string}
   | {action:'inspect'; subject_id:string}
   | {action:'cancel'; subject_id:string; previous_id:string}
-  | (Pin & ({action:'assign'} | {action:'claim'; occurrence_id:string; start_mode?:'bound-v1'} | {action:'renew'; occurrence_id:string} | {action:'complete'; occurrence_id:string; result_sha256:string;object_id?:string;size_bytes?:number;prepared_id?:string}))
+  | (Pin & ({action:'assign'} | {action:'claim'; occurrence_id:string} | {action:'renew'; occurrence_id:string} | {action:'complete'; occurrence_id:string; result_sha256:string;object_id?:string;size_bytes?:number;prepared_id?:string}))
 );
 export type ExecutionRequest = {intent:ExecutionIntent; proof?:ExecutionProof; result?:Record<string,unknown>};
 
@@ -41,11 +40,7 @@ const stale = ():never => fail('execution_conflict',409);
 function validate(body:ExecutionRequest) {
   fields(body,['intent','proof','result']);
   if('result' in body) {
-    // A Routine stores both the final output and signed delivery body.
-    // JSON escaping can cost six bytes per input byte for each copy.
-    const routinePost=body.intent?.action==='complete' && body.intent.family==='routine_decisions' &&
-      body.result?.post_to_chat===true;
-    boundedObject(body.result,routinePost ? 1_310_720 : undefined);
+    boundedObject(body.result);
     if(body.intent?.action!=='complete' || 'object_id' in body.intent ||
        digest(body.result)!==body.intent.result_sha256) fail('invalid_execution_result');
   }
@@ -63,7 +58,6 @@ function validate(body:ExecutionRequest) {
     case 'inspect': keys.push('subject_id'); break;
     case 'cancel': keys.push('subject_id','previous_id'); break;
     case 'claim': case 'renew': case 'complete':
-      if(d.action==='claim' && 'start_mode' in d) keys.push('start_mode');
       if(d.action==='complete') {
         keys.push('result_sha256');
         if('prepared_id' in d) keys.push('prepared_id','object_id','size_bytes');
@@ -76,7 +70,7 @@ function validate(body:ExecutionRequest) {
   fields(d,keys);
   for(const key of keys) {
     const v = (d as any)[key];
-    if(key==='device_suite' || (key==='start_mode' && v==='bound-v1')) continue;
+    if(key==='device_suite') continue;
     if(key==='public_key' && 'device_suite' in d && d.device_suite===suite) {
       if(typeof v!=='string'||!/^04[0-9a-f]{128}$/.test(v)) fail('invalid_execution');
       continue;
@@ -160,28 +154,6 @@ export async function checkDecision(sql:Db,ctx:Context,w:any,d:Pin & {channel_id
   if(digest(edition.payload)!==d.payload_sha256 || edition.payload.assigned_device_id!==d.binding_id ||
      d.subject_field==='assigned_device_id' || edition.payload[d.subject_field]!==d.subject_id) return deny();
 
-  const subject=executionSubject(r.manifest.app_slug,r.manifest.version,digest(r.manifest),d.family);
-  if(subject) {
-    if(d.subject_field!==subject.field || edition.payload[subject.versionField]!==d.version_id ||
-       !subject.eligible(await live(subject.table,d.subject_id),action)) return deny();
-    const manual=edition.payload.triggers.filter((item:any)=>item.kind==='manual');
-    if(manual.length>1) return deny();
-    let settings;
-    try {settings=manual.length?JSON.parse(manual[0].config_json):{};} catch {return deny();}
-    const [channel]=await sql`SELECT c.scope_id FROM flightdeck_pg_channels c
-      JOIN flightdeck_pg_scopes s ON c.workspace_id=s.workspace_id AND c.scope_id=s.id
-      WHERE c.workspace_id=${ctx.workspace} AND c.id=${d.channel_id} AND c.archived_at IS NULL AND s.archived_at IS NULL`;
-    if(!channel || !settings || typeof settings!=='object' || Array.isArray(settings) ||
-       (settings.channel_id!=null && settings.channel_id!==d.channel_id) ||
-       (settings.scope_id!=null && settings.scope_id!==channel.scope_id) ||
-       (settings.post_to_chat!==undefined && typeof settings.post_to_chat!=='boolean')) return deny();
-    // A direct assignment uses a fresh execution generation, never a stored
-    // decision. A coincident legacy grant/version UUID must still honor revocation.
-    if(d.grant_id===d.version_id) {
-      await verifyBinding(sql,ctx,r,d.family);
-      if(!await readPhysical(sql,r,d.family,d.decision_id)) return edition.payload;
-    }
-  }
   const decision = await live(d.family,d.decision_id);
   const grant = await live(policy.grants,d.grant_id);
   if(decision.grant_id!==grant.id || decision.version_id!==edition.id ||
@@ -216,20 +188,13 @@ export async function transition(sql:Db,ctx:Context,w:any,actor:any,body:Executi
        !await permission(sql,ctx,w,'channel.write',channel)))) return deny();
     if(admin && !await permission(sql,ctx,w,'channel.grants.manage',channel)) return deny();
     let head;
-    let bound=false;
     let verified:ReturnType<typeof authenticate>|undefined;
     if('subject_id' in d) {
       [head] = await sql`SELECT id,intent,expires_at,recorded_at FROM nstack_app.execution_events
         WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND channel_id=${channel}
         AND subject_id=${d.subject_id} ORDER BY seq DESC LIMIT 1`;
       if(d.action==='inspect') return {head:head??null};
-      if('family' in d) {
-        const {manifest}=await active(sql,ctx);
-        bound=!!executionSubject(manifest.app_slug,manifest.version,digest(manifest),d.family);
-      }
-      // A legacy runner expects an expiry and would abandon a consumed occurrence.
-      if(d.action==='claim' && (bound ? d.start_mode!=='bound-v1' : 'start_mode' in d)) return stale();
-      if(!(bound && d.action==='complete') && (head?.id??null)!==d.previous_id) return stale();
+      if((head?.id??null)!==d.previous_id) return stale();
     }
     if(d.action==='enroll') {
       const fingerprint = createHash('sha256').update(Buffer.from(d.public_key,'hex')).digest('hex');
@@ -256,7 +221,7 @@ export async function transition(sql:Db,ctx:Context,w:any,actor:any,body:Executi
         if(d.action==='assign') {
           // The transaction locks keep the head and binding stable through append.
           // Revocation ends a lease immediately, even before its server deadline.
-          if(!bound && head && ['claim','renew'].includes(head.intent.action)) {
+          if(head && ['claim','renew'].includes(head.intent.action)) {
             const [live] = await sql`SELECT 1 FROM nstack_app.execution_events lease
               WHERE lease.id=${head.id} AND lease.expires_at>clock_timestamp()
               AND NOT EXISTS (SELECT FROM nstack_app.execution_events revoked
@@ -276,17 +241,7 @@ export async function transition(sql:Db,ctx:Context,w:any,actor:any,body:Executi
           if(!preflight || body.proof!==undefined) verified=authenticate(ctx,w.tower_service_npub,body,binding.intent);
           const last = head?.intent;
           if(!last || pins.some(k=>last[k] !== (d as any)[k])) return stale();
-          if(bound) {
-            if(d.action==='renew') return stale();
-            if(d.action==='complete') {
-              const [start]=await sql`SELECT id,intent FROM nstack_app.execution_events
-                WHERE workspace_id=${ctx.workspace} AND app_npub=${ctx.app} AND channel_id=${channel}
-                AND subject_id=${d.subject_id} AND intent->>'occurrence_id'=${d.occurrence_id}
-                ORDER BY seq DESC LIMIT 1`;
-              if(!start || start.id!==d.previous_id || !['claim','renew'].includes(start.intent.action)
-                 || pins.some(k=>start.intent[k] !== (d as any)[k])) return stale();
-            } else if(!['assign','complete','claim','renew'].includes(last.action)) return stale();
-          } else if(d.action==='claim') {
+          if(d.action==='claim') {
             if(!['assign','complete'].includes(last.action)) return stale();
           } else if(!['claim','renew'].includes(last.action) || last.occurrence_id!==d.occurrence_id) return stale();
         }
@@ -294,20 +249,19 @@ export async function transition(sql:Db,ctx:Context,w:any,actor:any,body:Executi
     }
     if(preflight) {
       if(d.action!=='complete') return deny();
-      return bound ? undefined : requireLiveFence(sql,d.previous_id);
+      return requireLiveFence(sql,d.previous_id);
     }
-    const append=bound && d.action!=='assign' ? sql`nstack_app.append_bound_run` : sql`nstack_app.append_execution`;
-    const [event] = await sql`SELECT id,recorded_at,expires_at FROM ${append}(
+    const [event] = await sql`SELECT id,recorded_at,expires_at FROM nstack_app.append_execution(
       ${ctx.workspace},${ctx.app},${channel},${actor.id},${sql.json(d)},${verified?.id??null},${verified?.created_at??null})`;
     if(!event?.id) return stale();
     if(body.result && d.action==='complete') {
       await sql`INSERT INTO nstack_app.execution_results(event_id,result)
         VALUES (${event.id},${sql.json(body.result as any)})`;
-      if(!bound) await requireLiveFence(sql,d.previous_id);
+      await requireLiveFence(sql,d.previous_id);
     }
     if(publish && d.action==='complete') {
       await publish(sql,d);
-      if(!bound) await requireLiveFence(sql,d.previous_id);
+      await requireLiveFence(sql,d.previous_id);
     }
     return event;
 }

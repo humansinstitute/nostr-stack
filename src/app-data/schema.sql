@@ -81,16 +81,7 @@ DECLARE b nstack_app.bindings; BEGIN
  IF TG_OP='UPDATE' THEN
    IF NEW.id<>OLD.id OR NEW.workspace_id<>OLD.workspace_id OR NEW.created_by_actor_id<>OLD.created_by_actor_id OR NEW.created_at<>OLD.created_at THEN RAISE EXCEPTION 'app_data_immutable_scope'; END IF;
    IF NEW.container_id IS DISTINCT FROM OLD.container_id THEN
-     IF b.logical_table<>'routines' OR NEW.container_id IS NULL OR to_jsonb(NEW)->>'state' IS DISTINCT FROM 'paused'
-        OR (SELECT (version,checksum) IN (
-              (6,'687eda7ca74f4dc323fb5510400b199b7c4d39afc58ce043bd33050fa91e724c'),
-              (7,'2ab2003e2a4ec6eca74598be63bf9f889925e124aa3c52f420fb3e6860a163f9'),
-              (8,'7f490205ddfcfd5a486dda6809de9a965a705f5113cb68ea0e4beefcdaf8dc09'),
-              (9,'3e9873ce354fb553d1c301665ec2d81e663a3fddb7ed1b9e2ef3022932b970b3')
-            ) FROM nstack_app.manifests WHERE workspace_id=b.workspace_id AND app_npub=b.app_npub
-            AND approved ORDER BY version DESC LIMIT 1) IS NOT TRUE
-     THEN RAISE EXCEPTION 'app_data_immutable_scope'; END IF;
-     UPDATE public.flightdeck_pg_record_clock SET access_revision=access_revision+1 WHERE workspace_id=b.workspace_id;
+     RAISE EXCEPTION 'app_data_immutable_scope';
    END IF;
    IF b.profile='IH' THEN RAISE EXCEPTION 'app_data_immutable_history'; END IF;
    IF NEW.row_version<>OLD.row_version+1 THEN RAISE EXCEPTION 'app_data_bad_revision'; END IF;

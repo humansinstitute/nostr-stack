@@ -1,5 +1,4 @@
 // Run with Bun and PostgreSQL 16 binaries on PATH. Never accepts a DB URL.
-// Pass the native TypedInbox directory as argument 1 to include the signed Routine tests.
 // ROUTINE_STORAGE_VERSION selects the final approved storage release (6–9, default 6).
 // Exercise service checks and signed execution requests with disposable identities.
 import assert from 'node:assert/strict';
@@ -223,26 +222,6 @@ async function exercise(sql) {
   await corrupt(pin(storage).version);
   console.log('Read 1 / read 2 replay, stale CAS and digest checks passed on storage',pin(storage).version);
 
-  const target=Number(process.env.ROUTINE_STORAGE_VERSION ?? 6);
-  assert([6,7,8,9].includes(target) && (typed || !process.env.ROUTINE_STORAGE_VERSION),
-    'ROUTINE_STORAGE_VERSION requires TypedInbox and a supported release');
-  if(typed) {
-    const manifest=await Bun.file(resolve(typed,'Resources/ambulando-routines-v6.json')).json();
-    await publish({manifest,checksum:'687eda7ca74f4dc323fb5510400b199b7c4d39afc58ce043bd33050fa91e724c'});
-    if(target>=7){
-      const eight=await Bun.file(resolve('tests/fixtures/ambulando-routine-step-data-v8.json')).json();
-      const {routine_step_data,...tables}=eight.tables;
-      await publish({manifest:{...eight,version:7,tables},checksum:'2ab2003e2a4ec6eca74598be63bf9f889925e124aa3c52f420fb3e6860a163f9'});
-      if(target>=8) await publish({manifest:eight,checksum:'7f490205ddfcfd5a486dda6809de9a965a705f5113cb68ea0e4beefcdaf8dc09'});
-      if(target===9){
-        const agent_remote_events=await Bun.file(resolve('docs/contract/agent_remote_events.json')).json();
-        await publish({manifest:{...eight,version:9,tables:{...eight.tables,agent_remote_events}},
-          checksum:'3e9873ce354fb553d1c301665ec2d81e663a3fddb7ed1b9e2ef3022932b970b3'});
-      }
-    }
-    await checkExecution({sql,as:role=>ctx(role,target),actors,secrets,channel,other,field:'routine'});
-  }
-
   // Two independent apps reuse the policy with different immutable payload schemas.
   const build = (slug,field) => {
     const read = slug+'.view', write = slug+'.author';
@@ -385,7 +364,7 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
   const hash = bytes => createHash('sha256').update(bytes).digest('hex');
   const v2 = field==='invoice';
   const suite = 'p256-sha256-v2';
-  const deviceSuite = v2?suite:['report','routine'].includes(field)?'nostr-v1':undefined;
+  const deviceSuite = v2?suite:field==='report'?'nostr-v1':undefined;
   const order = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n;
   const scalar = n=>n.toString(16).padStart(64,'0');
   const generate = ()=>v2?generateKeyPairSync('ec',{namedCurve:'prime256v1'}):generateSecretKey();
@@ -457,433 +436,6 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
   assert.equal(binding.public_key,publicHex(device));
   assert.equal(binding.device_suite,deviceSuite);
   await post('approver',{intent:{...lookup.intent,channel_id:other.id}},404);
-  if(field==='routine') {
-    const {workspace}=as('owner'); const routine={channel_id,subject_id};
-    const [permission]=await sql`INSERT INTO flightdeck_pg_permission_grants(workspace_id,principal_type,principal_actor_id,resource_type,resource_channel_id,permission,created_by_actor_id)
-      VALUES(${workspace},'actor',${actors.reader.id},'channel',${channel_id},'channel.write',${actors.owner.id}) RETURNING id`;
-    const mutate=(table,key,data,version='0')=>service.mutate(as('writer'),table,key,{
-      client_mutation_id:id(),expected_row_version:version,...(version==='0'?{container_id:channel_id}:{}),data
-    },version==='0'?'insert':'update');
-    const state=(state,version)=>mutate('routines',subject_id,{state},String(version));
-    const name='Security Review';
-    await mutate('routines',subject_id,{name,state:'paused'});
-    const edition=async version_no=>{
-      const version_id=id();
-      const payload={version_id,version_no,routine_id:subject_id,assigned_device_id:binding_id,name,
-        summary:'',permissions:[],inputs_json:'{}',outputs_json:'{}',steps:[{step_key:'end',title:'End',depends_on:[],permissions:[],kind:'agent',config_json:JSON.stringify({agent:actors.writer.npub}),function_source:''}],max_concurrent_runs:1,
-        missed_schedule:'skip',triggers:[{kind:'manual',trigger_key:'manual',config_json:JSON.stringify({
-          scope_id:channel.scope_id,channel_id,...(version_no===1?{post_to_chat:false}:{})})},{kind:'schedule',trigger_key:'tick',config_json:'{}'}]};
-      await mutate('routine_editions',version_id,{payload});
-      return {...routine,binding_id,version_id,grant_id:version_id,decision_id:id(),
-        family:'routine_decisions',subject_field:'routine_id',payload_sha256:digest(payload)};
-    };
-    const pending=await edition(1);
-    const tick=pin=>({...routine,action:'admit',version_id:pin.version_id,source_id:id(),trigger_key:'tick',inputs:{}});
-    await post('reader',tick(pending),404);
-    const assign={...pending,action:'assign',previous_id:null};
-    await post('writer',{intent:assign},404);
-    for(const patch of [{payload_sha256:'0'.repeat(64)},{grant_id:id()},{subject_id:id()},{channel_id:other.id}])
-      await post('owner',{intent:{...assign,...patch}},404);
-    const first=await post('owner',{intent:assign});
-    await post('reader',tick(pending),404);
-    await state('active',1);
-    const claim=async(pin,previous_id)=>signed('reader',{...pin,action:'claim',start_mode:'bound-v1',previous_id,
-      occurrence_id:(await post('reader',tick(pin))).occurrence_id},device);
-    await assert.rejects(service.mutate(as('writer'),'routines',subject_id,{
-      client_mutation_id:id(),expected_row_version:'2',container_id:other.id,data:{name,state:'paused'}
-    },'update'),/cancel_assignment_before_move/);
-    const manual={...tick(pending),trigger_key:'manual'};
-    const silent=await post('reader',manual);
-    const readAdmission=async occurrence_id=>(await post('reader',{...routine,action:'read',occurrence_id})).admission;
-    assert.equal((await readAdmission(silent.occurrence_id)).post_to_chat,false);
-    await post('reader',{...manual,post_to_chat:true},409);
-    const explicit=await post('reader',{...manual,source_id:id(),post_to_chat:true});
-    assert.equal((await readAdmission(explicit.occurrence_id)).post_to_chat,true);
-    const queued=await claim(pending,first.id);
-    assert.equal((await readAdmission(queued.intent.occurrence_id)).post_to_chat,false);
-    await state('paused',2);
-    await post('reader',queued,404);
-    await post('reader',tick(pending),404);
-    await state('active',3);
-    const {start_mode,...legacy}=queued.intent;
-    await post('reader',signed('reader',legacy,device),409);
-    assert.equal((await post('reader',{...routine,action:'read',occurrence_id:legacy.occurrence_id})).claim_id,null);
-    const lease=await post('reader',queued);
-    assert.equal(lease.expires_at,null);
-    await post('reader',signed('reader',{...legacy,action:'renew',previous_id:lease.id},device),409);
-    const interrupted=await claim(pending,lease.id);
-    const orphan=await post('reader',interrupted);
-    assert.equal(orphan.expires_at,null);
-    await sql`UPDATE nstack_app.execution_events SET expires_at=now()-interval '1 day' WHERE id=${lease.id}`;
-    await state('paused',4);
-    const running={...legacy,previous_id:lease.id};
-    await post('reader',signed('reader',{...running,action:'renew'},device),409);
-    const answer='Final @agent'+'x'.repeat(6930);
-    const result={state:'succeeded',post_to_chat:true,scope_id:channel.scope_id,output_step_id:'end',steps:{end:{state:'succeeded',agent:actors.writer.npub,result:answer}},delivery:{scope_id:channel.scope_id,body:answer}};
-    const done=await post('reader',{...signed('reader',{...running,action:'complete',result_sha256:digest(result)},device),result});
-    await sql`UPDATE flightdeck_pg_actors SET kind='agent' WHERE id=${actors.writer.id}`;
-    const edit=await edition(2);
-    await sql`UPDATE flightdeck_pg_actors SET kind='human' WHERE id=${actors.writer.id}`;
-    await state('active',5);
-    const old=await claim(pending,done.id);
-    const abandoned=await post('reader',old);
-    await sql`UPDATE nstack_app.execution_events SET expires_at=now()+interval '1 day' WHERE id=${abandoned.id}`;
-    const next=await post('owner',{intent:{...edit,action:'assign',previous_id:abandoned.id}});
-    await post('reader',signed('reader',{...pending,occurrence_id:old.intent.occurrence_id,previous_id:abandoned.id,action:'complete',result_sha256:digest(result)},device),409);
-    await state('paused',6);
-    await post('reader',tick(edit),404);
-    await state('active',7);
-    await post('reader',tick(pending),404);
-    const edited=await claim(edit,next.id);
-    const started=await post('reader',edited);
-    const finished=await post('reader',{...signed('reader',{...edit,occurrence_id:edited.intent.occurrence_id,previous_id:started.id,
-      action:'complete',result_sha256:digest(result)},device),result});
-    const deliver={...routine,action:'deliver',occurrence_id:edited.intent.occurrence_id};
-    await post('writer',deliver,404);
-    await post('reader',{...deliver,channel_id:other.id},404);
-    const admitted=await readAdmission(deliver.occurrence_id);
-    assert.equal(admitted.post_to_chat,true);
-    assert.equal(admitted.scope_id,channel.scope_id);
-    const {ensureWorkspaceGeneral}=await tower('src/services/flightdeck-pg-general.ts');
-    const checkAccess=async()=>{
-      const general=await ensureWorkspaceGeneral(workspace,actors.owner.npub);
-      const {authorizeFlightDeckPgOperation}=await tower('src/services/flightdeck-pg-authorization.ts');
-      for(const channelId of [channel.id,general.channel.id]) {
-        for(const permission of ['channel.read','channel.write']) {
-          const decision=await authorizeFlightDeckPgOperation({workspaceId:workspace,
-            actorNpub:actors.tower.npub,appNpub:actors.routing.npub,permission,
-            resource:{type:'channel',channelId}},sql);
-          assert.equal(decision.allowed,false);
-        }
-      }
-      const [access]=await sql`SELECT
-        (SELECT count(*) FROM flightdeck_pg_workspace_memberships WHERE actor_id=${actors.tower.id}) AS members,
-        (SELECT count(*) FROM flightdeck_pg_group_memberships WHERE actor_id=${actors.tower.id}) AS groups,
-        (SELECT count(*) FROM flightdeck_pg_permission_grants WHERE principal_actor_id=${actors.tower.id}
-          OR principal_group_id IN (SELECT group_id FROM flightdeck_pg_group_memberships WHERE actor_id=${actors.tower.id})) AS grants`;
-      assert.deepEqual({...access},{members:'0',groups:'0',grants:'0'});
-    };
-    await checkAccess();
-    await sql`UPDATE flightdeck_pg_permission_grants SET revoked_at=now() WHERE id=${permission.id}`;
-    await post('reader',deliver,404);
-    await sql`UPDATE flightdeck_pg_permission_grants SET revoked_at=NULL WHERE id=${permission.id}`;
-    await sql`UPDATE flightdeck_pg_actors SET kind='human' WHERE id=${actors.tower.id}`;
-    await post('reader',deliver,409);
-    await sql`UPDATE flightdeck_pg_actors SET kind='service' WHERE id=${actors.tower.id}`;
-    await assert.rejects(sql.begin(async tx=>{
-      await tx`SET LOCAL ROLE nstack_app_runtime`;
-      await tx`DELETE FROM nstack_app.execution_deliveries`;
-    }),/permission denied/);
-    const signer=process.env.SUPERBASED_SERVICE_NSEC;
-    process.env.SUPERBASED_SERVICE_NSEC=nip19.nsecEncode(generateSecretKey());
-    await post('reader',deliver,409);
-    process.env.SUPERBASED_SERVICE_NSEC=signer;
-    assert.equal((await sql`SELECT id FROM flightdeck_pg_threads WHERE workspace_id=${workspace}`).length,0);
-    await post('reader',{...deliver,occurrence_id:legacy.occurrence_id},404);
-    const {send,signedPost,signatures}=await chatTools();
-    const publish=async (run_id,routine_id,version_id)=>{
-      const run={app_npub:as('reader').app,workspace_id:workspace,channel_id,scope_id:channel.scope_id,
-        routine_id,version_id,run_id};
-      const tags=['scope_id','routine_id','version_id','run_id'].map(k=>[k,run[k]]);
-      const input={...signedPost('writer',answer,null,tags),client_request_id:run_id,routine_run:run,mentions:[]};
-      // A human with the same channel grants cannot post on behalf of the configured agent.
-      assert.equal((await send('writer','messages',input)).status,404);
-      await sql`UPDATE flightdeck_pg_actors SET kind='agent' WHERE id=${actors.writer.id}`;
-      try {
-        const forged={...input,...signedPost('writer',answer+'!',null,tags),client_request_id:run_id};
-        assert.equal((await send('writer','messages',forged)).status,409);
-        const wrongScope={...input,routine_run:{...run,scope_id:id()}};
-        assert.equal((await send('writer','messages',wrongScope)).status,409);
-        assert.equal((await sql`SELECT 1 FROM nstack_app.execution_deliveries WHERE occurrence_id=${run_id}`).length,0);
-        const attempts=await Promise.all([send('writer','messages',input),send('writer','messages',input)]);
-        assert.deepEqual(attempts.map(a=>a.status).sort(),[200,201],JSON.stringify(attempts.map(a=>a.code??a.status)));
-        assert.equal(attempts[0].message.id,attempts[1].message.id);
-        return attempts[0].message.id;
-      } finally {
-        await sql`UPDATE flightdeck_pg_actors SET kind='human' WHERE id=${actors.writer.id}`;
-      }
-    };
-    assert.equal((await post('reader',{...deliver,action:'prepare_chat'})).message_id,null);
-    const delivered=await publish(deliver.occurrence_id,subject_id,edit.version_id);
-    const messages=await sql`SELECT * FROM flightdeck_pg_messages WHERE workspace_id=${workspace}`;
-    assert.equal(messages.length,1);
-    const [message]=messages;
-    await checkAccess();
-    const events=await sql`SELECT * FROM flightdeck_pg_outbox_events WHERE entity_id=${message.id}
-      AND event_type='flightdeck_pg.message.created'`;
-    assert.equal(events.length,1);
-    const {deriveAgentNotifications}=await tower('src/services/agent-notification-projector.ts');
-    assert.deepEqual(await deriveAgentNotifications(sql,events[0]),{skip:'routine_postback'});
-    assert.deepEqual(events[0].payload.mentions,[]);
-    assert.equal(events[0].payload.actor_npub,actors.writer.npub);
-    for(const marker of [null,actors.tower.id]) {
-      await assert.rejects(sql`INSERT INTO flightdeck_pg_messages
-        (workspace_id,scope_id,channel_id,body,created_by_actor_id,updated_by_actor_id,routine_author_id)
-        VALUES(${workspace},${channel.scope_id},${channel.id},'forged',${actors.tower.id},${actors.tower.id},${marker})`,/foreign key/);
-    }
-    assert.equal(message.body,result.delivery.body);
-    console.log('Routine delivery passed with double install, zero service access, revoked ACL, spoof rejection, one refresh and no agent dispatch');
-    assert.equal(message.created_by_actor_id,actors.writer.id);
-    assert.deepEqual(message.metadata.mentions,[]);
-    assert.equal(message.metadata.routine_run.run_id,deliver.occurrence_id);
-    assert.ok((await import('nostr-tools')).verifyEvent(message.metadata.agent_instruction_signature.nostr_event));
-    const api=await tower('src/services/flightdeck-pg-api.ts');
-    const list={workspaceId:workspace,channelId:channel_id,limit:10};
-    const checkRoot=async (threadId,sourceId,legacy=false)=>{
-      const threads=await api.listFlightDeckPgChannelThreads(list,sql);
-      const roots=threads.filter(t=>t.source_message_id===sourceId);
-      assert.equal(roots.length,1);
-      assert.equal(roots[0].id,threadId);
-      assert.equal(roots[0].source_message_body,answer);
-      assert.equal(roots[0].created_by_actor_id,legacy?actors.reader.id:actors.writer.id);
-      const [root]=await api.listFlightDeckPgChannelMessages({...list,threadId},sql);
-      assert.equal(root.thread_source_message_id,sourceId);
-      assert.equal(root.id,sourceId);
-      assert.equal(root.updated_by_actor_id,legacy?actors.tower.id:actors.writer.id);
-      const link=root.metadata.routine_run;
-      const admission=await readAdmission(link.run_id);
-      assert.deepEqual(link,{...(legacy?{}:{app_npub:as("reader").app}),workspace_id:workspace,channel_id,scope_id:admission.scope_id,
-        version_id:admission.version_id,routine_id:admission.subject_id,run_id:admission.occurrence_id});
-      assert.equal(root.mention_activity_version,roots[0].activity_version);
-      assert.ok(Number(root.mention_activity_version)>0);
-      assert.equal((await sql`SELECT 1 FROM flightdeck_pg_resource_view_states
-        WHERE resource_id=${threadId}`).length,legacy?0:1);
-      assert.equal((await sql`SELECT id FROM flightdeck_pg_outbox_events WHERE entity_id=${threadId}
-        AND event_type='flightdeck_pg.thread.created'`).length,1);
-      return root;
-    };
-    await checkRoot(message.thread_id,message.id);
-    assert.equal(events[0].payload.thread_id,message.thread_id);
-    assert.equal((await post('reader',deliver)).message_id,delivered);
-
-    const seedLegacy=async (source,occurrence_id)=>{
-      const metadata=structuredClone(source.metadata);
-      metadata.routine_run.run_id=occurrence_id;
-      const signature=metadata.agent_instruction_signature;
-      delete metadata.routine_run.app_npub;
-      signature.signer_npub=actors.tower.npub;
-      const {kind,content,created_at}=signature.nostr_event;
-      const tags=[['protocol',signatures.AGENT_INSTRUCTION_SIGNATURE_PROTOCOL],['body_sha256',hash(content)],
-        ...['workspace_id','channel_id','scope_id','routine_id','version_id','run_id'].map(k=>[k,metadata.routine_run[k]]),
-        ['mentions_sha256',signatures.canonicalMentionsSha256([])]];
-      signature.nostr_event=finalizeEvent({kind,content,created_at,tags},nip19.decode(signer).data);
-      const messageId=id();
-      const author=actors.tower.id;
-      await sql.begin(async tx=>{
-        await tx`INSERT INTO flightdeck_pg_messages
-          (id,workspace_id,scope_id,channel_id,body,created_by_actor_id,updated_by_actor_id,client_request_id,metadata,routine_author_id)
-          VALUES(${messageId},${workspace},${channel.scope_id},${channel_id},${answer},${author},${author},
-          ${'execution:'+occurrence_id},${tx.json(metadata)},${author})`;
-        await tx`INSERT INTO nstack_app.execution_deliveries(occurrence_id,message_id,service_actor_id)
-          VALUES(${occurrence_id},${messageId},${author})`;
-      });
-      return {metadata,messageId};
-    };
-    const {repairRoutineThread}=await tower('scripts/repair-routine-thread.ts');
-    // Seed a second completed occurrence exactly as the unthreaded publisher did.
-    const end=await (async()=>{
-      const previous=await claim(edit,finished.id);
-      const start=await post('reader',previous);
-      const occurrence_id=previous.intent.occurrence_id;
-      const completed=await post('reader',{...signed('reader',{...edit,occurrence_id,previous_id:start.id,
-        action:'complete',result_sha256:digest(result)},device),result});
-      const {metadata,messageId}=await seedLegacy(message,occurrence_id);
-      const {executionAdmission}=await tower('src/app-data/execution-admission.ts');
-      const repair=(patch={},role='reader')=>executionAdmission(as(role),{...deliver,occurrence_id},
-        {messageId,bytes:6942,apply:true,...patch});
-      await assert.rejects(repair({messageId:id()}),/repair_conflict/);
-      await assert.rejects(repair({},'writer'),/unavailable/);
-      assert.equal((await repair({apply:false})).ready,true);
-      await assert.rejects(repair({bytes:6941}),/repair_conflict/);
-      await sql`UPDATE flightdeck_pg_messages SET row_version=2 WHERE id=${messageId}`;
-      await assert.rejects(repair(),/repair_conflict/);
-      await sql`UPDATE flightdeck_pg_messages SET row_version=1,
-        metadata=jsonb_set(metadata,'{agent_instruction_signature,nostr_event,sig}','"invalid"')
-        WHERE id=${messageId}`;
-      await assert.rejects(repair(),/repair_conflict/);
-      await sql`UPDATE flightdeck_pg_messages SET metadata=${sql.json(metadata)} WHERE id=${messageId}`;
-      await sql`ALTER TABLE flightdeck_pg_outbox_events ADD CONSTRAINT fail_repair
-        CHECK (event_type<>'flightdeck_pg.message.updated') NOT VALID`;
-      await assert.rejects(repair(),/fail_repair/);
-      await sql`ALTER TABLE flightdeck_pg_outbox_events DROP CONSTRAINT fail_repair`;
-      assert.equal((await repair({apply:false})).ready,true);
-      const repaired=await Promise.all([repair(),repair()]);
-      assert.deepEqual(repaired.map(r=>r.replayed).sort(),[false,true]);
-      const threadId=repaired[0].thread_id;
-      assert.equal(repaired[1].thread_id,threadId);
-      const repairedRoot=await checkRoot(threadId,messageId,true);
-      assert.deepEqual(repairedRoot.metadata,JSON.parse(JSON.stringify(metadata)));
-      assert.equal(Number(repairedRoot.row_version),2);
-      assert.equal((await post('reader',{...deliver,occurrence_id})).message_id,messageId);
-      const mentions=[{type:'agent',actor_id:actors.writer.id,npub:actors.writer.npub}];
-      await sql.begin(async tx=>{
-        const reply=await api.createFlightDeckPgMessage({workspaceId:workspace,channel,threadId,
-          actorId:actors.reader.id,body:'@Writer Reply',metadata:{mentions}},tx);
-        await api.touchFlightDeckPgThreadAfterMessage({workspaceId:workspace,threadId,
-          actorId:actors.reader.id,latest:reply.body},tx);
-      });
-      const replies=await api.listFlightDeckPgChannelMessages({...list,threadId},sql);
-      assert.equal(replies.length,2);
-      assert.deepEqual(replies[1].metadata.mentions,mentions);
-      assert.equal((await repair()).replayed,true);
-      console.log('Routine linked roots, repair rollback, concurrent adoption, reply and reload passed');
-      return completed;
-    })();
-    await sql`UPDATE flightdeck_pg_permission_grants SET revoked_at=now() WHERE id=${permission.id}`;
-    await post('reader',deliver,404);
-    await sql`UPDATE flightdeck_pg_permission_grants SET revoked_at=NULL WHERE id=${permission.id}`;
-    const beforeCancel=await claim(edit,end.id);
-    const cancelled=await post('owner',{intent:{...routine,action:'cancel',previous_id:end.id}});
-    await post('reader',tick(edit),404);
-    const resumed={...edit,decision_id:id()};
-    const restored=await post('owner',{intent:{...resumed,action:'assign',previous_id:cancelled.id}});
-    assert.deepEqual((await post('reader',{...routine,action:'pending'})).pending,[]);
-    await post('reader',signed('reader',{...resumed,action:'claim',start_mode:'bound-v1',previous_id:restored.id,
-      occurrence_id:beforeCancel.intent.occurrence_id},device),404);
-    const waiting=await claim(resumed,restored.id);
-    const activeRun=await claim(resumed,restored.id);
-    const startEvent=await post('reader',activeRun);
-    const archive=version=>({client_mutation_id:id(),ops:[{table:'routines',key:subject_id,
-      kind:'update',expected_row_version:version,data:{state:'archived'}}]});
-    await assert.rejects(service.batch(as('approver'),archive('8')),/unavailable/);
-    assert.equal((await service.batch(as('writer'),archive('7'))).conflict,true);
-    const deletion=archive('8');
-    assert.equal((await service.batch(as('writer'),deletion)).results[0].row.state,'archived');
-    assert.equal((await service.batch(as('writer'),deletion)).replayed,true);
-    assert.equal((await state('paused',8)).conflict,true);
-    assert.equal((await service.read(as('reader'),'routines',subject_id)).row.state,'archived');
-    await post('reader',tick(resumed),404);
-    await post('reader',signed('reader',{...waiting.intent,previous_id:startEvent.id},device),404);
-    const lastRun=await post('reader',{...signed('reader',{...resumed,action:'complete',
-      occurrence_id:activeRun.intent.occurrence_id,previous_id:startEvent.id,result_sha256:digest(result)},device),result});
-    await post('owner',{intent:{...routine,action:'cancel',previous_id:lastRun.id}});
-    await post('reader',tick(edit),404);
-    assert.deepEqual((await post('reader',{channel_id,action:'history'})).items.find(x=>x.completion===done.id).result,result);
-    const move={client_mutation_id:id(),ops:[{table:'routines',key:subject_id,kind:'update',
-      expected_row_version:'9',container_id:other.id,data:{name,state:'paused'}}]};
-    await assert.rejects(service.batch(as('reader'),move),/unavailable/);
-    const [destination]=await sql`INSERT INTO flightdeck_pg_scopes(workspace_id,name,kind,created_by_actor_id)
-      VALUES(${workspace},'Separate','project',${actors.owner.id}) RETURNING id`;
-    await sql`UPDATE flightdeck_pg_channels SET scope_id=${destination.id} WHERE id=${other.id}`;
-    await sql`UPDATE flightdeck_pg_permission_grants SET revoked_at=now() WHERE resource_channel_id=${other.id}
-      AND principal_actor_id=${actors.writer.id} AND permission='channel.write'`;
-    await assert.rejects(service.batch(as('writer'),move),/unavailable/);
-    await sql`UPDATE flightdeck_pg_permission_grants SET revoked_at=NULL WHERE resource_channel_id=${other.id}
-      AND principal_actor_id=${actors.writer.id} AND permission='channel.write'`;
-    const oldPayload=(await service.read(as('writer'),'routine_editions',edit.version_id)).row.payload;
-    const newVersion=id();
-    move.ops.push({table:'routine_editions',kind:'insert',key:newVersion,container_id:other.id,
-      expected_row_version:'0',data:{payload:{...oldPayload,version_id:newVersion,version_no:3,
-        triggers:[{kind:'manual',trigger_key:'manual',config_json:JSON.stringify({channel_id:other.id,scope_id:destination.id})}]}}});
-    await service.batch(as('writer'),move);
-    assert.equal((await service.read(as('writer'),'routine_editions',newVersion)).row.container_id,other.id);
-    assert.equal((await service.read(as('writer'),'routines',subject_id)).row.container_id,other.id);
-    assert.equal((await service.read(as('writer'),'routine_editions',edit.version_id)).row.container_id,channel_id);
-    await post('reader',deliver,404);
-    await sql`DELETE FROM flightdeck_pg_permission_grants WHERE id=${permission.id}`;
-    // An offline workspace device receives a manual request once. The
-    // requesting human cannot sign the start or turn a preview into a post.
-    const manageDevice=intent=>post('owner',{intent},200,as('owner'),false,'/devices');
-    const {nonce}=await manageDevice({action:'challenge'});
-    const fingerprint=enroll.intent.verified_fingerprint;
-    const registration={action:'enroll',device_suite:'nostr-v1',public_key:publicHex(device),
-      verified_fingerprint:fingerprint,name:'Assigned Mac',nonce};
-    const {devices}=await post('owner',signed('owner',registration,device),200,as('owner'),false,'/devices');
-    const key=devices[0].binding_id;
-    const [group]=await sql`INSERT INTO flightdeck_pg_groups(workspace_id,name,kind)
-      VALUES(${workspace},'Routine hosts','custom') RETURNING id`;
-    await manageDevice({action:'add_group',binding_id:key,group_id:group.id});
-    for(const verb of ['channel.read','channel.write']) await sql`INSERT INTO flightdeck_pg_permission_grants
-      (workspace_id,principal_type,principal_group_id,resource_type,resource_channel_id,permission)
-      VALUES(${workspace},'group',${group.id},'channel',${channel_id},${verb})`;
-    const subject=id(), version=id();
-    await mutate('routines',subject,{name:'Remote fixture',state:'active'});
-    const payload={...oldPayload,routine_id:subject,assigned_device_id:key,version_id:version,version_no:1,
-      triggers:[{kind:'manual',trigger_key:'manual',config_json:JSON.stringify({channel_id,scope_id:channel.scope_id,post_to_chat:true})}]};
-    await mutate('routine_editions',version,{payload});
-    const pins={...edit,subject_id:subject,binding_id:key,version_id:version,grant_id:version,decision_id:id(),payload_sha256:digest(payload)};
-    // Assignment is the edition's approval and stays human-only: an agent with the same grants is refused.
-    await sql`UPDATE flightdeck_pg_actors SET kind='agent' WHERE id=${actors.owner.id}`;
-    await post('owner',{intent:{...pins,action:'assign',previous_id:null}},404);
-    await sql`UPDATE flightdeck_pg_actors SET kind='human' WHERE id=${actors.owner.id}`;
-    const assigned=await post('owner',{intent:{...pins,action:'assign',previous_id:null}});
-    const request={...manual,subject_id:subject,version_id:version,source_id:id(),post_to_chat:false};
-    await post('writer',request,404);
-    const {occurrence_id}=await post('owner',request);
-    assert.equal((await post('owner',request)).occurrence_id,occurrence_id);
-    await post('owner',{...request,post_to_chat:true},404);
-    const inbox={action:'pending',fingerprint};
-    assert.equal((await post('owner',{...inbox,fingerprint:'0'.repeat(64)})).pending.length,0);
-    assert.equal((await post('owner',inbox)).pending[0].occurrence_id,occurrence_id);
-    const intent={...pins,action:'claim',start_mode:'bound-v1',occurrence_id,previous_id:assigned.id};
-    await post('owner',signed('owner',intent,device),404);
-    const ctx={...as('owner'),actor:nip19.npubEncode(publicHex(device))};
-    const [{checksum}]=await sql`SELECT checksum FROM nstack_app.manifests WHERE workspace_id=${workspace}
-      AND app_npub=${ctx.app} AND approved ORDER BY version DESC LIMIT 1`;
-    const proof=content=>finalizeEvent({kind:27236,created_at:now(),tags:[],content},device);
-    const start=async (status,requestIntent=intent,output,path='execution')=>{
-      const envelope={binding_id:key,manifest_sha256:checksum,path,
-        body:path==='execution/admission'?requestIntent:{result:output,intent:requestIntent,proof:proof(executionDigest(ctx,actors.tower.npub,requestIntent))},nonce:randomBytes(32).toString('hex')};
-      const url='https://fixture.invalid/'+workspace+'/apps/'+ctx.app+'/execution/device';
-      const response=await appDataRouter.request(url,{method:'POST',headers:{'content-type':'application/json'},
-        body:JSON.stringify({intent:envelope,proof:proof(digest(['nstack.device.v1',actors.tower.npub,workspace,ctx.app,ctx.actor,envelope]))})});
-      const text=await response.text();
-      assert.equal(response.status,status,text);
-      return JSON.parse(text);
-    };
-    const {start_mode:mode,...oldStart}=intent;
-    await start(409,oldStart);
-    assert.equal((await post('owner',inbox)).pending[0].occurrence_id,occurrence_id);
-    const claimed=await start(200);
-    await start(409);
-    const complete=(run,previous_id)=>start(200,{...pins,action:'complete',occurrence_id:run,previous_id,
-      result_sha256:digest(result)},result);
-    const privateEnd=await complete(occurrence_id,claimed.id);
-    const deliverDevice=(run,status)=>start(status,{action:'deliver',channel_id,subject_id:subject,
-      occurrence_id:run},undefined,'execution/admission');
-    await deliverDevice(occurrence_id,404);
-    await sql`INSERT INTO flightdeck_pg_permission_grants(workspace_id,principal_type,principal_actor_id,resource_type,resource_channel_id,permission,created_by_actor_id)
-      VALUES(${workspace},'actor',${actors.owner.id},'channel',${channel_id},'channel.write',${actors.owner.id})`;
-    await deliverDevice(occurrence_id,409);
-    const shared=await post('owner',{...request,source_id:id(),post_to_chat:true});
-    const sharedClaim=await start(200,{...intent,occurrence_id:shared.occurrence_id,previous_id:privateEnd.id});
-    const sharedEnd=await complete(shared.occurrence_id,sharedClaim.id);
-    const prepared=await start(200,{action:'prepare_chat',channel_id,subject_id:subject,
-      occurrence_id:shared.occurrence_id},undefined,'execution/admission');
-    assert.equal(prepared.message_id,null);
-    await publish(shared.occurrence_id,subject,version);
-    const receipt=await deliverDevice(shared.occurrence_id,200);
-    const [deviceRoot]=await sql`SELECT * FROM flightdeck_pg_threads WHERE source_message_id=${receipt.message_id}`;
-    assert.equal(deviceRoot.created_by_actor_id,actors.writer.id);
-    const [deviceMessage]=await sql`SELECT * FROM flightdeck_pg_messages WHERE id=${receipt.message_id}`;
-    assert.equal((await sql`SELECT 1 FROM flightdeck_pg_resource_view_states WHERE resource_id=${deviceRoot.id}`).length,1);
-    const admitDevice=()=>start(200,{...request,source_id:id(),post_to_chat:true},undefined,'execution/admission');
-    const local=await admitDevice();
-    const localClaim=await start(200,{...intent,occurrence_id:local.occurrence_id,previous_id:sharedEnd.id});
-    await complete(local.occurrence_id,localClaim.id);
-    const seeded=await seedLegacy(deviceMessage,local.occurrence_id);
-    const adopt=(apply=false)=>repairRoutineThread(workspace,channel_id,local.occurrence_id,seeded.messageId,6942,apply);
-    assert.equal((await adopt()).ready,true);
-    await sql`UPDATE flightdeck_pg_permission_grants SET revoked_at=now()
-      WHERE principal_actor_id=${actors.owner.id} AND resource_channel_id=${channel_id} AND permission='channel.write'`;
-    await assert.rejects(adopt(true),/unavailable/);
-    await sql`UPDATE flightdeck_pg_permission_grants SET revoked_at=NULL
-      WHERE principal_actor_id=${actors.owner.id} AND resource_channel_id=${channel_id} AND permission='channel.write'`;
-    const adopted=await adopt(true);
-    assert.equal((await adopt(true)).thread_id,adopted.thread_id);
-    const [audit]=await sql`SELECT actor_id,metadata,session_user AS operator FROM flightdeck_pg_audit_events
-      WHERE resource_id=${adopted.thread_id} AND action='thread.source_adopt'`;
-    assert.equal(audit.actor_id,actors.owner.id);
-    assert.equal(audit.metadata.repair_db_operator,audit.operator);
-    assert.equal(audit.metadata.executor_id,key);
-    assert.equal((await sql`SELECT 1 FROM flightdeck_pg_resource_view_states WHERE resource_id=${adopted.thread_id}`).length,0);
-    assert.equal((await deliverDevice(local.occurrence_id,200)).message_id,seeded.messageId);
-    console.log('Signed device delivery, private denial, unread state and legacy device repair passed');
-    assert.deepEqual((await post('owner',inbox)).pending,[]);
-    console.log('Routine direct assignment, paused and archived fences, agent edit and history passed');
-    await checkInteractiveThreads();
-    return;
-  }
   async function chatTools() {
     const {flightDeckPgRouter}=await tower('src/routes/flightdeck-pg.ts');
     const signatures=await tower('src/services/flightdeck-pg-message-signatures.ts');
@@ -997,9 +549,8 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
   } else {
     const parent=id(), child=id(), listener=id();
     const trigger=(kind,config)=>({kind,trigger_key:kind,config_json:JSON.stringify(config)});
-    const b=await assign(binding_id,null,child,{triggers:[trigger('routine',{subject_id:parent})]});
-    const a=await assign(binding_id,null,parent,{triggers:[trigger('api',{actor_id:actors.writer.id})],
-      steps:[{kind:'trigger_routine',config_json:JSON.stringify({child_subject_id:child,child_version_id:b.version_id})}]});
+    const b=await assign(binding_id,null,child,{triggers:[trigger('manual',{})]});
+    const a=await assign(binding_id,null,parent,{triggers:[trigger('api',{actor_id:actors.writer.id})]});
     const input={action:'admit',channel_id,subject_id:parent,version_id:a.version_id,
       trigger_key:'api',source_id:id(),inputs:{example:1}};
     await post('reader',worker(a),404);
@@ -1016,9 +567,8 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
     a.occurrence_id=one.occurrence_id;
     const start=await post('reader',worker(a));
     assert.equal((await post('reader',pending)).pending.length,0);
-    const handoff={...input,subject_id:child,version_id:b.version_id,trigger_key:'routine',source_id:start.id};
+    const handoff={...input,subject_id:child,version_id:b.version_id,trigger_key:'manual',source_id:id()};
     await post('writer',handoff,404);
-    await post('reader',{...handoff,source_id:id()},404);
     b.occurrence_id=(await post('reader',handoff)).occurrence_id;
     const renewParent=await post('reader',worker({...a,action:'renew',previous_id:start.id}));
     const childHead=await post('reader',worker(b));
@@ -1034,7 +584,7 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
     const page=await post('reader',history);
     assert.equal(page.next_cursor,b.occurrence_id);
     assert.equal(page.items[0].claim_id,childHead.id);
-    assert.equal(page.items[0].parent_occurrence_id,a.occurrence_id);
+    assert.equal(page.items[0].parent_occurrence_id,null);
     assert.equal(page.items[0].completion,event.id);
     assert.deepEqual(page.items[0].result,result);
     await post('reader',{...history,channel_id:other.id,cursor:page.next_cursor},404);
@@ -1051,18 +601,7 @@ async function checkExecution({sql,as,actors,secrets,channel,other,field,grant,i
     const parentDone=await post('reader',worker({...a,action:'complete',previous_id:renewParent.id,result_sha256:digest(result)}));
     const nextParent=await post('reader',worker({...a,previous_id:parentDone.id,
       occurrence_id:(await post('writer',secondInput)).occurrence_id}));
-    const nextChild={...b,previous_id:event.id,
-      occurrence_id:(await post('reader',{...handoff,source_id:nextParent.id})).occurrence_id};
-    const activeChild=await post('reader',worker(nextChild));
     await post('owner',{intent:{action:'cancel',channel_id,subject_id:parent,previous_id:nextParent.id}});
-    await post('reader',worker({...nextChild,action:'renew',previous_id:activeChild.id}),404);
-    await post('reader',worker({...nextChild,action:'complete',previous_id:activeChild.id,result_sha256:digest(result)}),404);
-    await post('reader',handoff,404);
-    // A new edition of the parent cannot feed on its own child's historical output.
-    const cancelledHead=(await post('reader',{intent:{action:'inspect',subject_id:parent,channel_id}})).head;
-    const cyclic=await assign(binding_id,cancelledHead.id,parent,
-      {triggers:[trigger('nstack_event',{subject_id:child,version_id:b.version_id})]});
-    await post('reader',{...notification,subject_id:parent,version_id:cyclic.version_id,source_id:event.id},404);
     if(deviceSuite==='nostr-v1') {
       const scheduled=await assign(binding_id,null,id(),{triggers:[trigger('schedule',{})]});
       const tick={...input,subject_id:scheduled.subject_id,version_id:scheduled.version_id,

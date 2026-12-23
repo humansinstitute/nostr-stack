@@ -2,7 +2,6 @@ import { describe, expect, test } from 'bun:test';
 import { generateSecretKey, finalizeEvent } from 'nostr-tools';
 import { permitted } from '../src/app-data/device-authority';
 import { deviceRequest, validModelIds, MAX_MODEL_IDS } from '../src/app-data/execution-devices';
-import { supportsDeviceProfile } from '../src/apps/execution-profiles';
 import { appDataPaths } from '../src/app-data/openapi';
 
 describe('Workspace installation boundary',()=>{
@@ -17,17 +16,6 @@ describe('Workspace installation boundary',()=>{
     expect(permitted(device,'A','channel.grants.manage')).toBe(false);
     expect(permitted(device,undefined,'workspace.manage')).toBe(false);
     expect(permitted(device,'B','channel.read')).toBe(false);
-  });
-  test('release checks are scoped to the application',()=>{
-    const checksum='687eda7ca74f4dc323fb5510400b199b7c4d39afc58ce043bd33050fa91e724c';
-    expect(supportsDeviceProfile('ambulando',6,checksum)).toBe(true);
-    expect(supportsDeviceProfile('ambulando',7,checksum)).toBe(false);
-    expect(supportsDeviceProfile('ambulando',6,'0'.repeat(64))).toBe(false);
-    expect(supportsDeviceProfile('reports',1,'0'.repeat(64))).toBe(true);
-    const seven='2ab2003e2a4ec6eca74598be63bf9f889925e124aa3c52f420fb3e6860a163f9';
-    expect(supportsDeviceProfile('ambulando',7,seven)).toBe(true);
-    expect(supportsDeviceProfile('ambulando',6,seven)).toBe(false);
-    expect(supportsDeviceProfile('ambulando',8,seven)).toBe(false);
   });
   test('model reports are bare, unique and bounded identifiers',()=>{
     for(const ok of [[],['claude-opus-5-5'],['anthropic/claude-opus-5.5','gpt-5.5','openrouter:auto','qwen@2+x'],

@@ -1,108 +1,28 @@
 # Installation-bound execution for App Data
 
-## Bound execution for Ambulando v6
+## Migration from direct assignments
 
-This section supersedes the lease rules below for the pinned Ambulando v6
-`routine_decisions` profile. Other profiles retain their existing contracts.
-Install the updated App Data execution SQL before activating the server change.
-No existing events or admissions need rewriting.
+This release retires direct assignments, bound starts, nested triggers, device
+queue discovery by fingerprint, chat delivery and receipt repair. Existing
+ledger entries and receipts remain historical. The generic reviewed-grant
+execution API below continues to require a recorded decision and a live grant.
+App Data updates cannot change containers.
 
-- The enrolled executor signs one `claim` per occurrence. This immutable start
-  has no expiry. Its signed intent names the observed predecessor. It consumes
-  the admission, leaving the assignment available for edits and later runs.
-  Renewal is rejected. An interrupted run stays in history and cannot restart.
-- Completion names its own start, including the last legacy renewal where
-  present. History returns this as `start_id`. Current decision, binding,
-  membership, grant, admission and proof checks still apply. A stale assignment
-  cannot publish. Proof freshness and private upload deadlines still apply.
-- In addition to local launches, a human with channel read and grants management
-  may submit a manual admission for a workspace device. Posting also requires
-  channel write and a saved opt-in. Repeat the same source ID and unchanged inputs for retry.
-  The executor checks the original request through pending and signs the start.
-  Scheduled admissions still require the executor.
-- A signed admission request with action `pending` and the enrolled device
-  `fingerprint` lists up to 20 readable, outstanding manual requests for that
-  workspace and app. Pass the opaque `next_cursor` as `cursor` to continue,
-  even on an empty page. Knowledge of a fingerprint grants no execution authority.
-  The device must remain enrolled and the decision must still match.
+Before deploying this release, verify that all clients have migrated to
+app-owned declarations, history and ordinary chat. Freeze legacy writers,
+cancel assignments and reconcile all outstanding retries and receipts.
+While writes remain frozen, run `psql -X -v ON_ERROR_STOP=1 -f scripts/legacy-execution-preflight.sql`
+against the existing database with an authorised read identity. Any error or
+reported row blocks deployment. Never fabricate a completion to clear the
+report. Also check offline queues, access revocations and old-client telemetry
+over the support window. The report alone cannot prove a safe cutover.
 
-
-A publisher can restrict an approved edition to a rendering workstation.
-An expense app can bind an approved export to a finance workstation. Both need
-a revocable machine identity separate from the signed-in user, an approved
-immutable input, and a single current producer for each subject.
-
-App DB, org-data and napplet row writes do not check those three conditions.
-App Data channel approvals already bind a digest to an immutable version
-and a scoped reviewer grant. Edit sessions protect edits by a user. Storage
-authorization and multipart object checks do not establish producer authority.
-The additional primitive is an execution ledger under the App Data namespace
-and authority locks. A row, ordinary batch, import, app-provided timestamp or
-storage reference cannot advance it. Treat app job/run rows as projections.
-The DB owner, server code and internal SQL function credentials remain trusted.
-Never distribute those credentials to clients.
-
-## Ambulando v6 Routine assignments
-
-The pinned Ambulando v6 release supports direct assignment for
-`family=routine_decisions` and `subject_field=routine_id`. The review rules
-below still apply to other families and to pins backed by a stored decision.
-
-1. Save the immutable edition under normal channel write permissions. Human
-   and agent authors use the same path. Saving or editing never assigns,
-   activates or migrates a schedule.
-2. For explicit assignment use the existing management permission, enrolled
-   binding, subject, matching edition row and payload version UUID, digest and head
-   fence. Set `grant_id=version_id` and generate a fresh UUID for `decision_id`
-   on every assignment. This UUID identifies the assignment and isolates its
-   pending admissions. Do not create grant or decision rows. Keep all pins
-   unchanged for claim, renewal and completion.
-3. Only an active Routine can admit, claim or renew work. A paused Routine may
-   retain its assignment. Resume only on explicit request. Set state
-   explicitly to paused when creating a dormant schedule because v6 defaults
-   to active. A replacement requires a new assignment ID
-   and the current predecessor. Existing pending editions can be explicitly
-   assigned without rewriting them.
-
-**Delete Routine** uses one App Data batch update in storage 6 and 7.
-The confirmed parent supplies the key and decimal row version. The caller
-needs `ambulando.routine_write` in its channel. Neither manifest grants
-physical row deletion.
-
-```json
-{
-  "client_mutation_id": "<fresh UUID>",
-  "ops": [{
-    "table": "routines",
-    "key": "<routine UUID>",
-    "kind": "update",
-    "expected_row_version": "8",
-    "data": { "state": "archived" }
-  }]
-}
-```
-
-Refresh and confirm again on conflict. Treat archived parents as deleted
-in lists, editors, schedules and launch selectors. Keep immutable editions,
-run history and chat. A pending admission may still be visible, but the
-server denies new admissions and claims, including previously queued work.
-A bound run that already claimed may still complete. Do not automatically
-cancel the assignment on deletion. Cancellation invalidates completion,
-and the latest head alone cannot prove that all concurrent starts finished.
-Explicit assignment retirement remains a separate management operation.
-The manifest allows an authorized transition from archived to paused with
-the current version. Never automatically restore an archived row when
-rebasing a draft. Discard unpublished local drafts locally.
-
-Ambulando storage 7 (`2ab2003e…a163f9`, Agents remote configuration) is
-additive over exactly storage 6 and keeps these Routine tables unchanged. Both
-release pins are accepted for device profiles and direct assignment; hosts that
-pin only storage 6 must be updated before a workspace installs storage 7.
-
-The ledger retains earlier assignments and results. Old reviewed pins continue
-to honor decision and grant revocation. No installation migration or preference
-is needed. Deploy server support before using direct pins on clients.
-
+Take a recoverable snapshot and rehearse rollback before applying App Data
+SQL. Keep all producers stopped until the upgraded service is verified.
+Only then enable the designated local host. For rollback, stop that host,
+reconcile every effect since the snapshot, restore the previous compatible
+service and SQL and verify receipts before restarting a single producer.
+Never replay completed sends or discard post-snapshot records.
 ## Installation and trust
 
 The explicit App Data installer adds execution.sql. Apply separately under
@@ -431,14 +351,6 @@ which authenticated source can enqueue.
   completion event UUID from this channel and app matching the approved
   `{subject_id,version_id}`. Arbitrary webhooks and other event families
   are unsupported.
-- `routine` requires the original parent claim UUID and its executor. The
-  child trigger config pins the parent `{subject_id}`. The parent's
-  `trigger_routine` step config pins `{child_subject_id,child_version_id}`.
-  Other config keys remain part of the reviewed digest. A renewal does
-  not change the source ID. Repeated subjects and more than eight edges
-  are denied across child and completion-event ancestry. Cancellation,
-  replacement, expiry or revocation of a live ancestor blocks downstream
-  execution. The helper reconciles outcomes and stops local work.
 
 Send `{action:"pending",channel_id,subject_id}` as the current executor to
 receive `{pending:[admission]}` in queue order. A pending row is historical
@@ -456,7 +368,7 @@ first. Pass the returned UUID until null. Refresh incomplete entries by ID.
 On ordinary `/execution` completion, optionally include a top-level
 `result` object alongside intent and proof. Its canonical SHA-256 must
 match the signed result_sha256. Publication commits with completion.
-Except for posted Routine results described below, inputs and results allow at most 65536 canonical UTF-8 bytes and 32 levels
+Inputs and results allow at most 65536 canonical UTF-8 bytes and 32 levels
 of nesting. Use safe integers and finite numbers. Channel readers can see
 these objects. Keep secrets out. File references confer no access.
 Multipart completion remains a separate alternative and records its
@@ -529,8 +441,7 @@ equal to the lowercase SHA-256 of canonical UTF-8 JSON for
 ```
 
 Use the existing execution canonicalisation and lowercase UUIDs. The checksum
-must match the latest verified, approved manifest and any app release pins in
-`src/apps/execution-profiles.ts`. The server selects this profile. A retry
+must match the latest verified, approved manifest. A retry
 needs a new envelope even when the inner operation is idempotent.
 
 | Path | Body and result |
@@ -559,86 +470,3 @@ stale ledger operations 409, and reused management events 422. Read back
 uncertain outcomes before retrying. Existing channel bindings, proofs and
 history stay independent. For explicit migration, stop the old producer,
 settle in-flight effects, revoke the old binding and approve a new edition.
-
-### Routine context and chat delivery (Ambulando release 6)
-
-The manual trigger config_json may pin scope_id, channel_id, post_to_chat
-(the schedule default, true when omitted) and output_step_id (terminal step
-key, required for multiple leaves when posting). The original executor is
-still required. Manual admit accepts a boolean post_to_chat, default false.
-Schedule admission must match the edition setting. Reuse source_id for
-reconciliation. Changing the posting choice on replay conflicts. Read returns
-admission.scope_id, admission.post_to_chat, claimed_at and completed_at.
-Pre-upgrade admissions remain silent. Step inputs, outputs, timestamps and
-errors travel in the signed inline result under the bounds below.
-
-After completion the executor uses execution/admission with
-`{action:"prepare_chat",channel_id,subject_id,occurrence_id}` through its
-authenticated transport. Keep the locator until message_id returns.
-A prior receipt (including a historical service post) ends delivery. A null
-message_id authorizes the client to proceed to normal chat. Older servers
-reject the new action. Never fall back to deliver, which can now only read
-existing receipts. Do not rerun the agent.
-
-The final agent authenticates an ordinary channel messages POST with
-create_thread true, client_request_id equal to occurrence_id, the normal
-root message_signature, and top-level routine_run containing app_npub,
-workspace_id, scope_id, channel_id, routine_id, version_id and run_id
-(occurrence_id). Sign scope_id, routine_id, version_id, run_id and the empty
-mentions_sha256 digest once each alongside the standard chat tags.
-No attachments, mentions or custom title. Only a successful
-configured agent leaf may post its own complete trimmed result (1–100,000
-UTF-8 bytes), exactly as recorded in the signed delivery. The signed result
-limit remains 1,310,720 bytes. Failures, empty output and previews cannot
-be published as agent responses.
-
-The chat transaction rechecks assignment, executor binding, original member
-authority, agent membership and channel permissions, opted-in admission,
-destination, version and signed result. It sets metadata.routine_run and
-routine_postback on the outbox event to suppress automatic agent dispatch.
-A private receipt commits with the ordinary root and thread. The source
-cannot be edited. Deleting it leaves the receipt intact. No new service
-authors, grants or membership exceptions are created.
-
-For an authorized legacy repair, use a dedicated, attributable database login
-with the platform database configuration. Run
-`bun scripts/repair-routine-thread.ts WORKSPACE CHANNEL OCCURRENCE MESSAGE BYTE_COUNT`
-with exact IDs from the verified receipt and the original UTF-8 byte count.
-The default checks eligibility without writing. Only after reviewing a
-`ready: true` response, repeat with `--apply`. The transaction repeats the
-checks, locks the receipt and original message, and links a successful
-version-one post in place. It preserves the service author, signature and
-run metadata. It emits thread creation and message update events. The audit
-records PostgreSQL session_user. A retry returns the existing thread ID.
-Stop on any mismatch, including stale authority or conflicting links.
-
-To move a parent, explicitly cancel the existing assignment first. Confirm
-this separately because the destination write can fail. Update routines
-with the same key, expected_row_version, target container_id, name and
-paused state. Supply description to carry it over. The update may share a
-batch with new editions. Old and new channels require read and edit/create
-respectively. Sync resets and the parent device clears. Historical editions
-and runs stay in the original channel. Assign a new edition before activation.
-Legacy foreign key constraints can prevent moves of linked records.
-
-Before enabling clients, apply the matching App Data installer, including
-schema.sql, edit-sessions.sql and execution.sql, under maintenance authority.
-The platform connection must support SET LOCAL ROLE nstack_app_runtime
-and RESET ROLE on the same database and own the delivery receipt table.
-An image restart alone does not install these changes. Stop writers and
-verify a restorable backup first. Rehearse on a private clone and budget
-exclusive lock time, table rewrite space and WAL for the generated column
-on flightdeck_pg_messages. Check both ordinary membership constraints,
-routine_delivery_author_fk and the receipt owner after installation.
-Confirm nstack_app_runtime cannot read or write execution_deliveries and
-compare service membership and grants with the preflight snapshot. Investigate
-unexpected historical service access separately. Installation never removes
-existing rights. Verify normal message reads and the outbox consumer before
-enabling clients. Do not run mixed writers.
-
-On failure keep writers paused. A failed installer transaction rolls back
-as a unit. After commit, roll back to the verified pre-postback binary and
-retain the migrated constraints, receipts and columns. Disable postback clients.
-Never restore the old membership-only constraints over service messages or
-activate an intermediate build that creates guest memberships. Coordinate
-any database restoration with the operator to preserve subsequent writes.

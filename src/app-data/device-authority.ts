@@ -1,4 +1,3 @@
-import { supportsDeviceProfile } from '../apps/execution-profiles';
 import type { Db } from './connections';
 import type { Context } from './service';
 import { fail, digest, readAliases } from './manifest';
@@ -16,8 +15,7 @@ export async function deviceProfile(sql:Db,ctx:Context,w:any) {
     AND nstack_app.standard_execution_workspace(${ctx.workspace})
     ORDER BY version DESC LIMIT 1`;
   if(!state || digest(state.manifest)!==state.checksum ||
-     state.manifest.version!==state.version || (ctx.device && ctx.deviceManifest!==state.checksum) ||
-     !supportsDeviceProfile(state.manifest.app_slug,state.version,state.checksum)) return deny();
+     state.manifest.version!==state.version || (ctx.device && ctx.deviceManifest!==state.checksum)) return deny();
   ctx.readVersion=state.version;
 }
 

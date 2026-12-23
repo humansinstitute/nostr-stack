@@ -12,7 +12,6 @@ import { resolveOrCreateFlightDeckPgActor } from '../src/services/flightdeck-pg-
 import { inventory,adoptIdentityTable } from '../src/app-data/migration';
 import { digest } from '../src/app-data/manifest';
 import { deviceRequest } from '../src/app-data/execution-devices';
-import { executionSubject } from '../src/apps/execution-profiles';
 import { importRows } from '../src/app-data/import';
 import { recordVisibility } from '../src/services/flightdeck-record-visibility';
 const url=process.env.APP_DATA_FIXTURE_DATABASE_URL;
@@ -1019,7 +1018,6 @@ test.skipIf(!!external)('Ambulando designation replaces agent grants and invalid
   await install(seven);
   expect(await discover(digest(seven))).toEqual({channel_ids:[]});
   await expect(discover(digest(eight))).rejects.toThrow('unavailable');
-  expect(executionSubject('ambulando',7,digest(seven),'routine_decisions')?.eligible({state:'paused'},'assign')).toBe(true);
   const nine={...eight,version:9,tables:{...eight.tables,agent_remote_events:tables.agent_remote_events}};
   // Sol agents-channel/release-9.json adds only agent_remote_events to storage 8.
   expect(digest(nine)).toBe('3e9873ce354fb553d1c301665ec2d81e663a3fddb7ed1b9e2ef3022932b970b3');
@@ -1029,14 +1027,8 @@ test.skipIf(!!external)('Ambulando designation replaces agent grants and invalid
     await install(manifest);
     const checksum=digest(manifest);
     expect(await discover(checksum)).toEqual({channel_ids:[]});
-    const direct=executionSubject('ambulando',manifest.version,checksum,'routine_decisions');
-    expect(direct).toMatchObject({table:'routines',field:'routine_id',versionField:'version_id'});
-    expect(direct?.eligible({state:'active'},'assign')).toBe(true);
-    expect(direct?.eligible({state:'paused'},'assign')).toBe(true);
-    expect(direct?.eligible({state:'archived'},'assign')).toBe(false);
     for(const wrong of [digest(previous),'0'.repeat(64)]){
       await expect(discover(wrong)).rejects.toThrow('unavailable');
-      expect(executionSubject('ambulando',manifest.version,wrong,'routine_decisions')).toBeUndefined();
     }
   }
   expect(await call('tables/agent_remote_events/query',{})).toMatchObject({status:200,rows:[]});

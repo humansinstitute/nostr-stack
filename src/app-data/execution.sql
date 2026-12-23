@@ -45,25 +45,7 @@ BEGIN
 END $$;
 REVOKE ALL ON FUNCTION nstack_app.append_execution(uuid,text,uuid,uuid,jsonb,text,bigint) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION nstack_app.append_execution(uuid,text,uuid,uuid,jsonb,text,bigint) TO nstack_app_runtime;
--- Starts reference the assignment in signed intent without consuming its
--- unique successor. Only completion spends the individual start.
-CREATE OR REPLACE FUNCTION nstack_app.append_bound_run(w uuid,a text,c uuid,actor uuid,
- d jsonb,proof text,signed_at bigint) RETURNS nstack_app.execution_events
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,nstack_app AS $$
-DECLARE stamp timestamptz; result nstack_app.execution_events; op text:=d->>'action';
-BEGIN
- stamp:=clock_timestamp();
- IF signed_at IS NOT NULL AND abs(extract(epoch from stamp)-signed_at)>60 THEN RETURN NULL; END IF;
- IF op NOT IN ('claim','complete') OR proof IS NULL THEN RETURN NULL; END IF;
- INSERT INTO execution_events(workspace_id,app_npub,channel_id,actor_id,action,subject_id,
- binding_id,previous_id,proof_id,intent,recorded_at,expires_at)
- VALUES(w,a,c,actor,op,(d->>'subject_id')::uuid,(d->>'binding_id')::uuid,
- CASE WHEN op='complete' THEN (d->>'previous_id')::uuid END,proof,d,stamp,NULL)
- RETURNING * INTO result;
- RETURN result;
-END $$;
-REVOKE ALL ON FUNCTION nstack_app.append_bound_run(uuid,text,uuid,uuid,jsonb,text,bigint) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION nstack_app.append_bound_run(uuid,text,uuid,uuid,jsonb,text,bigint) TO nstack_app_runtime;
+DROP FUNCTION IF EXISTS nstack_app.append_bound_run(uuid,text,uuid,uuid,jsonb,text,bigint);
 RESET ROLE;
 
 -- Immutable inputs are independent of the current lease. Only the signed
@@ -155,34 +137,3 @@ CREATE TABLE IF NOT EXISTS nstack_app.execution_deliveries (
  message_id uuid NOT NULL UNIQUE, delivered_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 REVOKE ALL ON nstack_app.execution_deliveries FROM PUBLIC,nstack_app_runtime;
-
--- Only a platform receipt for this exact message and actor can stand in for
--- membership. Historical receipts are never converted to authorizations.
-ALTER TABLE nstack_app.execution_deliveries ADD COLUMN IF NOT EXISTS service_actor_id uuid
- REFERENCES public.flightdeck_pg_actors(id) ON DELETE RESTRICT;
-CREATE UNIQUE INDEX IF NOT EXISTS execution_delivery_author
- ON nstack_app.execution_deliveries(message_id,service_actor_id);
-DO $migration$
-BEGIN
- IF to_regclass('public.flightdeck_pg_messages') IS NULL THEN RETURN; END IF;
- IF NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid='public.flightdeck_pg_messages'::regclass
-                AND conname='routine_delivery_author_fk') THEN
-  ALTER TABLE public.flightdeck_pg_messages
-   ADD COLUMN routine_author_id uuid,
-   ADD COLUMN member_workspace_id uuid GENERATED ALWAYS AS
-     (CASE WHEN routine_author_id IS NULL THEN workspace_id END) STORED,
-   ADD CONSTRAINT routine_delivery_author_fk FOREIGN KEY (id,routine_author_id)
-     REFERENCES nstack_app.execution_deliveries(message_id,service_actor_id)
-     DEFERRABLE INITIALLY DEFERRED,
-   ADD CONSTRAINT routine_author_matches CHECK (routine_author_id IS NULL OR
-     (routine_author_id=created_by_actor_id AND routine_author_id=updated_by_actor_id)),
-   DROP CONSTRAINT flightdeck_pg_messages_created_by_membership_fkey,
-   DROP CONSTRAINT flightdeck_pg_messages_updated_by_membership_fkey,
-   ADD CONSTRAINT flightdeck_pg_messages_created_by_membership_fkey
-     FOREIGN KEY (member_workspace_id,created_by_actor_id)
-     REFERENCES public.flightdeck_pg_workspace_memberships(workspace_id,actor_id) ON DELETE RESTRICT,
-   ADD CONSTRAINT flightdeck_pg_messages_updated_by_membership_fkey
-     FOREIGN KEY (member_workspace_id,updated_by_actor_id)
-     REFERENCES public.flightdeck_pg_workspace_memberships(workspace_id,actor_id) ON DELETE RESTRICT;
- END IF;
-END $migration$;
