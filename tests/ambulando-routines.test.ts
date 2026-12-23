@@ -63,6 +63,10 @@ describe.skipIf(!fixture)('Ambulando Routines on NStack App Data (isolated Postg
   ];
   const triggers = () => [{ id: randomUUID(), trigger_key: 'weekday-8am', kind: 'schedule', config_json: JSON.stringify({ cron: '0 8 * * 1-5' }) }];
 
+  const installAppData = () => {
+    const child = Bun.spawnSync(['bun', 'scripts/app-data-install.ts'], { env: { ...process.env, NSTACK_APP_DATA_INSTALL_URL: database.toString() }, stdout: 'pipe', stderr: 'pipe' });
+    expect(child.exitCode, child.stderr.toString()).toBe(0);
+  };
   beforeAll(async () => {
     await admin.unsafe(`CREATE DATABASE "${name}"`); await ensureRuntimeSchema(sql); setDb(sql);
     config.adminNpub = npub('owner'); config.service.npub = npub('service');
@@ -73,8 +77,7 @@ describe.skipIf(!fixture)('Ambulando Routines on NStack App Data (isolated Postg
       actors[label] = a.id;
     }
     for (const label of ['agent', 'reader', 'stranger']) await sql`INSERT INTO flightdeck_pg_workspace_memberships(workspace_id,actor_id,role) VALUES(${wsA},${actors[label]},'member') ON CONFLICT DO NOTHING`;
-    const child = Bun.spawnSync(['bun', 'scripts/app-data-install.ts'], { env: { ...process.env, NSTACK_APP_DATA_INSTALL_URL: database.toString() }, stdout: 'pipe', stderr: 'pipe' });
-    expect(child.exitCode, child.stderr.toString()).toBe(0);
+    installAppData();
     await sql.unsafe(`ALTER ROLE nstack_app_owner LOGIN PASSWORD 'app_data_fixture_owner'; ALTER ROLE nstack_app_runtime LOGIN PASSWORD 'app_data_fixture_runtime'`);
     const owner = new URL(database); owner.username = 'nstack_app_owner'; owner.password = 'app_data_fixture_owner';
     const runtime = new URL(database); runtime.username = 'nstack_app_runtime'; runtime.password = 'app_data_fixture_runtime';
@@ -110,28 +113,38 @@ describe.skipIf(!fixture)('Ambulando Routines on NStack App Data (isolated Postg
     expect(caps.body.tables.map((t: any) => t.name).sort()).toEqual(Object.keys(m.tables).sort());
   });
 
-  test('bound execution ledger preserves expired starts, spends each run once and allows independent starts', async () => {
-    const channel=randomUUID(), subject=randomUUID(), actor=randomUUID(), binding=randomUUID();
-    const append=async(action:string, occurrence:string, previous:string) => {
-      const intent={action,occurrence_id:occurrence,previous_id:previous,subject_id:subject,binding_id:binding};
-      const [event]=await sql`SELECT id,expires_at FROM nstack_app.append_bound_run(
-        ${wsA},${appNpub()},${channel},${actor},${sql.json(intent)},${randomUUID()},floor(extract(epoch from now()))::bigint)`;
-      return event;
-    };
-    const old=randomUUID(), first=randomUUID(), second=randomUUID(), predecessor=randomUUID();
-    const [legacy]=await sql`INSERT INTO nstack_app.execution_events(workspace_id,app_npub,channel_id,
+  test('fresh and upgraded ledgers deny bound starts and preserve historical events', async () => {
+    const capabilities = async () => (await sql`
+      SELECT to_regprocedure('nstack_app.append_bound_run(uuid,text,uuid,uuid,jsonb,text,bigint)') IS NOT NULL AS bound,
+        has_function_privilege('nstack_app_runtime',
+          'nstack_app.append_execution(uuid,text,uuid,uuid,jsonb,text,bigint)', 'EXECUTE') AS ordinary,
+        has_table_privilege('nstack_app_runtime','nstack_app.execution_events','INSERT') AS direct,
+        has_table_privilege('nstack_app_runtime','nstack_app.execution_deliveries','INSERT') AS receipts`)[0];
+    const fresh = await capabilities();
+    expect(fresh).toEqual({ bound: false, ordinary: true, direct: false, receipts: false });
+
+    // Simulate the old signature and receipt metadata without restoring the retired implementation.
+    await sql.begin(async tx => {
+      await tx.unsafe(`
+        SET LOCAL ROLE nstack_app_owner;
+        CREATE FUNCTION nstack_app.append_bound_run(uuid,text,uuid,uuid,jsonb,text,bigint)
+          RETURNS nstack_app.execution_events LANGUAGE sql AS 'SELECT NULL::nstack_app.execution_events';
+        RESET ROLE;
+        ALTER TABLE nstack_app.execution_deliveries ADD COLUMN service_actor_id uuid
+          REFERENCES public.flightdeck_pg_actors(id) ON DELETE RESTRICT;
+        CREATE UNIQUE INDEX execution_delivery_author ON nstack_app.execution_deliveries(message_id,service_actor_id);
+      `);
+    });
+    expect((await capabilities()).bound).toBe(true);
+    const [legacy] = await sql`INSERT INTO nstack_app.execution_events(workspace_id,app_npub,channel_id,
       actor_id,action,subject_id,binding_id,intent,recorded_at,expires_at) VALUES
-      (${wsA},${appNpub()},${channel},${actor},'claim',${subject},${binding},
-       ${sql.json({occurrence_id:old})},now()-interval '1 day',now()-interval '23 hours') RETURNING id`;
-    const a=await append('claim',first,predecessor), b=await append('claim',second,a.id);
-    expect(a.expires_at).toBeNull();
-    expect(b.expires_at).toBeNull();
-    expect((await append('renew',first,a.id)).id).toBeNull();
-    await expect(append('claim',first,b.id)).rejects.toMatchObject({code:'23505'});
-    for(const [run,start] of [[old,legacy.id],[first,a.id],[second,b.id]]) {
-      expect((await append('complete',run,start)).id).toBeTruthy();
-      await expect(append('complete',run,start)).rejects.toMatchObject({code:'23505'});
-    }
+      (${wsA},${appNpub()},${randomUUID()},${randomUUID()},'claim',${randomUUID()},${randomUUID()},
+       ${sql.json({occurrence_id:randomUUID()})},now()-interval '1 day',now()-interval '23 hours') RETURNING *`;
+    installAppData();
+    expect(await capabilities()).toEqual(fresh);
+    expect(await sql`SELECT * FROM nstack_app.execution_events WHERE id=${legacy.id}`).toEqual([legacy]);
+    expect(await sql`SELECT to_regclass('nstack_app.execution_delivery_author') IS NOT NULL AS retained`)
+      .toMatchObject([{ retained: true }]);
   });
 
   test('migration rollback: a non-additive change is refused and leaves the approved schema and rows intact', async () => {
