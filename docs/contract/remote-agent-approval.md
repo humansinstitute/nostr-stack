@@ -6,7 +6,7 @@ Add agent_remote_events to next Ambulando manifest, preserving v7 tables. Use th
 NIP-98 POST `/api/v5/workspaces/{workspace_uuid}/apps/{app_npub}/tables/agent_remote_events/rows/{event_uuid}`
 
 ```json
-{"client_mutation_id":"11111111-1111-4111-8111-111111111111","expected_row_version":"0","data":{"owner_id":"22222222-2222-4222-8222-222222222222","agent_id":"33333333-3333-4333-8333-333333333333","previous_id":"","revision_no":1,"action":"propose","reason":"","spec":{"machine_binding_id":"44444444-4444-4444-8444-444444444444","name":"Scout","harness":"codex","model_id":"example","instructions":"Research only","working_folder":"/Users/me/scout","folders":[{"path":"/Users/me/scout","mode":"read_only"}],"internet":"off","instructors":[]}}}
+{"client_mutation_id":"11111111-1111-4111-8111-111111111111","expected_row_version":"0","data":{"owner_id":"22222222-2222-4222-8222-222222222222","agent_id":"33333333-3333-4333-8333-333333333333","previous_id":"","revision_no":1,"action":"propose","reason":"","spec":{"machine_binding_id":"44444444-4444-4444-8444-444444444444","name":"Scout","harness":"codex","model_id":"example","instructions":"Research only","working_folder":"/srv/scout","folders":[{"path":"/srv/scout","mode":"read_only"}],"internet":"off","instructors":[]}}}
 ```
 
 Owner approval with a fresh event UUID, assuming the proposal used event UUID 66666666-6666-4666-8666-666666666666.

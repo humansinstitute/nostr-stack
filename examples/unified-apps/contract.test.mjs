@@ -81,11 +81,14 @@ test("migration is opt-in, repeatable and preserves both sides of ambiguity", ()
 		migrate([], [{ intent: "unknown", entry: sample }]).review.length,
 	).toBe(1);
 	expect(() => validate([sample, sample])).toThrow();
+	const credentialed = new URL("https://example.org/");
+	credentialed.username = "example";
+	credentialed.password = "dummy";
 	expect(() =>
 		validate([
 			{
 				...sample,
-				overrides: { destination: "https://me:secret@example.org/" },
+				overrides: { destination: credentialed.href },
 			},
 		]),
 	).toThrow();
